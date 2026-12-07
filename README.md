@@ -1,8 +1,8 @@
 # lightbox
 
-A minimal, secure Linux container runtime: one static binary of about 520 KB, with no libc, built on [lightc](https://github.com/OzkrAC/lightc). It makes the Linux system calls it needs itself, a container's network among them, and runs a few host tools for the rest: `iptables` or `nft` for the firewall, and `cp` and `rm` for a container's files (see [How it works](#how-it-works)).
+A minimal, secure Linux container runtime: one static binary of about 520 KB, with no libc, built on [lightc](https://github.com/lightlib-cc/lightc). It makes the Linux system calls it needs itself, a container's network among them, and runs a few host tools for the rest: `iptables` or `nft` for the firewall, and `cp` and `rm` for a container's files (see [How it works](#how-it-works)).
 
-**Documentation:** [ozkr.ac/lightbox](https://ozkr.ac/lightbox/), ten pages on getting started, every command, the configuration, storage, the network, the sandbox, agent boxes, how lightbox works and what to do when something is wrong. They are the `docs/` directory of this repository; this file has the same in short.
+**Documentation:** [lightlib-cc.github.io/lightbox](https://lightlib-cc.github.io/lightbox/), ten pages on getting started, every command, the configuration, storage, the network, the sandbox, agent boxes, how lightbox works and what to do when something is wrong. They are the `docs/` directory of this repository; this file has the same in short.
 
 ## Prerequisites
 
@@ -15,10 +15,10 @@ A minimal, secure Linux container runtime: one static binary of about 520 KB, wi
 
 ## Building
 
-Depends on [lightc](https://github.com/OzkrAC/lightc), a freestanding C runtime.
+Depends on [lightc](https://github.com/lightlib-cc/lightc), a freestanding C runtime.
 
 ```sh
-git clone --recursive https://github.com/OzkrAC/lightbox
+git clone --recursive https://github.com/lightlib-cc/lightbox
 cd lightbox
 make
 
@@ -39,7 +39,7 @@ The Makefile looks for lightc in `LIGHTC=`, then in the `lightc/` submodule, the
 
 ### Packages
 
-From 0.9.0 on a [release](https://github.com/OzkrAC/lightbox/releases) holds lightbox as a `.deb`, for Debian and Ubuntu, and as an `.xbps`, for Void Linux with glibc and with musl, each for x86_64 and aarch64, with the source archive and `SHA256SUMS`, the SHA-256 of every file. In the directory the download is in:
+From 0.9.0 on a [release](https://github.com/lightlib-cc/lightbox/releases) holds lightbox as a `.deb`, for Debian and Ubuntu, and as an `.xbps`, for Void Linux with glibc and with musl, each for x86_64 and aarch64, with the source archive and `SHA256SUMS`, the SHA-256 of every file. In the directory the download is in:
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
@@ -52,7 +52,7 @@ xbps-rindex -a lightbox-0.12.0_1.*.xbps
 sudo xbps-install --repository="$PWD" lightbox
 ```
 
-A package holds what `make install` installs, under `/usr`, and starts nothing: `lightbox doctor` says what the host lacks, and `sudo lightbox setup` makes the network. The `.deb` holds a systemd unit, `lightbox.service`, and the `.xbps` a runit service, `/etc/sv/lightbox`, that run `lightbox boot`, which starts the containers of `--restart always` after a reboot; neither is enabled, as a container that starts at boot is yours to ask for: `sudo systemctl enable lightbox.service`, or `sudo ln -s /etc/sv/lightbox /var/service/`. Since 0.12 the release has the binary's debugging symbols beside each `.deb`, `lightbox-dbgsym_0.12.0-1_amd64.ddeb`, filed under its build ID, for a debugger. The packages are lightbox's own and in no distribution's repository, so a newer release is downloaded and installed the same way. GitHub keeps a signed record of the run that built each file, which `gh attestation verify <file> --repo OzkrAC/lightbox` checks a download against.
+A package holds what `make install` installs, under `/usr`, and starts nothing: `lightbox doctor` says what the host lacks, and `sudo lightbox setup` makes the network. The `.deb` holds a systemd unit, `lightbox.service`, and the `.xbps` a runit service, `/etc/sv/lightbox`, that run `lightbox boot`, which starts the containers of `--restart always` after a reboot; neither is enabled, as a container that starts at boot is yours to ask for: `sudo systemctl enable lightbox.service`, or `sudo ln -s /etc/sv/lightbox /var/service/`. Since 0.12 the release has the binary's debugging symbols beside each `.deb`, `lightbox-dbgsym_0.12.0-1_amd64.ddeb`, filed under its build ID, for a debugger. The packages are lightbox's own and in no distribution's repository, so a newer release is downloaded and installed the same way. GitHub keeps a signed record of the run that built each file, which `gh attestation verify <file> --repo OzkrAC/lightbox` checks a download against. The record names the repository as it was when the file was built, and lightbox moved to the organization lightlib-cc after 0.12.0: a file of a later release takes `--repo lightlib-cc/lightbox`.
 
 `packaging/build-deb.sh` builds the `.deb` on Debian or Ubuntu, and `packaging/build-xbps.sh` the `.xbps` on Void Linux, for the machine's architecture. CI builds both on every run, for x86_64 and aarch64, installs each, and keeps them as the run's artifacts. [packaging/README.md](packaging/README.md) has the details.
 

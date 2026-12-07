@@ -42,7 +42,7 @@ Once lightbox is installed or built, `lightbox doctor` checks all of this on the
 
 ## Installing a package {#packages}
 
-A [release](https://github.com/OzkrAC/lightbox/releases) of lightbox holds it as a package for Debian and Ubuntu and for Void Linux, each for x86_64 and aarch64. With one of these the next two sections, on building, are not needed.
+A [release](https://github.com/lightlib-cc/lightbox/releases) of lightbox holds it as a package for Debian and Ubuntu and for Void Linux, each for x86_64 and aarch64. With one of these the next two sections, on building, are not needed.
 
 {.ref}
 | For | The file of release 0.12.0 |
@@ -60,7 +60,7 @@ The release has `SHA256SUMS` too, with the SHA-256 of each of its files. Check w
 sha256sum --check --ignore-missing SHA256SUMS
 ```
 
-GitHub also keeps a signed record of the run that built each file, and its command line checks a download against it: `gh attestation verify <file> --repo OzkrAC/lightbox`.
+GitHub also keeps a signed record of the run that built each file, and its command line checks a download against it: `gh attestation verify <file> --repo OzkrAC/lightbox`. The record names the repository as it was when the file was built, and lightbox moved to the organization lightlib-cc after 0.12.0: a file of a later release takes `--repo lightlib-cc/lightbox`.
 
 On Debian and Ubuntu, `apt` installs the file, and `iptables` with it where neither that nor `nftables` is installed:
 
@@ -112,10 +112,10 @@ Go on with [a base root filesystem](#rootfs).
 
 ## Building {#build}
 
-lightbox is built with GCC 13 or later and make, and ninja, which builds lightc. It depends on [lightc](https://github.com/OzkrAC/lightc), a freestanding C runtime, and on nothing else: no libc and no other library.
+lightbox is built with GCC 13 or later and make, and ninja, which builds lightc. It depends on [lightc](https://github.com/lightlib-cc/lightc), a freestanding C runtime, and on nothing else: no libc and no other library.
 
 ```sh
-git clone --recursive https://github.com/OzkrAC/lightbox
+git clone --recursive https://github.com/lightlib-cc/lightbox
 cd lightbox
 make
 ```

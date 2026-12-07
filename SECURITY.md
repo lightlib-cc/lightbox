@@ -9,11 +9,11 @@ lightbox runs what you put in a container on the kernel of the host, and keeps i
 - **The audit log:** a way for a container to change or remove what `exec` and `run` recorded of it.
 - **The files of a release:** a package or a source archive that is not what its checksum and the record of its build say.
 
-Out of scope, as the page says where lightbox stops: a flaw in the kernel itself, though a system call that the allow-list should not let through is a report worth making; a container created with `--privileged`; the host and its networks as a container of `--net nat` reaches them; what a host's own firewall does, and the absence of rules with `firewall = false`; what someone who may run lightbox, and so is root, does with it; and a base that does harm inside its own container. lightc, the runtime lightbox is linked with, has its own repository, [github.com/OzkrAC/lightc](https://github.com/OzkrAC/lightc); a flaw there that shows in lightbox can be reported here.
+Out of scope, as the page says where lightbox stops: a flaw in the kernel itself, though a system call that the allow-list should not let through is a report worth making; a container created with `--privileged`; the host and its networks as a container of `--net nat` reaches them; what a host's own firewall does, and the absence of rules with `firewall = false`; what someone who may run lightbox, and so is root, does with it; and a base that does harm inside its own container. lightc, the runtime lightbox is linked with, has its own repository, [github.com/lightlib-cc/lightc](https://github.com/lightlib-cc/lightc); a flaw there that shows in lightbox can be reported here.
 
 ## Reporting
 
-Report privately through [GitHub's vulnerability reporting](https://github.com/OzkrAC/lightbox/security/advisories/new) for this repository, with `lightbox --version`, the kernel's release, what `lightbox doctor` prints, how the container was created, and the steps that show the problem. Please do not open a public issue for a security problem until a fix is released.
+Report privately through [GitHub's vulnerability reporting](https://github.com/lightlib-cc/lightbox/security/advisories/new) for this repository, with `lightbox --version`, the kernel's release, what `lightbox doctor` prints, how the container was created, and the steps that show the problem. Please do not open a public issue for a security problem until a fix is released.
 
 lightbox is maintained by one person. A report is acknowledged within a week; a confirmed problem is fixed in the next release, the fix named in `CHANGELOG.md` and in the release's notes, and the reporter credited there if they wish.
 

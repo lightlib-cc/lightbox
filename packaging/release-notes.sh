@@ -9,7 +9,7 @@
 # The release workflow gives them to the draft release it makes. A tree
 # between two releases, 0.9.0-dev, gets the notes of 0.9.0 as far as they are
 # written. GITHUB_REPOSITORY names the repository whose record of a build is
-# asked for; it is OzkrAC/lightbox where nothing sets it.
+# asked for; it is lightlib-cc/lightbox where nothing sets it.
 
 set -eu
 
@@ -19,7 +19,7 @@ version=$(sh packaging/version.sh)
 release=${version%-dev}
 deb=$(sh packaging/version.sh deb)
 xbps=$(sh packaging/version.sh xbps)
-repo=${GITHUB_REPOSITORY:-OzkrAC/lightbox}
+repo=${GITHUB_REPOSITORY:-lightlib-cc/lightbox}
 
 awk -v head="## $release" '
     $0 == head       { on = 1; found = 1; next }

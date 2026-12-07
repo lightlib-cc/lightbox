@@ -1,7 +1,7 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: lightbox
-Upstream-Contact: https://github.com/OzkrAC/lightbox/issues
-Source: https://github.com/OzkrAC/lightbox
+Upstream-Contact: https://github.com/lightlib-cc/lightbox/issues
+Source: https://github.com/lightlib-cc/lightbox
 
 Files: *
 Copyright: 2026 Oscar A C

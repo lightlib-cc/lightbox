@@ -4,9 +4,9 @@ Priority: optional
 Maintainer: OzkrAC <OzkrAC@users.noreply.github.com>
 Build-Depends: debhelper-compat (= 13), gcc (>= 4:13), ninja-build
 Standards-Version: 4.7.0
-Homepage: https://github.com/OzkrAC/lightbox
-Vcs-Git: https://github.com/OzkrAC/lightbox.git
-Vcs-Browser: https://github.com/OzkrAC/lightbox
+Homepage: https://github.com/lightlib-cc/lightbox
+Vcs-Git: https://github.com/lightlib-cc/lightbox.git
+Vcs-Browser: https://github.com/lightlib-cc/lightbox
 Rules-Requires-Root: no
 
 Package: lightbox

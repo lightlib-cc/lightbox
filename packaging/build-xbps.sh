@@ -62,8 +62,8 @@ for a in "$arch" "$arch-musl"; do
         --pkgver "$pkgver" \
         --desc "Minimal, secure container runtime in one static binary" \
         --long-desc "lightbox turns a directory that holds a Linux root filesystem into containers, with a sandbox that is on by default, no daemon and no C library." \
-        --homepage "https://github.com/OzkrAC/lightbox" \
-        --changelog "https://github.com/OzkrAC/lightbox/blob/main/CHANGELOG.md" \
+        --homepage "https://github.com/lightlib-cc/lightbox" \
+        --changelog "https://github.com/lightlib-cc/lightbox/blob/main/CHANGELOG.md" \
         --license "MIT" \
         --maintainer "OzkrAC <OzkrAC@users.noreply.github.com>" \
         --dependencies "iptables>=0" \

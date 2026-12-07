@@ -13,7 +13,7 @@ docs.css
 # lightbox {#top}
 
 {.brief}
-A minimal, secure container runtime for Linux: one static binary with no libc and no daemon, built on [lightc](https://github.com/OzkrAC/lightc). It makes the system calls it needs itself, a container's network among them, and every container it starts is sandboxed unless you say otherwise.
+A minimal, secure container runtime for Linux: one static binary with no libc and no daemon, built on [lightc](https://github.com/lightlib-cc/lightc). It makes the system calls it needs itself, a container's network among them, and every container it starts is sandboxed unless you say otherwise.
 
 ::toc
 
@@ -41,7 +41,7 @@ Three things hold throughout:
 - **Nothing happens in the background.** lightbox has no daemon. A container's PID 1 is lightbox itself, which reaps what the container leaves, keeps its lifetime and shuts it down. What is known about a container is in files: its configuration under `container_dir`, and its state under `run_dir` while it runs. [How it works](internals.html) follows a container from `create` to `rm`.
 - **The kernel is the only library.** lightbox is linked against lightc and nothing else, and it sets up namespaces, mounts, cgroups and the network with system calls of its own. On the host it runs a few tools and no others: `iptables` with `iptables-restore`, and for IPv6 `ip6tables`, or `nft`, for the firewall, and `cp` and `rm` for a container's files. Nothing from an image runs before its `/init.sh`.
 
-lightbox runs on Linux. On macOS it runs in a Linux virtual machine, and on Windows in WSL2. A [release](https://github.com/OzkrAC/lightbox/releases) holds it as a package for Debian and Ubuntu and for Void Linux, and as source that builds with `make`; it is under the MIT licence.
+lightbox runs on Linux. On macOS it runs in a Linux virtual machine, and on Windows in WSL2. A [release](https://github.com/lightlib-cc/lightbox/releases) holds it as a package for Debian and Ubuntu and for Void Linux, and as source that builds with `make`; it is under the MIT licence.
 
 ## What a container is {#container}
 
@@ -123,11 +123,11 @@ sudo lightbox run --profile agent --workspace "$PWD" --timeout 10m -- make test
 
 ## Releases {#releases}
 
-These pages describe the release named at the top of the page. The [changelog](https://github.com/OzkrAC/lightbox/blob/main/CHANGELOG.md) lists what changed in each release for someone who uses lightbox, newest first, with the changes you may have to act on at the top of each.
+These pages describe the release named at the top of the page. The [changelog](https://github.com/lightlib-cc/lightbox/blob/main/CHANGELOG.md) lists what changed in each release for someone who uses lightbox, newest first, with the changes you may have to act on at the top of each.
 
 `lightbox --version` prints the version of lightbox and of the lightc it was built with. A version that ends in `-dev` is a build between two releases.
 
 {.source}
-The source is at [github.com/OzkrAC/lightbox](https://github.com/OzkrAC/lightbox). These pages are in its `docs/` directory, written as [Luccet](https://luccet.dev) notes.
+The source is at [github.com/lightlib-cc/lightbox](https://github.com/lightlib-cc/lightbox). These pages are in its `docs/` directory, written as [Luccet](https://luccet.dev) notes.
 
 [^start]: The median of ten starts in the continuous integration of 0.8.0 on GitHub's x86_64 runners, and 16 ms on its aarch64 runners. `sudo make bench` measures it on your own host.
