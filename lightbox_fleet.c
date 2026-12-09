@@ -2,8 +2,8 @@
  * Boxes on other machines over SSH (ROADMAP Track H).
  *
  * A fleet's file names hosts and the boxes that are to run on them, and
- * lightbox fleet plan says what would make each host have them. It runs as
- * whoever calls it, on a machine that need not have a box or a lightbox.conf
+ * lightbox fleet plan says what would make each host have them, and lightbox
+ * fleet apply says it and does it. Both run as whoever calls them, on a machine that need not have a box or a lightbox.conf
  * of its own: ssh carries every command to lightbox on the host, the
  * caller's keys and known_hosts are all the authentication there is, and
  * nothing listens on a host that did not before.
@@ -236,41 +236,60 @@ static bool key_repeats(const char *key) {
     return streq(key, "vol") || streq(key, "device") || streq(key, "link") || streq(key, "dns") || streq(key, "publish");
 }
 
-/* What create would be asked for a box, by create's own parser: each line of
- * the file is an option of create's, with its line named where it is not one. */
+/* What the file gives a box for a key, or NULL */
+static const char *box_given(const struct fleet_box *box, const char *key) {
+    for (size_t l = box->first; l < box->first + box->count; l++)
+        if (streq(fleet_lines[l].key, key))
+            return fleet_lines[l].value;
+    return NULL;
+}
+
+/*
+ * The options of create a box has, one a call from *l = 0 on, in the order
+ * of the file, and --restart always at their end where the file has none: a
+ * box of a fleet runs on when nobody looks after it, started again after any
+ * end, and at boot. *value is NULL for an option that takes none. False when
+ * there is no more.
+ */
+static bool box_option(const struct fleet_box *box, size_t *l, const char **option, const char **value) {
+    while (*l < box->count) {
+        const struct fleet_line *line = &fleet_lines[box->first + (*l)++];
+        if (streq(line->key, "host") || streq(line->key, "ip"))
+            continue;
+        at_line = line->line;
+        bool takes_value;
+        *option = create_option_of(line->key, &takes_value);
+        if (!*option)
+            die2("Error: a box has host, ip and the options of create, and not: ", line->key);
+        *value = takes_value ? line->value : NULL;
+        if (!takes_value && !flag_value(line->key, line->value))
+            continue;
+        return true;
+    }
+    at_line = box->line;
+    if ((*l)++ > box->count || box_given(box, "restart"))
+        return false;
+    *option = "--restart";
+    *value = "always";
+    return true;
+}
+
+/* What create would be asked for a box, by create's own parser, with the
+ * line named of an option it does not take. */
 static void box_request(const struct fleet_box *box, create_request *request) {
-    bool restart = false;
     create_request_init(request);
     request->address = box->address;
-    for (size_t l = box->first; l <= box->first + box->count; l++) {
-        const char *option, *value;
-        bool takes_value = true;
-        if (l == box->first + box->count) {
-            /* a box of a fleet runs on when nobody looks after it: started
-             * again after any end, and at boot, unless the file says no */
-            if (restart)
-                break;
-            option = "--restart";
-            value = "always";
-            at_line = box->line;
-        } else {
-            const struct fleet_line *line = &fleet_lines[l];
-            if (streq(line->key, "host") || streq(line->key, "ip"))
-                continue;
-            at_line = line->line;
-            option = create_option_of(line->key, &takes_value);
-            value = line->value;
-            if (!option)
-                die2("Error: a box has host, ip and the options of create, and not: ", line->key);
-            if (streq(option, "--restart"))
-                restart = true;
-            if (!takes_value && !flag_value(line->key, value))
-                continue;
-        }
+    const char *option, *value;
+    size_t length = 0;
+    for (size_t l = 0; box_option(box, &l, &option, &value); ) {
         char *argv[2] = { (char *)(uintptr_t)option, (char *)(uintptr_t)value };
         int i = 0;
-        create_request_take(request, takes_value ? 2 : 1, argv, &i);
+        create_request_take(request, value ? 2 : 1, argv, &i);
+        length += lc_string_length(option) + (value ? lc_string_length(value) : 0) + 4;     /* blanks and quotes */
     }
+    /* with room for sudo, lightbox's path, the name and the address */
+    if (length > FLEET_COMMAND_MAX - 1024)
+        die("Error: the options of the box are longer than the command a host can be given");
     at_line = box->line;
     create_request_settle(request);
 }
@@ -607,6 +626,12 @@ static void command_word(struct command *c, const char *word) {
         c->at = str_append(c->text, c->at, "'", FLEET_COMMAND_MAX, &c->cut);
 }
 
+/* Is this fleet apply? Every lightbox it runs on a host, ls and inspect too,
+ * is then run with --via fleet, which puts a change in the host's audit log
+ * before it is made: a lightbox that does not know it, one before 0.13.0,
+ * refuses the first of them, with nothing changed there. */
+static bool fleet_applies;
+
 /* lightbox there, after what was put in the command before it: by sudo,
  * which asks for no password, as there is nobody to ask. */
 static void command_lightbox(struct command *c, const struct fleet_host *host) {
@@ -617,6 +642,10 @@ static void command_lightbox(struct command *c, const struct fleet_host *host) {
         command_word(c, "-n");
     }
     command_word(c, host->lightbox);
+    if (fleet_applies) {
+        command_word(c, "--via");
+        command_word(c, "fleet");
+    }
 }
 
 /* ─── A box as its host says it is ──────────────────────────────────────── */
@@ -995,12 +1024,47 @@ struct listed {
 static struct listed listed[MAX_LISTED];
 static int nlisted;
 
-enum { PLAN_CREATE, PLAN_START, PLAN_UPDATE, PLAN_REMAKE, PLAN_SAME, PLAN_OTHER, PLAN_UNKNOWN, PLAN_KINDS };
+enum { PLAN_CREATE, PLAN_START, PLAN_UPDATE, PLAN_REMAKE, PLAN_REMOVE, PLAN_SAME, PLAN_OTHER, PLAN_UNKNOWN, PLAN_KINDS };
 static const char *const plan_words[PLAN_KINDS] = {
     [PLAN_CREATE] = "create", [PLAN_START] = "start", [PLAN_UPDATE] = "update", [PLAN_REMAKE] = "remake",
-    [PLAN_SAME] = "same", [PLAN_OTHER] = "other", [PLAN_UNKNOWN] = "unknown",
+    [PLAN_REMOVE] = "remove", [PLAN_SAME] = "same", [PLAN_OTHER] = "other", [PLAN_UNKNOWN] = "unknown",
 };
 static int plan_counts[PLAN_KINDS];
+static bool fleet_prunes;       /* --prune: a box the file does not name is removed */
+
+/*
+ * What apply has to do, in the order it does it on a host: what goes first,
+ * with its address and its ports; then every new box is made, with nothing
+ * taken down yet and so that a box and those of its links are all there when
+ * one starts; then the limits; then each box to make again, from its check
+ * to its start; and last the new boxes and those that did not run start.
+ */
+enum { DO_REMOVE = 1, DO_CREATE = 2, DO_UPDATE = 4, DO_REMAKE = 8, DO_START = 16 };
+static const struct { int what; const char *word; } step_words[] = {
+    { DO_REMOVE, "remove" }, { DO_CREATE, "create" }, { DO_UPDATE, "update" }, { DO_REMAKE, "remake" }, { DO_START, "start" },
+};
+#define STEP_WORDS (sizeof(step_words) / sizeof(step_words[0]))
+
+struct step {
+    int  host;
+    int  todo;                  /* of DO_: what is left of it */
+    bool up;                    /* it runs, and is stopped before it is removed */
+    const struct fleet_box *box;    /* NULL: not in the file */
+    char name[NAME_MAX_LEN + 1];
+    char ip[IPV4_TEXT_MAX];     /* what a box to make again has now; empty: none */
+};
+#define FLEET_STEPS_MAX 32768
+static struct step steps[FLEET_STEPS_MAX];
+static int nsteps;
+
+static void step_add(int host, int todo, const struct fleet_box *box, const char *name, bool up, const char *ip) {
+    if (nsteps == FLEET_STEPS_MAX)
+        die("Error: the hosts need more than " STRINGIFY(FLEET_STEPS_MAX) " changes, and none was made");
+    struct step *s = &steps[nsteps++];
+    *s = (struct step){ .host = host, .todo = todo, .box = box, .up = up };
+    (void)str_copy(s->name, name, sizeof(s->name));
+    (void)str_copy(s->ip, ip, sizeof(s->ip));
+}
 
 static void plan_line(int kind, const char *name, const char *why, const char *more) {
     plan_counts[kind]++;
@@ -1036,8 +1100,15 @@ static bool host_list(const struct fleet_host *host, struct command *c, struct a
     nlisted = 0;
     if (!host_ask(host, c->text, a))
         return false;
-    if (a->status != 0)
+    if (a->status != 0) {
+        static const char unknown[] = "Error: unknown command: --via";
+        if (fleet_applies && lc_string_starts_with(a->said, a->said_len, unknown, sizeof(unknown) - 1)) {
+            (void)LC_PRINT_LINE(STDERR, "Error: ", host->name, ": the lightbox there is older than 0.13.0, and does not"
+                                " put a fleet's changes in its audit log: fleet apply changes nothing there");
+            return false;
+        }
         return answer_refused(host, "ls", "failed:", a);
+    }
     json_value root;
     json_refusal why;
     if (json_check(a->out, a->out_len, &root, &why) != 0 || json_kind_of(root) != JSON_ARRAY)
@@ -1120,13 +1191,16 @@ static bool state_is_up(const char *state) {
     return streq(state, "running") || streq(state, "restarting");
 }
 
-static void plan_box(const struct fleet_host *host, const struct fleet_box *box, struct listed *l) {
+static void plan_box(int h, const struct fleet_box *box, struct listed *l) {
+    const struct fleet_host *host = &fleet_hosts[h];
     if (!l) {
         plan_line(PLAN_CREATE, box->name, "", "");
+        step_add(h, DO_CREATE | DO_START, box, box->name, false, "");
         return;
     }
     if (streq(l->state, "creating")) {
         plan_line(PLAN_REMAKE, box->name, "", "its create never finished");
+        step_add(h, DO_REMAKE, box, box->name, false, "");
         return;
     }
     static struct box_there there;
@@ -1157,9 +1231,29 @@ static void plan_box(const struct fleet_host *host, const struct fleet_box *box,
         plan_line(PLAN_UPDATE, box->name, d.why, start);
     else
         plan_line(up ? PLAN_SAME : PLAN_START, box->name, "", start);
+    /* one made again keeps the address it has where the file gives none:
+     * the rules of the boxes linked to it name that */
+    if (d.remake)
+        step_add(h, DO_REMAKE, box, box->name, up, wanted.cfg.net == NET_NONE ? "" : there.ip);
+    else if (d.update || !up)
+        step_add(h, (d.update ? DO_UPDATE : 0) | (up ? 0 : DO_START), box, box->name, up, "");
     if (wanted.rootfs && !there.source[0] && streq(there.storage, "overlay"))
         (void)LC_PRINT_LINE(STDERR, "Note: ", host->name, ": inspect there does not say the base of ", box->name,
                             ", which 0.13.0 and later do: its rootfs is not compared");
+}
+
+/* A box of the host's that the file does not name. With --prune it goes, but
+ * for one of a run, which goes with that; one that is being created, by
+ * somebody or by a create that was killed; and one whose name a command
+ * would take for an option. */
+static void plan_other(int h, const struct listed *l) {
+    const char *left = !fleet_prunes ? "not in the file, and left as it is" :
+                       run_box_name(l->name) ? "the box of a run, which removes it" :
+                       streq(l->state, "creating") ? "not in the file, and left: its create has not finished" :
+                       l->name[0] == '-' ? "not in the file, and left: its name begins with a dash" : NULL;
+    plan_line(left ? PLAN_OTHER : PLAN_REMOVE, l->name, "", left ? left : "not in the file");
+    if (!left)
+        step_add(h, DO_REMOVE, NULL, l->name, state_is_up(l->state), "");
 }
 
 static bool plan_host(int h, struct command *c, struct answer *a) {
@@ -1183,19 +1277,151 @@ static bool plan_host(int h, struct command *c, struct answer *a) {
     int unknown = plan_counts[PLAN_UNKNOWN];
     for (int b = 0; b < fleet_nboxes; b++)
         if (fleet_boxes[b].hosts & ((uint64_t)1 << h))
-            plan_box(host, &fleet_boxes[b], listed_of(fleet_boxes[b].name));
+            plan_box(h, &fleet_boxes[b], listed_of(fleet_boxes[b].name));
     for (int i = 0; i < nlisted; i++)
         if (!listed[i].of_fleet)
-            plan_line(PLAN_OTHER, listed[i].name, "", "not in the file, and left as it is");
+            plan_other(h, &listed[i]);
     if (unknown != plan_counts[PLAN_UNKNOWN])
         print_said(host, a);
     return unknown == plan_counts[PLAN_UNKNOWN];
 }
 
+/* ─── fleet apply ───────────────────────────────────────────────────────── */
+
+enum change { CHANGE_CHECK, CHANGE_CREATE, CHANGE_START, CHANGE_STOP, CHANGE_REMOVE, CHANGE_UPDATE };
+static const struct { const char *command, *done; } change_words[] = {
+    [CHANGE_CHECK] = { "create", NULL }, [CHANGE_CREATE] = { "create", "created" }, [CHANGE_START] = { "start", "started" },
+    [CHANGE_STOP] = { "stop", "stopped" }, [CHANGE_REMOVE] = { "rm", "removed" }, [CHANGE_UPDATE] = { "update", "updated" },
+};
+
+/* create's words for a box after its name: its address, the one it has where
+ * the file gives none, and its options */
+static void command_create(struct command *c, const struct step *s) {
+    if (s->box->address)
+        command_word(c, s->box->address);
+    else if (s->ip[0])
+        command_word(c, s->ip);
+    const char *option, *value;
+    for (size_t l = 0; box_option(s->box, &l, &option, &value); ) {
+        command_word(c, option);
+        if (value)
+            command_word(c, value);
+    }
+}
+
+/* One command of lightbox's on a box of a host, said when it is done; false
+ * when it is not, once that is said. */
+static bool change(enum change what, const struct step *s, struct command *c, struct answer *a) {
+    const struct fleet_host *host = &fleet_hosts[s->host];
+    c->at = 0;
+    c->cut = false;
+    command_lightbox(c, host);
+    if (what == CHANGE_CHECK)
+        command_word(c, "--check");
+    command_word(c, change_words[what].command);
+    command_word(c, s->name);
+    if (what == CHANGE_CHECK || what == CHANGE_CREATE)
+        command_create(c, s);
+    if (what == CHANGE_REMOVE)
+        command_word(c, "-f");
+    static const char *const limits[][2] = { { "mem", "--mem" }, { "pids", "--pids" }, { "cpu", "--cpu" } };
+    for (size_t i = 0; what == CHANGE_UPDATE && i < sizeof(limits) / sizeof(limits[0]); i++) {
+        const char *value = box_given(s->box, limits[i][0]);
+        if (value) {
+            command_word(c, limits[i][1]);
+            command_word(c, value);
+        }
+    }
+    if (c->cut)
+        die2("Error: the options of this box do not fit in one command: ", s->name);
+    if (!host_ask(host, c->text, a)) {
+        if (what != CHANGE_CHECK)
+            (void)LC_PRINT_LINE(STDERR, "Error: whether ", s->name, " was ", change_words[what].done, " on ", host->name,
+                                " is not known here; fleet plan asks it again");
+        return false;
+    }
+    if (a->status != 0) {
+        /* a box that ended by itself meanwhile is no longer there to stop,
+         * and the rm -f that comes next ends one that did not stop */
+        if (what == CHANGE_STOP)
+            return true;
+        char command[NAME_MAX_LEN + 32];
+        (void)LC_FORMAT(command, sizeof(command), what == CHANGE_CHECK ? "--check " : "", change_words[what].command, " ", s->name);
+        return answer_refused(host, command, "failed:", a);
+    }
+    print_said(host, a);        /* a warning of one that was done */
+    if (change_words[what].done)
+        (void)LC_PRINT_LINE(STDOUT, host->name, ": ", s->name, " ", change_words[what].done);
+    return true;
+}
+
+/* A box and the files of its own, gone from its host: asked to stop first,
+ * where it runs, as rm -f kills it */
+static bool remove_box(const struct step *s, struct command *c, struct answer *a) {
+    return (!s->up || change(CHANGE_STOP, s, c, a)) && change(CHANGE_REMOVE, s, c, a);
+}
+
+static bool step_do(struct step *s, int what, struct command *c, struct answer *a) {
+    bool done = false;
+    switch (what) {
+        case DO_REMOVE: done = remove_box(s, c, a); break;
+        case DO_CREATE: done = change(CHANGE_CREATE, s, c, a); break;
+        case DO_UPDATE: done = change(CHANGE_UPDATE, s, c, a); break;
+        case DO_START:  done = change(CHANGE_START, s, c, a); break;
+        case DO_REMAKE:
+            /* the host says that it can make the new one while the old one
+             * still runs: what the file has wrong takes no box down */
+            if (!change(CHANGE_CHECK, s, c, a) || !remove_box(s, c, a))
+                return false;
+            s->todo = DO_CREATE | DO_START;
+            if (!change(CHANGE_CREATE, s, c, a))
+                return false;
+            s->todo = what = DO_START;
+            done = change(CHANGE_START, s, c, a);
+            break;
+    }
+    if (done)
+        s->todo &= ~what;
+    return done;
+}
+
+/* Host by host, in the file's order, and a box at a time: what the plan
+ * says, up to the first that fails. */
+static void fleet_apply(struct command *c, struct answer *a) {
+    bool whole = true;
+    for (int h = 0; h < fleet_nhosts && whole; h++)
+        for (size_t w = 0; w < STEP_WORDS && whole; w++)
+            for (int i = 0; i < nsteps && whole; i++)
+                if (steps[i].host == h && (steps[i].todo & step_words[w].what))
+                    whole = step_do(&steps[i], step_words[w].what, c, a);
+    if (whole) {
+        print_str(STDOUT, nsteps ? "Applied: the hosts have the boxes of the file\n"
+                                 : "Nothing to change: the hosts have the boxes of the file\n");
+        return;
+    }
+    print_str(STDERR, "Error: fleet apply stops at the first failure. What is left to do:\n");
+    for (int i = 0; i < nsteps; i++)
+        for (size_t w = 0; w < STEP_WORDS; w++)
+            if (steps[i].todo & step_words[w].what)
+                (void)LC_PRINT_LINE(STDERR, "  ", fleet_hosts[steps[i].host].name, ": ", step_words[w].word, " ", steps[i].name);
+    lc_kernel_exit(failure_status);
+}
+
 void cmd_fleet(int argc, char **argv, char **envp) {
-    if (argc != 2 || !streq(argv[0], "plan"))
-        die("Usage: lightbox fleet plan <file>");
-    fleet_read(argv[1]);
+    const char *file = NULL;
+    bool known = argc >= 1 && (streq(argv[0], "plan") || streq(argv[0], "apply"));
+    for (int i = 1; i < argc && known; i++) {
+        if (streq(argv[i], "--prune"))
+            fleet_prunes = true;
+        else if (argv[i][0] == '-' || file)
+            known = false;
+        else
+            file = argv[i];
+    }
+    if (!known || !file)
+        die("Usage: lightbox fleet plan|apply <file> [--prune]");
+    fleet_applies = streq(argv[0], "apply");
+    fleet_read(file);
     fleet_env = envp;
     ssh_find();
 
@@ -1224,9 +1450,13 @@ void cmd_fleet(int argc, char **argv, char **envp) {
         print_str(STDOUT, "Plan: no box in the file, and none on its hosts\n");
     if (plan_counts[PLAN_REMAKE])
         print_str(STDOUT, "A box to remake is removed with the files of its own, and created again as the file has it\n");
+    if (plan_counts[PLAN_REMOVE])
+        print_str(STDOUT, "A box to remove goes with the files of its own\n");
     if (failed) {
         (void)LC_PRINT_LINE(STDERR, "Error: ", failed, " of ", fleet_nhosts, fleet_nhosts == 1 ? " host" : " hosts",
-                            " could not be planned for whole");
+                            " could not be planned for whole", fleet_applies ? ", and nothing was changed on any" : "");
         lc_kernel_exit(failure_status);
     }
+    if (fleet_applies)
+        fleet_apply(&command, &answer);
 }

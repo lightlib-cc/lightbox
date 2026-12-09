@@ -341,6 +341,9 @@ const char *create_option_of(const char *name, bool *takes_value);
  * kept (ROADMAP H.1): how many */
 int container_name_servers(const char *name, char out[MAX_DNS][16]);
 
+/* run- and 12 hex digits: the name run gives its box */
+bool run_box_name(const char *name);
+
 /* lightbox fleet (lightbox_fleet.c, ROADMAP Track H): boxes on other
  * machines over SSH. It reads no lightbox.conf: each host has its own. */
 void cmd_fleet(int argc, char **argv, char **envp);
@@ -1629,7 +1632,7 @@ size_t log_filter_end(struct log_filter *f, char *out);
 struct audit_start {
     const char *box, *box_id;           /* box_id empty or NULL: a box made before boxes had one */
     const char *exec_id;                /* <pid>-<start time> of the exec, as its cgroup is named */
-    const char *via;                    /* "exec" or "run" */
+    const char *via;                    /* "exec", "run" or "cp"; "fleet" for a change of fleet apply's */
     int64_t     uid, loginuid;          /* loginuid -1: none */
     const char *user, *workdir, *timeout;   /* as given, or NULL */
     const char *const *env;             /* --env KEY=VALUE, of which the keys are recorded */

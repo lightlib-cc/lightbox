@@ -943,11 +943,13 @@ static const char *io_disk_problem(const char *limit) {
 
 /*
  * The address of a new container: the one asked for, when no container has
- * it, or with none asked for the lowest of the subnet that is free. Decided
+ * it, or with none asked for the lowest of the subnet that is free. One of
+ * its own name, which --check may find, is the one it takes the place of,
+ * and leaves it its address. Decided
  * with the store locked, so that no other create decides at the same time,
  * and from what every container has on record, running or not.
  */
-static void choose_address(const container_network *net, const uint32_t *asked, char out[IPV4_TEXT_MAX]) {
+static void choose_address(const container_network *net, const char *name, const uint32_t *asked, char out[IPV4_TEXT_MAX]) {
     static char names[MAX_LISTED][NAME_MAX_LEN + 1];
     static uint32_t taken[MAX_LISTED];
     static int holder[MAX_LISTED];
@@ -959,7 +961,8 @@ static void choose_address(const container_network *net, const uint32_t *asked, 
     int ntaken = 0;
     for (int i = 0; i < count; i++) {
         char text[IPV4_TEXT_MAX];
-        if (read_container_ip(names[i], text, sizeof(text)) == 0 && parse_ipv4(text, &taken[ntaken]))
+        if (!streq(names[i], name) && read_container_ip(names[i], text, sizeof(text)) == 0 &&
+            parse_ipv4(text, &taken[ntaken]))
             holder[ntaken++] = i;
     }
 
@@ -1747,6 +1750,12 @@ void create_request_settle(create_request *r) {
     }
 }
 
+/* --check before create (ROADMAP H.2): it ends once the host was found to
+ * have what the options need, with nothing made. One of that name may be
+ * there, for which the new one is then the next: fleet apply asks before it
+ * removes the old one. */
+static bool create_checked;
+
 static void cmd_create(int argc, char **argv) {
     if (!create_image)
         require_tool("cp", tool_path_cp());
@@ -1842,7 +1851,7 @@ static void cmd_create(int argc, char **argv) {
     char cdir[MAX_PATH], root[MAX_PATH];
     container_dir_path(cdir, name);
     container_root(root, name);
-    if (lc_file_exists(cdir).value) die2("Error: container already exists: ", name);
+    if (!create_checked && lc_file_exists(cdir).value) die2("Error: container already exists: ", name);
 
     /* The base must be a directory with something in it. A link to one is
      * followed. Checked before anything is created, so a refusal leaves
@@ -1890,7 +1899,13 @@ static void cmd_create(int argc, char **argv) {
     }
     char ip[IPV4_TEXT_MAX] = "";
     if (cfg->net != NET_NONE)
-        choose_address(&net, address_given ? &asked : NULL, ip);
+        choose_address(&net, name, address_given ? &asked : NULL, ip);
+    if (create_checked) {
+        print_str(STDOUT, "This host can make the container '");
+        print_str(STDOUT, name);
+        print_str(STDOUT, "'\n");
+        return;
+    }
     if (cfg->userns) {
         const char *why = userns_allocate(&cfg->uid_start, &cfg->gid_start);
         if (why) {
@@ -3420,6 +3435,9 @@ static bool term_is_plain(const char *term) {
 /* what main was given: exec passes it on when it executes itself again */
 static char **caller_argv;
 static char **caller_env;
+/* --config's path among them, wherever it stood before the command, or NULL:
+ * what a monitor starts its box again with */
+static char *caller_config;
 
 /* Does this process run from a file that cannot be written to? */
 static bool runs_sealed(void) {
@@ -4416,8 +4434,7 @@ static char restart_config_env[sizeof("LIGHTBOX_CONFIG=") + MAX_PATH];
  * from /, by the directory it leaves. One that cannot be is left as it was
  * given, and the restart then says it cannot read the settings. */
 static void monitor_settings_from_root(void) {
-    const char *given = caller_argv && caller_argv[0] && caller_argv[1] && streq(caller_argv[1], "--config")
-                        ? caller_argv[2] : NULL;
+    const char *given = caller_config;
     const char *from_env = env_get(caller_env, "LIGHTBOX_CONFIG");
     if ((!given || given[0] == '/') && (!from_env || !from_env[0] || from_env[0] == '/'))
         return;
@@ -4442,9 +4459,9 @@ static void monitor_settings_from_root(void) {
     int self = lc_kernel_get_process_id();
     int a = 0;
     argv[a++] = lightbox;
-    if (caller_argv && caller_argv[0] && caller_argv[1] && streq(caller_argv[1], "--config") && caller_argv[2]) {
+    if (caller_config) {
         argv[a++] = config_option;
-        argv[a++] = restart_config[0] ? restart_config : caller_argv[2];
+        argv[a++] = restart_config[0] ? restart_config : caller_config;
     }
     argv[a++] = start;
     argv[a++] = (char *)(uintptr_t)end->name;
@@ -7432,7 +7449,7 @@ static void request_term(struct exec_request *req) {
  * writes too. An exec whose start cannot be recorded does not run; one whose
  * end cannot be says so and exits as it would have.
  */
-static const char *exec_via = "exec";       /* "run" in the exec of a run */
+static const char *exec_via = "exec";       /* "run" in the exec of a run, "cp", "fleet" */
 static struct audit_end exec_audit;
 static int64_t exec_audit_started;
 
@@ -7454,7 +7471,8 @@ static void exec_audit_end(int status, bool timed_out) {
     exec_audit.timed_out = timed_out;
     int rc = audit_record_end(&exec_audit);
     if (rc < 0) {
-        audit_failed("Warning: the end of this exec is not in the audit log ", rc);
+        audit_failed(streq(exec_via, "fleet") ? "Warning: the end of this change is not in the audit log "
+                                              : "Warning: the end of this exec is not in the audit log ", rc);
         lc_print_char(STDERR, '\n');
     }
 }
@@ -7484,7 +7502,8 @@ static bool exec_audit_start(const char *name, const container_config *config, c
     int rc = audit_record_start(&a);
     if (rc < 0) {
         audit_failed("Error: cannot write to the audit log ", rc);
-        print_str(STDERR, ", and an exec that it does not record is not run\n");
+        print_str(STDERR, streq(exec_via, "fleet") ? ", and a change that it does not record is not made\n"
+                                                   : ", and an exec that it does not record is not run\n");
         return false;
     }
     exec_audit = (struct audit_end){ .box = name, .box_id = config->id, .exec_id = exec_id };
@@ -8231,6 +8250,16 @@ struct run_box {
     int32_t sfd;
 };
 
+bool run_box_name(const char *name) {
+    const size_t at = sizeof(RUN_NAME_PREFIX) - 1;
+    if (!lc_string_starts_with(name, lc_string_length(name), RUN_NAME_PREFIX, at))
+        return false;
+    size_t digits = 0;
+    while ((name[at + digits] >= '0' && name[at + digits] <= '9') || (name[at + digits] >= 'a' && name[at + digits] <= 'f'))
+        digits++;
+    return digits == 12 && !name[at + digits];
+}
+
 static bool in_list(const char *arg, const char *const *list, size_t n) {
     for (size_t i = 0; i < n; i++)
         if (streq(arg, list[i]))
@@ -8761,7 +8790,10 @@ static const struct { const char *name; const char *text; const char *more; } co
         "                                stop stopped, as a host's init system asks at boot\n", NULL },
     { "fleet",
         "  fleet plan <file>             Say what would make the hosts in <file> have the boxes it names,\n"
-        "                                each asked over ssh as you reach it, and change nothing\n", NULL },
+        "                                each asked over ssh as you reach it, and change nothing\n"
+        "  fleet apply <file>            Say it and do it, a box at a time, up to the first failure. A box\n"
+        "                                to make again goes with the files of its own\n"
+        "         --prune                Remove the boxes of those hosts that <file> does not name\n", NULL },
 };
 #define COMMANDS (sizeof(command_help) / sizeof(command_help[0]))
 
@@ -8796,6 +8828,10 @@ static void print_usage(int32_t fd, const char *command) {
         "\n"
         "  --config <path>                              The lightbox.conf to read (default:\n"
         "                                               $LIGHTBOX_CONFIG, else " CONFIG_ETC_FILE ")\n"
+        "  --check                                      Before create: say whether this host can make\n"
+        "                                               the container, and make nothing\n"
+        "  --via fleet                                  What fleet apply runs a host's lightbox with:\n"
+        "                                               a change is then in the audit log\n"
         "  --help, help [<command>], <command> --help   This text, or a command's part of it\n"
         "  --version                                    The version of lightbox, and of lightc\n");
 }
@@ -8827,6 +8863,53 @@ static void print_usage(int32_t fd, const char *command) {
     lc_kernel_exit(0);
 }
 
+/* ─── --via fleet ───────────────────────────────────────────────────────── */
+
+/*
+ * A command that fleet apply runs on a host (ROADMAP H.2): what changes a
+ * box is in the host's audit log, a line before it is done and one with its
+ * status after, as an exec's is, with via "fleet" and the command's words. A
+ * change that cannot be recorded is not made. The command runs in a child,
+ * which this returns in, as it may end its process wherever it stands.
+ */
+static void via_fleet(char **args, int nargs) {
+    static const char *const asks[] = { "ls", "inspect" };
+    static const char *const changes[] = { "create", "start", "stop", "update", "rm" };
+    if (in_list(args[0], asks, sizeof(asks) / sizeof(asks[0])) || create_checked)
+        return;
+    if (!in_list(args[0], changes, sizeof(changes) / sizeof(changes[0])))
+        die2("Error: --via fleet is for ls, inspect, create, start, stop, update and rm, and not for ", args[0]);
+    if (nargs < 2 || !name_is_valid(args[1]) || args[1][0] == '-')
+        die2("Error: with --via fleet the name of the box comes right after ", args[0]);
+    /* one box a command, as a line of the log names one */
+    if (!streq(args[0], "create") && !streq(args[0], "update") && nargs > 2 && args[2][0] != '-')
+        die2("Error: with --via fleet a command is for one box: ", args[2]);
+    const char *name = args[1];
+    static container_config config;
+    if (container_config_load(name, &config) != NULL)
+        config.id[0] = '\0';        /* not created yet, or not readable */
+
+    static char entry[MAX_PATH];
+    exec_entry_name(entry);
+    exec_via = "fleet";
+    struct exec_request req = { .argv = (const char *const *)(uintptr_t)args };
+    if (!exec_audit_start(name, &config, entry, &req, lc_time_monotonic_ms()))
+        lc_kernel_exit(failure_status);
+    lc_sysret pid = lc_kernel_fork();
+    if (pid < 0)
+        die("Error: cannot make a process for the change");
+    if (pid == 0) {
+        on_failure(NULL);
+        return;
+    }
+    lc_wait_status status;
+    int code = wait_child((int32_t)pid, &status) == 0 ? lc_wait_status_exit_code(&status) : failure_status;
+    if (!config.id[0] && container_config_load(name, &config) != NULL)
+        config.id[0] = '\0';
+    exec_audit_end(code, false);
+    lc_kernel_exit(code);
+}
+
 /* ─── main ──────────────────────────────────────────────────────────────── */
 
 /*
@@ -8852,14 +8935,25 @@ int main(int argc, char **argv, char **envp) {
     caller_argv = argv;
     caller_env = envp;
 
-    /* lightbox [--config <path>] <command> [args] */
+    /* lightbox [--config <path>] [--via fleet] [--check] <command> [args] */
     const char *config = NULL;
+    bool via = false;
     int first = 1;
-    if (argc > 1 && streq(argv[1], "--config")) {
-        if (argc < 3 || !argv[2][0])
-            die("Error: --config needs the path of a lightbox.conf");
-        config = argv[2];
-        first = 3;
+    for (; first < argc; first++) {
+        if (!config && streq(argv[first], "--config")) {
+            if (first + 1 >= argc || !argv[first + 1][0])
+                die("Error: --config needs the path of a lightbox.conf");
+            config = caller_config = argv[++first];
+        } else if (!via && streq(argv[first], "--via")) {
+            if (first + 1 >= argc || !streq(argv[first + 1], "fleet"))
+                die("Error: --via says what runs the command, which is fleet");
+            via = true;
+            first++;
+        } else if (!create_checked && streq(argv[first], "--check")) {
+            create_checked = true;
+        } else {
+            break;
+        }
     }
     if (argc <= first) usage();
     char **args = argv + first;
@@ -8885,11 +8979,16 @@ int main(int argc, char **argv, char **envp) {
     if (nargs > 1 && asks_for_help(args[1]) && help_index(args[0]) >= 0)
         help(args[0]);
 
+    if (create_checked && !streq(args[0], "create"))
+        die2("Error: --check is for create, and not for ", args[0]);
+
     /* boxes on other machines, each with a lightbox.conf of its own: the one
      * of this machine, if there is one, says nothing about them */
     if (streq(args[0], "fleet")) {
         if (config)
             die("Error: fleet reads no lightbox.conf, as each of its hosts has its own: no --config");
+        if (via)
+            die("Error: --via fleet is what fleet apply runs a host's lightbox with, and not for fleet itself");
         cfg_global_init();
         cmd_fleet(nargs - 1, args + 1, envp);
         return 0;
@@ -8898,6 +8997,9 @@ int main(int argc, char **argv, char **envp) {
     /* load configuration: built-in defaults → lightbox.conf → env vars */
     cfg_global_init();
     cfg_global_load(envp, config);
+
+    if (via)
+        via_fleet(args, nargs);
 
     const char *cmd = args[0];
     int sub_argc = nargs - 1;

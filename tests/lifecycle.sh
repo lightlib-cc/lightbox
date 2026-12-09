@@ -1669,8 +1669,9 @@ t_restart_on_failure() {
     sleep 2
     [ "$(state_of rf)" = exited ] || { echo "an end with 0 was followed by a restart: $(state_of rf)"; return 1; }
     # started with --config of a path from where it was run, which its
-    # monitor leaves: its restart reads the same file (ROADMAP M.4)
-    (cd "${LIGHTBOX_CONFIG%/*}" && lb --config "${LIGHTBOX_CONFIG##*/}" start rf >"$OUT/rf.start" 2>&1 </dev/null) ||
+    # monitor leaves: its restart reads the same file (ROADMAP M.4), and
+    # finds it behind another option
+    (cd "${LIGHTBOX_CONFIG%/*}" && lb --via fleet --config "${LIGHTBOX_CONFIG##*/}" start rf >"$OUT/rf.start" 2>&1 </dev/null) ||
         { cat "$OUT/rf.start"; return 1; }
     settled rf || return 1
     pid=$(pid_of rf)
@@ -1760,6 +1761,106 @@ t_boot() {
     done
     said=$(lb boot 2>&1) || { printf '%s\n' "$said"; return 1; }
     [ "$said" = 'No container of --restart always is to be started' ] || { printf '%s\n' "$said"; return 1; }
+}
+
+# fleet apply (ROADMAP H.2) against two hosts, which are this machine under a
+# configuration of its own each, behind an ssh that runs the command in a
+# shell and a sudo that is asked for no password. The boxes of the file are
+# made, started, and to start at boot; a second apply changes nothing and
+# starts nothing again; a changed limit is the running box's, with the same
+# init; a changed option stops the box and makes it again, at its address
+# and without the files it had; one that the host cannot make again runs on;
+# a box the file no longer names stays, and goes with --prune with all it
+# had on the host; and each change is in its host's audit log.
+t_fleet_apply() {
+    local d=$T/fleet h ip1 ip2 pid said
+    mkdir -p "$d/bin" || return 1
+    cat > "$d/bin/ssh" <<'EOF'
+#!/bin/sh
+while [ "$1" != -- ]; do shift || exit 9; done
+LIGHTBOX_CONFIG="$FLEET/$2/lightbox.conf" exec sh -c "$3"
+EOF
+    printf '#!/bin/sh\n[ "$1" = -n ] || exit 9\nshift\nexec "$@"\n' > "$d/bin/sudo"
+    chmod +x "$d/bin/ssh" "$d/bin/sudo" && ln -s "$LB" "$d/bin/lightbox" || return 1
+    for h in one two; do
+        mkdir -p "$d/$h/lb/containers" "$d/$h/run" &&
+            sed -e "s#^lightbox_dir = .*#lightbox_dir = $d/$h/lb#" -e "s#^container_dir = .*#container_dir = $d/$h/lb/containers#" \
+                -e "s#^run_dir = .*#run_dir = $d/$h/run#" "$LIGHTBOX_CONFIG" > "$d/$h/lightbox.conf" || return 1
+    done
+    ip1=$(next_ip) && ip2=$(next_ip) || return 1
+    fleet() { FLEET="$d" PATH="$d/bin:$PATH" env -u LIGHTBOX_CONFIG timeout -k 5 60 "$LB" fleet "$@" >"$OUT/fleet" 2>&1 </dev/null; }
+    on()    { local at=$1; shift; LIGHTBOX_CONFIG="$d/$at/lightbox.conf" C="$d/$at/lb/containers" RUN="$d/$at/run" "$@"; }
+    said()  { grep -qx -- "$1" "$OUT/fleet" || { cat "$OUT/fleet"; echo "not said: $1"; return 1; }; }
+    changes() { # host: what was done there, by the words of the log, each with its status
+        python3 -I -c '
+import json, sys
+lines = [json.loads(l) for l in open(sys.argv[1])]
+of_fleet = [l["exec_id"] for l in lines if l.get("via") == "fleet"]       # and not of this case, an exec
+lines = [l for l in lines if l["exec_id"] in of_fleet]
+assert len(lines) == 2 * len(of_fleet), lines
+assert all(b["event"] == "end" and a["exec_id"] == b["exec_id"] for a, b in zip(lines[::2], lines[1::2])), lines
+print(" ".join("%s:%d" % (a["argv"][0], b["status"]) for a, b in zip(lines[::2], lines[1::2])))' "$d/$1/lb/audit.log"
+    }
+    file() { # the options of fla, and whether flb is in it
+        printf '[host one]\n[host two]\n'
+        printf '[box fla]\nhost = one\nip = %s\n%s\n' "$ip1" "$1"
+        mode_options | sed -E -e 's/^--([^ ]+)$/\1 = true/' -e 's/^--([^ ]+) (.*)$/\1 = \2/'
+        [ -n "${2:-}" ] || return 0
+        printf '[box flb]\nhost = two\nip = %s\n' "$ip2"
+        mode_options | sed -E -e 's/^--([^ ]+)$/\1 = true/' -e 's/^--([^ ]+) (.*)$/\1 = \2/'
+    }
+
+    file 'mem = 64M' both > "$d/file"
+    cat "$d/file"
+    fleet apply "$d/file" || { cat "$OUT/fleet"; return 1; }
+    cat "$OUT/fleet"
+    said 'Plan: 2 create' && said 'Applied: the hosts have the boxes of the file' || return 1
+    on one settled fla && on two settled flb || return 1
+    [ "$(on one sh_in fla 'echo of the fleet')" = 'of the fleet' ] || { echo "nothing can be run in fla"; return 1; }
+    [ -e "$d/one/lb/containers/fla/.boot" ] && [ -e "$d/two/lb/containers/flb/.boot" ] || { echo "they are not started at boot"; return 1; }
+    on one sh_in fla 'echo its own > /root-file' || return 1
+
+    pid=$(on one pid_of fla)
+    fleet apply "$d/file" || { cat "$OUT/fleet"; return 1; }
+    said 'Plan: 2 same' && said 'Nothing to change: the hosts have the boxes of the file' || return 1
+    [ "$(on one pid_of fla)" = "$pid" ] && [ "$(changes one)" = 'create:0 start:0' ] || { changes one; echo "the second apply did something"; return 1; }
+
+    file 'mem = 96M' both > "$d/file"
+    fleet apply "$d/file" || { cat "$OUT/fleet"; return 1; }
+    said 'Plan: 1 update, 1 same' || return 1
+    [ "$(on one pid_of fla)" = "$pid" ] && [ "$(cat "$CG/fla/memory.max")" = 100663296 ] ||
+        { echo "memory.max $(cat "$CG/fla/memory.max"), init $(on one pid_of fla), which was $pid"; return 1; }
+
+    # what the host does not have takes no box down
+    file "$(printf 'mem = 96M\nrootfs = %s/nowhere\nread-only = true' "$d")" both > "$d/file"
+    ! fleet apply "$d/file" || { cat "$OUT/fleet"; echo "a box of no rootfs was made"; return 1; }
+    said 'Error: one: lightbox --check create fla there failed:' && said '  one: remake fla' || return 1
+    [ "$(on one pid_of fla)" = "$pid" ] && [ "$(on one sh_in fla 'cat /root-file')" = 'its own' ] || { echo "the box was touched"; return 1; }
+
+    file "$(printf 'mem = 96M\nread-only = true')" > "$d/file"
+    fleet apply "$d/file" || { cat "$OUT/fleet"; return 1; }
+    cat "$OUT/fleet"
+    said 'Plan: 1 remake, 1 other' && said 'one: fla stopped' && said 'one: fla removed' && said 'one: fla started' || return 1
+    on one settled fla || return 1
+    [ "$(on one pid_of fla)" != "$pid" ] && [ "$(on one addr_of fla)" = "$ip1" ] &&
+        on one refused sh_in fla 'cat /root-file 2>/dev/null' && on one refused sh_in fla ': > /new 2>/dev/null' ||
+        { echo "fla is not a new box of --read-only at its address"; return 1; }
+    [ "$(changes one)" = 'create:0 start:0 update:0 stop:0 rm:0 create:0 start:0' ] || { changes one; echo "the log has something else"; return 1; }
+    on one lb logs --audit fla | grep -q '"via":"fleet"' || { echo "logs --audit does not show them"; return 1; }
+    [ "$(on two state_of flb)" = running ] || { echo "a box the file does not name was touched"; return 1; }
+
+    pid=$(on two pid_of flb)
+    on two port_of flb >/dev/null
+    fleet apply "$d/file" --prune || { cat "$OUT/fleet"; return 1; }
+    cat "$OUT/fleet"
+    said 'Plan: 1 remove, 1 same' && said 'two: flb stopped' && said 'two: flb removed' || return 1
+    [ ! -e "$d/two/lb/containers/flb" ] && wait_until 5 gone "$pid" && on two nothing_left flb || { echo "flb is not gone"; return 1; }
+    [ "$(changes two)" = 'create:0 start:0 stop:0 rm:0' ] || { changes two; return 1; }
+
+    on one port_of fla >/dev/null
+    printf '[host one]\n' > "$d/file"
+    fleet apply "$d/file" --prune || { cat "$OUT/fleet"; return 1; }
+    on one nothing_left fla
 }
 
 # stop is a command that changes a container, so it is where the record of a
@@ -5959,6 +6060,7 @@ if [ "$MODE" = inside ]; then
     check 'a box of --restart on-failure:2 whose hook fails is started again twice, and then stays failed' t_restart_on_failure_gives_up
     check 'a start of a box whose monitor waits to start it ends the wait, and starts it once' t_restart_wait_taken_over
     check 'boot starts the boxes of --restart always that ran and no stop stopped' t_boot
+    check 'fleet apply makes, updates and makes again the boxes of a file on two hosts, and --prune removes' t_fleet_apply
     check 'a container stopped from inside is exited, and cleared away by the next command' t_stopped_from_inside_is_exited
     check 'after a reboot containers are stopped, and start'              t_after_a_reboot
     check 'a container started before the upgrade is seen, and stopped'   t_container_started_before_the_upgrade

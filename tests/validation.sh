@@ -3838,7 +3838,7 @@ if [ -e "$F/$host/says" ]; then cat "$F/$host/says" >&2; fi
 if [ -e "$F/$host/status" ]; then exit "$(cat "$F/$host/status")"; fi
 case $3 in *' ls --json') said=ls ;; *) said=inspect ;; esac
 if [ -e "$F/$host/$said" ]; then cat "$F/$host/$said"; exit 0; fi
-PATH="$F/bin:$PATH" LIGHTBOX_CONFIG="$F/$host/lightbox.conf" exec sh -c "$3"
+PATH="$F/pretend:$F/bin:$PATH" LIGHTBOX_CONFIG="$F/$host/lightbox.conf" exec sh -c "$3"
 SSH
     cat > "$F/bin/sudo" <<'SUDO'
 #!/bin/sh
@@ -3859,7 +3859,27 @@ SUDO
 }
 on()    { local h=$1; shift; HOME="$W/home" LIGHTBOX_CONFIG="$F/$h/lightbox.conf" "$LB" "$@"; }    # host, command...
 # fleet plan of $F/file, as whoever runs the suite, with no lightbox.conf here
-plan()  { HOME="$W/nobody" PATH="$F/bin:$PATH" env -u LIGHTBOX_CONFIG "$LB" fleet plan "$F/file"; }
+plan()  { HOME="$W/nobody" PATH="$F/bin:$PATH" env -u LIGHTBOX_CONFIG "$LB" fleet plan "$F/file" "$@"; }
+apply() { HOME="$W/nobody" PATH="$F/bin:$PATH" env -u LIGHTBOX_CONFIG "$LB" fleet apply "$F/file" "$@"; }
+# what each host was asked so far, a line each, without sudo, lightbox and --via
+asked() {
+    local n=0
+    while [ -e "$F/words.$n" ]; do
+        tail -n 2 "$F/words.$n" | paste -sd' ' | sed -e 's/sudo -n lightbox //g' -e 's/--via fleet //g'
+        n=$((n + 1))
+    done
+}
+# What needs root of lightbox, in a lightbox before the real one on the hosts:
+# start, stop and update are said to be done, and the rest is the real one's.
+pretend() {
+    mkdir -p "$F/pretend"
+    cat > "$F/pretend/lightbox" <<'LB'
+#!/bin/sh
+case "$1 $2 $3" in '--via fleet start'|'--via fleet stop'|'--via fleet update') exit 0 ;; esac
+exec "$F/bin/lightbox" "$@"
+LB
+    chmod +x "$F/pretend/lightbox"
+}
 # a line of the plan: the word, the box, and what it says of it
 planned() { # host, word, box, why
     local line
@@ -4075,10 +4095,10 @@ t_fleet_refusals() {
         PATH="$F/bin:$PATH" "$LB" fleet plan /dev/stdin > "$F/out" 2>&1 && planned web1 create late '' || { cat "$F/out"; bad=1; }
     said=$(lb --config "$CONF" fleet plan "$F/file" 2>&1) && bad=1
     case $said in *'fleet reads no lightbox.conf'*) ;; *) echo "--config: $said"; bad=1 ;; esac
-    for i in '' 'plan' 'plan a b' 'frob a'; do
+    for i in '' 'plan' 'plan a b' 'frob a' 'apply' 'plan --prune' 'plan a --frob' '--prune plan a'; do
         # shellcheck disable=SC2086  # words of their own
         said=$(lb fleet $i 2>&1) && bad=1
-        [ "$said" = 'Usage: lightbox fleet plan <file>' ] || { echo "fleet $i: $said"; bad=1; }
+        [ "$said" = 'Usage: lightbox fleet plan|apply <file> [--prune]' ] || { echo "fleet $i: $said"; bad=1; }
     done
     return $bad
 }
@@ -4180,11 +4200,206 @@ dns: 1.1.1.1' ] || { echo "inspect does not say them"; bad=1; }
     return $bad
 }
 
+# fleet apply against two hosts: what goes is removed first, the new boxes are
+# made before one is taken down, then the limits, then each box to make again,
+# which its host says it can make before the old one is stopped, and then the
+# starts; host by host. A box made again has the address it had. The boxes are
+# then as the file has them, and each change is in its host's audit log.
+t_fleet_apply() {
+    local bad=0 ip id
+    fleet_hosts web1 web2
+    pretend
+    cat > "$F/file" <<EOF
+[host web1]
+[host web2]
+[box again]
+host = web1
+copy = true
+vol = $F/a b:/data:ro
+[box new]
+host = web1 web2
+copy = true
+ip = 10.0.0.77
+[box low]
+host = web1
+copy = true
+mem = 64M
+pids = 9
+EOF
+    on web1 create first --copy && on web1 create again --copy --restart always && on web1 create low --copy --restart always ||
+        return 1
+    ip=$(on web1 inspect again | sed -n 's/^ip: //p')
+    id=$(on web1 inspect again | grep '^id: ')
+    apply --prune > "$F/out" 2> "$F/err" || { cat "$F/out" "$F/err"; return 1; }
+    cat "$F/out" "$F/err"
+    planned web1 remove first 'not in the file' || bad=1
+    grep -qx 'Plan: 2 create, 1 update, 1 remake, 1 remove' "$F/out" &&
+        grep -qx 'A box to remake is removed with the files of its own, and created again as the file has it' "$F/out" &&
+        grep -qx 'A box to remove goes with the files of its own' "$F/out" || { echo "the plan is not said first"; bad=1; }
+    [ "$(sed '1,/^A box to remove/d' "$F/out")" = 'web1: first removed
+web1: new created
+web1: low updated
+web1: again removed
+web1: again created
+web1: again started
+web1: new started
+web1: low started
+web2: new created
+web2: new started
+Applied: the hosts have the boxes of the file' ] || { echo "not what was to be done, or not in that order"; bad=1; }
+    cat > "$F/wanted" <<EOF
+web1 ls --json
+web1 inspect --json again; inspect --json low
+web2 ls --json
+web1 rm first -f
+web1 create new 10.0.0.77 --copy --restart always
+web1 update low --mem 64M --pids 9
+web1 --check create again $ip --copy --vol '$F/a b:/data:ro' --restart always
+web1 rm again -f
+web1 create again $ip --copy --vol '$F/a b:/data:ro' --restart always
+web1 start again
+web1 start new
+web1 start low
+web2 create new 10.0.0.77 --copy --restart always
+web2 start new
+EOF
+    # ls names its boxes in no order that is said
+    asked | sed 's/inspect --json low; inspect --json again/inspect --json again; inspect --json low/' | diff "$F/wanted" - ||
+        { echo "the hosts were asked something else"; bad=1; }
+    ! grep -L -e '--via fleet' "$F"/words.* | grep . || { echo "a command was run without --via fleet"; bad=1; }
+    [ ! -e "$F/web1/data/containers/first" ] && [ "$(on web2 inspect new | grep '^ip: ')" = 'ip: 10.0.0.77' ] &&
+        [ "$(on web1 inspect again | grep '^ip: ')" = "ip: $ip" ] && [ "$(on web1 inspect again | grep '^id: ')" != "$id" ] &&
+        [ "$(on web1 inspect again | grep '^volume: ')" = "volume: $F/a b:/data:ro" ] || { echo "the hosts do not have the boxes"; bad=1; }
+    python3 -I -c '
+import json, sys
+lines = [json.loads(l) for l in open(sys.argv[1])]
+words = [["rm", "first", "-f"], ["create", "new", "10.0.0.77", "--copy", "--restart", "always"], ["rm", "again", "-f"],
+         ["create", "again", sys.argv[2], "--copy", "--vol", sys.argv[3] + "/a b:/data:ro", "--restart", "always"]]
+assert len(lines) == 2 * len(words), lines
+for w, a, b in zip(words, lines[::2], lines[1::2]):
+    assert a["event"] == "start" and a["via"] == "fleet" and a["argv"] == w and a["box"] == w[1], a
+    assert b["event"] == "end" and b["status"] == 0 and b["exec_id"] == a["exec_id"] and b["box"] == w[1], b
+    assert len(b["box_id"]) == 16 and (a["box_id"] is None) == (w[0] == "create"), (a, b)
+' "$F/web1/data/audit.log" "$ip" "$F" || { echo "the audit log does not have the changes"; bad=1; }
+    return $bad
+}
+
+# What ends an apply: a host that is not reached or whose lightbox is too old
+# to record a change, before anything is changed on any; a box that its host
+# cannot make again, with the old one as it was; and a start that fails, after
+# which nothing more is done, on that host or the next, and what is left is
+# said.
+t_fleet_apply_stops() {
+    [ "$(id -u)" -ne 0 ] || return 77       # root's start would start the box
+    local bad=0 before
+    fleet_hosts web1 web2
+    stops() { # what is said on stderr
+        if apply > "$F/out" 2> "$F/err"; then echo "fleet apply ended with 0"; bad=1; fi
+        grep -qF -- "$1" "$F/err" || { cat "$F/out" "$F/err"; echo "not said: $1"; bad=1; }
+    }
+    are() { tree_sum "$F/web1"; tree_sum "$F/web2"; }
+    unchanged() { [ "$before" = "$(are)" ] || { echo "$1: a host was changed"; bad=1; }; }
+    printf '[host web1]\n[host web2]\n[box a]\nhost = web1 web2\ncopy = true\n' > "$F/file"
+    echo 255 > "$F/web2/status"
+    before=$(are)
+    stops 'Error: 1 of 2 hosts could not be planned for whole, and nothing was changed on any'
+    unchanged 'a host that is not reached'
+    echo 1 > "$F/web2/status"; printf 'Error: unknown command: --via\n\nUsage: lightbox\n' > "$F/web2/says"
+    before=$(are)
+    stops 'Error: web2: the lightbox there is older than 0.13.0, and does not put a fleet'"'"'s changes in its audit log'
+    ! grep -q Usage "$F/err" || { echo "the usage of the old one was said"; bad=1; }
+    unchanged 'a lightbox that is too old'
+    python3 -I -c 'import os, sys; [os.unlink(p) for p in sys.argv[1:]]' "$F/web2/status" "$F/web2/says"
+
+    # an ordinary user's start is refused, as root's is that fails
+    stops 'Error: web1: lightbox start a there failed:'
+    [ "$(sed -n '/What is left to do/,$p' "$F/err")" = 'Error: fleet apply stops at the first failure. What is left to do:
+  web1: start a
+  web2: create a
+  web2: start a' ] || { cat "$F/err"; echo "what is left is not said"; bad=1; }
+    grep -qx '  web1: Error: lightbox start must be run as root' "$F/err" && grep -qx 'web1: a created' "$F/out" ||
+        { cat "$F/out" "$F/err"; bad=1; }
+    [ -d "$F/web1/data/containers/a" ] && [ ! -e "$F/web2/data/containers/a" ] || { echo "more or less was done"; bad=1; }
+    tail -n 1 "$F/web1/data/audit.log" | grep -q '"event":"end".*"status":1,' || { echo "the start that failed is not in the log"; bad=1; }
+
+    # what the file has wrong takes no box down
+    on web1 create b --copy --restart always >/dev/null || return 1
+    printf '[host web1]\n[host web2]\n[box b]\nhost = web1\ncopy = true\nrootfs = %s\nread-only = true\n' "$F/not-here" > "$F/file"
+    before=$(are)
+    stops 'Error: web1: lightbox --check create b there failed:'
+    grep -qx "  web1: Error: base rootfs does not exist: $F/not-here" "$F/err" && grep -qx '  web1: remake b' "$F/err" ||
+        { cat "$F/err"; bad=1; }
+    unchanged 'a box that cannot be made again'
+    return $bad
+}
+
+# --prune leaves the box of a run, which removes it, one that is being made
+# and one whose name a command takes for an option; without it every box that
+# the file does not name is left.
+t_fleet_prune() {
+    local bad=0 n
+    fleet_hosts web1
+    printf '[host web1]\n' > "$F/file"
+    for n in run-0123456789ab run-0123456789abc run-web gone made; do on web1 create $n --copy >/dev/null || return 1; done
+    : > "$F/web1/data/containers/made/.creating"
+    apply > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
+    grep -qx 'Plan: 5 other' "$F/out" && grep -qx 'Nothing to change: the hosts have the boxes of the file' "$F/out" || { cat "$F/out"; bad=1; }
+    plan --prune > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
+    planned web1 remove gone 'not in the file' && planned web1 other made 'not in the file, and left: its create has not finished' || bad=1
+    [ -d "$F/web1/data/containers/gone" ] || { echo "plan --prune removed a box"; bad=1; }
+    apply --prune > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
+    cat "$F/out"
+    planned web1 other run-0123456789ab 'the box of a run, which removes it' || bad=1
+    [ "$(ls "$F/web1/data/containers")" = 'made
+run-0123456789ab' ] || { ls "$F/web1/data/containers"; echo "not the boxes to leave"; bad=1; }
+    return $bad
+}
+
+# create's --check says what create would, and makes nothing: for a box that
+# is there too, whose own address is not taken for another's. --via fleet is
+# for the commands of a fleet, of one box each, and a change that the audit
+# log cannot take is not made.
+t_check_and_via() {
+    local bad=0 before said
+    fleet_hosts web1
+    on web1 create here 10.0.0.50 --copy >/dev/null || return 1
+    before=$(tree_sum "$F/web1")
+    says() { # what, words...
+        local want=$1
+        shift
+        said=$(on web1 "$@" 2>&1)
+        case $said in "$want"*) ;; *) echo "$*: $said"; bad=1 ;; esac
+    }
+    says "This host can make the container 'here'" --check create here 10.0.0.50 --copy --mem 64M
+    says "This host can make the container 'there'" --via fleet --check create there --copy
+    says 'Error: a container cannot have the address 10.0.0.50: it is the address of' --check create there 10.0.0.50
+    says 'Error: base rootfs does not exist: /not/here' --check create here --rootfs /not/here
+    says 'Error: there is no base snapshot 0123456789ab' --check create here --base 0123456789ab
+    says 'Error: --mem takes' --check create here --mem lots
+    says 'Error: --check is for create, and not for rm' --check rm here
+    says 'Error: --via says what runs the command, which is fleet' --via me ls
+    says 'Error: --via says what runs the command, which is fleet' --via
+    says 'Error: --via fleet is for ls, inspect, create, start, stop, update and rm, and not for exec' --via fleet exec here true
+    says 'Error: --via fleet is what fleet apply runs' --via fleet fleet plan x
+    says 'Error: with --via fleet the name of the box comes right after rm' --via fleet rm -f here
+    says 'Error: with --via fleet a command is for one box: too' --via fleet rm here too
+    [ "$before" = "$(tree_sum "$F/web1")" ] || { echo "something was made, or logged"; bad=1; }
+    mkdir "$F/web1/data/audit.log"
+    says 'Error: cannot write to the audit log' --via fleet rm here
+    case $said in *'a change that it does not record is not made') ;; *) echo "$said"; bad=1 ;; esac
+    [ -d "$F/web1/data/containers/here" ] || { echo "a change that was not recorded was made"; bad=1; }
+    return $bad
+}
+
 check 'fleet plan says what each host needs to have the boxes of the file, and changes nothing' t_fleet_plan
 check 'fleet plan asks over ssh with nothing taken on trust, and a host'"'"'s shell reads none of its words' t_fleet_ssh
 check "every option of create is a key of a fleet's box, held to what create takes" t_fleet_options
 check 'what is no fleet is refused before a host is asked, with its line' t_fleet_refusals
 check "a host's answer is not trusted, and one that fails does not stop the others" t_fleet_answers
 check 'inspect says the base and the name servers of a box, which fleet plan compares' t_fleet_base_and_dns
+check 'fleet apply does what the plan says, in an order that takes no box down early, and it is in the audit log' t_fleet_apply
+check 'fleet apply stops at the first failure and says what is left, and a box that cannot be made again stays' t_fleet_apply_stops
+check 'fleet --prune removes the boxes the file does not name, but not one of a run or one being made' t_fleet_prune
+check "create's --check makes nothing, and a change of --via fleet is recorded or not made" t_check_and_via
 
 summary validation
