@@ -1593,8 +1593,13 @@ t_monitor_keeps_the_ttl() {
 
 # --restart (ROADMAP M.2): what a box's state is while its monitor waits to
 # start it again, and a box that runs again with an init that is not this one.
+# The pid is read first, and none is no: between a kill and the monitor's
+# clearing away, the state still says running when the pid's file has gone.
 restarting() { [ "$(state_of "$1")" = restarting ]; }                              # name
-again()      { [ "$(state_of "$1")" = running ] && [ "$(pid_of "$1")" != "$2" ]; }  # name, the init before
+again() { # name, the init before
+    local now
+    now=$(pid_of "$1" 2>/dev/null) && [ -n "$now" ] && [ "$now" != "$2" ] && [ "$(state_of "$1")" = running ]
+}
 
 # --restart always: an init that a kill -9 ended is started again by its
 # monitor, with no command run: restarting for a second, and then running,
