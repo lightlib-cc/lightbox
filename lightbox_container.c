@@ -744,9 +744,6 @@ int config_remove_volumes_at(container_config *config, const char *dst) {
 
 /* ─── The configuration ─────────────────────────────────────────────────── */
 
-/* an oom_score no file and no option can give: none has been given */
-#define OOM_SCORE_UNSET  (OOM_SCORE_MAX + 1)
-
 void container_config_init(container_config *config) {
     *config = (container_config){0};
     config->version = CONTAINER_CONFIG_VERSION;

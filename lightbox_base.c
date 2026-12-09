@@ -72,6 +72,11 @@ static bool base_read(const char *id, char source[MAX_PATH], int64_t *seconds, i
     return true;
 }
 
+bool base_source_read(const char *id, char source[MAX_PATH]) {
+    int64_t seconds, nanos;
+    return base_id_ok(id) && base_read(id, source, &seconds, &nanos);
+}
+
 /* ".<id>.new": the name of a snapshot while it is made */
 static bool base_unfinished_ok(const char *name) {
     static const char suffix[] = ".new";

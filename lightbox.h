@@ -26,7 +26,7 @@
 
 /* What --version says: the release, set when it is tagged, and "-dev" after
  * it on the way to the next one. */
-#define LIGHTBOX_VERSION "0.12.0"
+#define LIGHTBOX_VERSION "0.13.0-dev"
 
 #define MAX_PATH         512
 #define NAME_MAX_LEN     30
@@ -79,6 +79,7 @@ _Static_assert(CONF_MAX > MAX_VOLS * (2 * MAX_PATH + 8) + MAX_DEVICES * (2 * MAX
 #define CPU_PERIOD_US   100000          /* cpu.max: the period a quota is of */
 #define OOM_SCORE_MIN   (-1000)
 #define OOM_SCORE_MAX   1000
+#define OOM_SCORE_UNSET (OOM_SCORE_MAX + 1)     /* not given: lightbox.conf's */
 
 /* Which firewall lightbox puts its rules in, as Docker's firewall-backend. */
 typedef enum { FIREWALL_IPTABLES, FIREWALL_NFTABLES } firewall_backend_kind;
@@ -309,6 +310,40 @@ void port_spec_text(char out[PORT_TEXT_MAX], const port_spec *port);
 lc_sysret relay_listen(uint32_t addr, uint16_t port);
 int relay_port_of(int32_t fd);
 [[noreturn]] void relay_run(const int32_t *listeners, const uint16_t *box_ports, int n, int32_t netns, int32_t ready);
+
+/*
+ * create's options as they were given (lightbox.c), before anything is asked
+ * of a host: cfg has what they say, with no default of lightbox.conf's and
+ * nothing of --profile agent's agent_* settings. The texts are the
+ * arguments'. create_request_take ends the command on what is no option or
+ * not a value of one, and create_request_settle on options that do not go
+ * together; on_failure's function is run first.
+ */
+typedef struct {
+    container_config cfg;
+    const char *address;        /* the address it is to have, which the caller sets; NULL: any */
+    const char *rootfs;         /* --rootfs; NULL: lightbox.conf's */
+    const char *base_id;        /* --base */
+    const char *workspace;
+    bool net_given;
+    bool agent;                 /* --profile agent */
+    bool full_copy;             /* --copy */
+    int  ndns;
+    char dns[MAX_DNS][16];
+} create_request;
+void create_request_init(create_request *r);
+void create_request_take(create_request *r, int argc, char **argv, int *i);
+void create_request_settle(create_request *r);
+/* create's option of this name without its dashes, "mem" for "--mem", and
+ * whether it takes a value; NULL where create has none */
+const char *create_option_of(const char *name, bool *takes_value);
+/* The name servers a container was made to ask, by the resolv.conf create
+ * kept (ROADMAP H.1): how many */
+int container_name_servers(const char *name, char out[MAX_DNS][16]);
+
+/* lightbox fleet (lightbox_fleet.c, ROADMAP Track H): boxes on other
+ * machines over SSH. It reads no lightbox.conf: each host has its own. */
+void cmd_fleet(int argc, char **argv, char **envp);
 
 /* A configuration with nothing in it and no limit given yet. */
 void container_config_init(container_config *config);
@@ -857,6 +892,9 @@ size_t json_count(json_value v);
 #define BASE_ID_LEN  12
 #define BASE_ID_TEXT (BASE_ID_LEN + 1)
 bool base_id_ok(const char *id);
+/* The directory a snapshot was taken of, or the image it was unpacked from:
+ * false where that cannot be read */
+[[nodiscard]] bool base_source_read(const char *id, char source[MAX_PATH]);
 void bases_dir_path(char out[MAX_PATH]);
 /* <bases>/<id>/rootfs: false for an id that is not one */
 bool base_rootfs_path(char out[MAX_PATH], const char *id);

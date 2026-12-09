@@ -1777,7 +1777,7 @@ t_create_device() {
     no() { # what it says, create's options
         local want=$1
         shift
-        said=$(lb create dev 10.0.0.4 "$@" 2>&1) && { echo "create --device $*: succeeded"; lb rm dev >/dev/null 2>&1; bad=1; return; }
+        said=$(lb create dev "$@" 2>&1) && { echo "create --device $*: succeeded"; lb rm dev >/dev/null 2>&1; bad=1; return; }
         case $said in *"$want"*) ;; *) echo "create $*: $said"; bad=1 ;; esac
         [ ! -e "$C/dev" ] || { echo "create $*: the container is there"; bad=1; }
     }
@@ -3814,5 +3814,377 @@ check 'an image goes to a registry and back with skopeo, its base sent once, and
 check "base import makes one snapshot of an image's layers, and create --base a container of it" t_base_import
 check 'import --replace puts an image in the place of the container it continues, and of no other' t_import_replace
 check 'export into the directory of the export before writes the new image, and no snapshot again' t_export_again
+
+# ─── lightbox fleet (ROADMAP Track H) ───────────────────────────────────────
+
+# Hosts that are directories of the case's: an ssh that keeps the words it
+# was given, each on a line, in $F/words.<n>, and runs the command in a real
+# shell, as a host's sshd does, with the lightbox.conf of the host it is for;
+# and a sudo that is refused a password, as ssh -n and sudo -n have it. A
+# host with a file "answers" says what is in it, with the status of its
+# "status", and what is in its "says" on stderr.
+fleet_hosts() { # name...
+    local h
+    F="$W/fleet"
+    mkdir -p "$F/bin"
+    cat > "$F/bin/ssh" <<'SSH'
+#!/bin/sh
+n=$(ls "$F" | grep -c '^words\.')
+printf '%s\n' "$@" > "$F/words.$n"
+while [ "$1" != -- ]; do shift || exit 9; done
+host=${2#*@}
+[ $# -eq 3 ] || exit 9
+if [ -e "$F/$host/says" ]; then cat "$F/$host/says" >&2; fi
+if [ -e "$F/$host/status" ]; then exit "$(cat "$F/$host/status")"; fi
+case $3 in *' ls --json') said=ls ;; *) said=inspect ;; esac
+if [ -e "$F/$host/$said" ]; then cat "$F/$host/$said"; exit 0; fi
+PATH="$F/bin:$PATH" LIGHTBOX_CONFIG="$F/$host/lightbox.conf" exec sh -c "$3"
+SSH
+    cat > "$F/bin/sudo" <<'SUDO'
+#!/bin/sh
+[ "$1" = -n ] || exit 9
+shift
+echo "sudo $*" >> "$F/sudo"
+exec "$@"
+SUDO
+    chmod +x "$F/bin/ssh" "$F/bin/sudo"
+    ln -s "$LB" "$F/bin/lightbox"
+    for h in "$@"; do
+        mkdir -p "$F/$h/data/containers" "$F/$h/run" "$F/$h/cgroup" "$F/$h/base/etc"
+        printf 'root:x:0:0:root:/root:/bin/sh\n' > "$F/$h/base/etc/passwd"
+        printf 'lightbox_dir = %s\nrootfs = %s\ncontainer_dir = %s\nrun_dir = %s\ncgroup_root = %s\n' \
+            "$F/$h/data" "$F/$h/base" "$F/$h/data/containers" "$F/$h/run" "$F/$h/cgroup" > "$F/$h/lightbox.conf"
+    done
+    export F
+}
+on()    { local h=$1; shift; HOME="$W/home" LIGHTBOX_CONFIG="$F/$h/lightbox.conf" "$LB" "$@"; }    # host, command...
+# fleet plan of $F/file, as whoever runs the suite, with no lightbox.conf here
+plan()  { HOME="$W/nobody" PATH="$F/bin:$PATH" env -u LIGHTBOX_CONFIG "$LB" fleet plan "$F/file"; }
+# a line of the plan: the word, the box, and what it says of it
+planned() { # host, word, box, why
+    local line
+    line=$(awk -v h="$1" -v b="$3" '/^[^ ]/ { at = $1 } /^  / && at == h && $2 == b' "$F/out")
+    [ "$(printf '%s\n' "$line" | awk '{ print $1 }')" = "$2" ] &&
+        [ "$(printf '%s\n' "$line" | sed -E 's/^ +[a-z]+ +[^ ]+ *//')" = "$4" ] ||
+        { echo "$1, $3: not '$2' with '$4', but: $line"; return 1; }
+}
+
+# fleet plan against two hosts with real boxes: one to create, to start, to
+# update, to make again and to leave as it is, and one that the file does not
+# name; a size and a number of CPUs written another way are the same; what
+# the file does not say and the host's lightbox.conf gives is not compared,
+# and what create gives is, as --privileged. Nothing on a host changes.
+t_fleet_plan() {
+    local before bad=0
+    fleet_hosts web1 web2
+    cat > "$F/file" <<EOF
+# two machines
+[host web1]
+ssh = deploy@web1
+port = 2222
+[host web2]          # by its name
+
+[box nginx]
+host = web1 web2
+copy = true
+mem = 1G
+cpu = 1.50
+publish = 0.0.0.0:80:80    # the world's
+vol = $F/a b:/data:ro
+restart = on-failure:3
+
+[box api]
+host = web1
+copy = true
+mem = 512M
+
+[box cache]
+host = web2
+net = none
+
+[box same]
+host = web2
+EOF
+    on web1 create nginx --copy --mem 1024M --cpu 1.5 -p 0.0.0.0:80:80/tcp --vol "$F/a b:/data/:ro" --restart on-failure:3 &&
+        on web1 create api --copy --mem 256M --pids 7 --restart always &&
+        on web1 create old --copy &&
+        on web2 create nginx --copy --mem 1G --cpu 1.5 --privileged --net nat -p 8080:80 --vol "$F/a b:/data" --restart on-failure:3 &&
+        on web2 create same --copy --restart always || return 1
+    before=$(tree_sum "$F/web1"; tree_sum "$F/web2")
+    plan > "$F/out" 2> "$F/err" || { cat "$F/out" "$F/err"; return 1; }
+    cat "$F/out" "$F/err"
+    grep -qx 'web1 (deploy@web1)' "$F/out" && grep -qx web2 "$F/out" || { echo "the hosts are not named"; bad=1; }
+    planned web1 start nginx 'it is stopped' || bad=1
+    planned web1 update api 'mem 256M -> 512M; start, as it is stopped' || bad=1
+    planned web1 other old 'not in the file, and left as it is' || bad=1
+    planned web2 remake nginx "privileged true -> false; net nat -> outside; vol +$F/a b:/data:ro, -$F/a b:/data; publish +0.0.0.0:80:80, -127.0.0.1:8080:80" || bad=1
+    planned web2 create cache '' || bad=1
+    planned web2 start same 'it is stopped' || bad=1
+    grep -qx 'Plan: 1 create, 2 start, 1 update, 1 remake, 1 other' "$F/out" &&
+        grep -qx 'A box to remake is removed with the files of its own, and created again as the file has it' "$F/out" ||
+        { echo "the plan is not counted"; bad=1; }
+    [ ! -s "$F/err" ] || { echo "something was said on stderr"; bad=1; }
+    [ "$before" = "$(tree_sum "$F/web1"; tree_sum "$F/web2")" ] || { echo "the plan changed a host"; bad=1; }
+    return $bad
+}
+
+# What a host is asked, and how: ssh asks for no password, takes no host key
+# it does not know, forwards nothing and reads no option out of a host's
+# name; each command is ls or inspect of lightbox, by sudo -n, or with none
+# for root; and a path with what a shell would read in it is one word there.
+t_fleet_ssh() {
+    local bad=0 dir
+    fleet_hosts web1 web2 web3
+    dir="$F/a b;\$(touch $F/ran)&*\`touch $F/ran\`\""
+    mkdir -p "$dir" && ln -s "$LB" "$dir/lightbox" || return 1
+    cat > "$F/file" <<EOF
+[host web1]
+ssh = deploy@web1
+port = 2222
+[host web2]
+ssh = root@web2
+lightbox = $dir/lightbox
+[host web3]
+sudo = false
+ssh = web3
+[box a]
+host = web1 web2
+EOF
+    on web1 create a --copy --restart always && on web2 create a --copy --restart always || return 1
+    plan > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
+    cat "$F/out"
+    planned web2 start a 'it is stopped' || bad=1
+    [ "$(tr '\n' ' ' < "$F/words.0")" = "-n -T -a -x -o BatchMode=yes -o StrictHostKeyChecking=yes -o UpdateHostKeys=no \
+-o ClearAllForwardings=yes -o PermitLocalCommand=no -o RemoteCommand=none -o ControlMaster=no -o ConnectTimeout=10 \
+-o ServerAliveInterval=15 -o ServerAliveCountMax=4 -p 2222 -- deploy@web1 sudo -n lightbox ls --json " ] ||
+        { echo "ssh was given:"; cat "$F/words.0"; bad=1; }
+    [ "$(tail -n 3 "$F/words.1" | tr '\n' ' ')" = "-- deploy@web1 sudo -n lightbox inspect --json a " ] || { tail -n 3 "$F/words.1"; bad=1; }
+    [ "$(tail -n 3 "$F/words.2")" = "--
+root@web2
+'$dir/lightbox' ls --json" ] || { tail -n 3 "$F/words.2"; bad=1; }
+    [ "$(tail -n 3 "$F/words.4" | tr '\n' ' ')" = "-- web3 lightbox ls --json " ] || { tail -n 3 "$F/words.4"; bad=1; }
+    [ "$(cat "$F/sudo")" = "sudo lightbox ls --json
+sudo lightbox inspect --json a" ] || { cat "$F/sudo"; echo "sudo was asked for more or less"; bad=1; }
+    [ ! -e "$F/ran" ] || { echo "a host's shell read the path as its own"; bad=1; }
+    [ ! -e "$F/words.5" ] || { echo "a host with no box of the file's was asked twice"; bad=1; }
+    # an ssh of the directory it is run in is not the caller's
+    if (cd "$F/bin" && PATH=: "$LB" fleet plan "$F/file") > "$F/out" 2>&1; then echo "an ssh of no absolute PATH was run"; bad=1; fi
+    grep -q '^Error: there is no ssh in PATH' "$F/out" || { cat "$F/out"; bad=1; }
+    return $bad
+}
+
+# Every option create --help names is a key of a box without its dashes, held
+# to what create takes, and so are ip and host; nothing else is.
+t_fleet_options() {
+    local bad=0 opt kind value count=0 said
+    fleet_hosts web1
+    while read -r opt kind; do
+        count=$((count + 1))
+        value=true
+        if [ "$kind" = value ]; then
+            case $opt in
+                --mem|--swap|--log-size) value=64M ;;
+                --pids) value=9 ;;
+                --cpu) value=0.5 ;;
+                --io-max) value='8:0 wbps=1048576' ;;
+                --vol) value=/srv/a:/a ;;
+                --device) value=/dev/fuse ;;
+                --rootfs|--workspace) value=/srv/not-here ;;
+                --base) value=0123456789ab ;;
+                --seccomp) value=deny ;;
+                --net) value=nat ;;
+                --oom-score) value=-5 ;;
+                --ttl) value=8h ;;
+                --restart) value=no ;;
+                --link) value=other ;;
+                --dns) value=9.9.9.9 ;;
+                --publish) value=8080:80 ;;
+                --profile) value=agent ;;
+                *) echo "$opt: the case has no value for it"; bad=1; continue ;;
+            esac
+        fi
+        printf '[host web1]\n[box a]\nhost = web1\n%s = %s\n' "${opt#--}" "$value" > "$F/file"
+        plan > "$F/out" 2>&1 && planned web1 create a '' || { cat "$F/out"; echo "${opt#--} = $value is not taken"; bad=1; }
+        printf '[host web1]\n[box a]\nhost = web1\n%s = ,\n' "${opt#--}" > "$F/file"
+        said=$(plan 2>&1) && case $opt in --rootfs) ;; *) echo "${opt#--} = , is taken"; bad=1 ;; esac
+    done <<EOF
+$(lb create --help | awk '{ for (i = 1; i <= 2; i++) if ($i ~ /^--/ && (i == 1 || $1 == "-p,")) { v = $(i + 1); print $i, ((v ~ /^[<\[]/ || v ~ /\|/) ? "value" : "flag") } }')
+EOF
+    echo "create's options that are keys: $count"
+    [ "$count" -ge 26 ] || { echo "create --help names fewer than 26"; bad=1; }
+    return $bad
+}
+
+# What is no fleet is refused before any host is asked, with the line it is
+# on and the section: the file's own words, a host, and a box that create
+# would refuse, of one option or of two that do not go together.
+t_fleet_refusals() {
+    local bad=0 said i
+    fleet_hosts web1
+    no() { # what it says, the line it names, the file
+        printf '%b' "$3" > "$F/file"
+        said=$(plan 2>&1) && { echo "taken: $3"; bad=1; return; }
+        case $said in *"$1"*) ;; *) echo "'$3' says: $said"; bad=1 ;; esac
+        case $2 in "") ;; *) case $said in *"in $F/file, line $2"*) ;; *) echo "'$3' does not name line $2: $said"; bad=1 ;; esac ;; esac
+    }
+    local h='[host web1]\n' b='[host web1]\n[box a]\nhost = web1\n'
+    no 'has no [host <name>]' '' '# nothing\n'
+    no 'a section is [host <name>] or [box <name>]' 1 '[hosts web1]\n'
+    no 'a section is [host <name>] or [box <name>]' 2 '\n[host web1\n'
+    no 'a section is [host <name>] or [box <name>]' 1 '[host]\n'
+    no "a host's name is of" 1 '[host -oProxyCommand=x]\n'
+    no "a host's name is of" 1 '[host web1 web2]\n'
+    no 'two hosts of this name' 2 "$h$h"
+    no "a box's name is 1 to 30" 2 "$h[box a/b]\n"
+    no "a box's name is 1 to 30" 2 "$h[box -a]\n"
+    no 'a line is a section, or <key> = <value>' 2 "${h}port\n"
+    no 'a setting is of a host or of a box' 1 'port = 22\n'
+    no 'there is no value for port' 2 "${h}port =\n"
+    no 'this is given twice: port' 3 "${h}port = 22\nport = 23\n"
+    no 'port is a number from 1 to 65535, not: 0' 2 "${h}port = 0\n"
+    no 'a host has ssh, port, sudo and lightbox, and not: user' 2 "${h}user = me\n"
+    for i in -oProxyCommand=x 'a b' me@ @web1 me@-web1 'web1;x' 'me@web1:22/x' a@b@c; do
+        no "ssh is [<user>@]<host>, as ssh takes it, with port for its port, not: $i" 2 "${h}ssh = $i\n"
+    done
+    no 'sudo is true or false, not: maybe' 2 "${h}sudo = maybe\n"
+    no 'lightbox is the absolute path' 2 "${h}lightbox = bin/lightbox\n"
+    no 'the box has no host = <name>' 2 "$h[box a]\nmem = 1G\n"
+    no 'no host of this name in the file: web9' 3 "$h[box a]\nhost = web1 web9\n"
+    no 'the box names this host twice: web1' 3 "$h[box a]\nhost = web1 web1\n"
+    no 'a host has two boxes of this name: a' 4 "$b[box a]\nhost = web1\n"
+    no 'a box has host, ip and the options of create, and not: memory' 4 "${b}memory = 1G\n"
+    no 'a box has host, ip and the options of create, and not: --mem' 4 "$b--mem = 1G\n"
+    no 'this is given twice: mem' 5 "${b}mem = 1G\nmem = 2G\n"
+    no '--mem takes <number>[K|M|G|T] or max, not: lots' 4 "${b}mem = lots\n"
+    no 'privileged is true or false, not: yes' 4 "${b}privileged = yes\n"
+    no 'ip is an IPv4 address, not: 10.0.0' 4 "${b}ip = 10.0.0\n"
+    no 'there is already a volume at that destination' 5 "${b}vol = /a:/x\nvol = /b:/x\n"
+    no 'a container with --net none has no address: 10.0.0.9' 2 "${b}ip = 10.0.0.9\nnet = none\n"
+    no '--profile agent refuses --privileged' 2 "${b}profile = agent\nprivileged = true\n"
+    no '--workspace takes an absolute path: ws' 2 "${b}workspace = ws\n"
+    for i in "/a'b:/x" '/a\\\\b:/x' '/a!b:/x' '/\0303\0251:/x' '/a\tb\001:/x'; do
+        no 'a line has a quote, a backslash, an exclamation mark or a character that is not ASCII' 4 "${b}vol = $i\n"
+    done
+    no 'has a NUL byte in it' '' "$h\0000$h"
+    head -c 300000 /dev/zero | tr '\0' '#' > "$F/file"
+    said=$(plan 2>&1) && bad=1
+    case $said in *'larger than the 256 KB lightbox reads'*) ;; *) echo "a file of 300000 bytes: $said"; bad=1 ;; esac
+    [ -z "$(ls "$F" | grep '^words')" ] || { echo "a host was asked"; bad=1; }
+    # a file that is a pipe is read to its end
+    { printf '[host web1]\n'; sleep 0.2; printf '[box late]\nhost = web1\n'; } |
+        PATH="$F/bin:$PATH" "$LB" fleet plan /dev/stdin > "$F/out" 2>&1 && planned web1 create late '' || { cat "$F/out"; bad=1; }
+    said=$(lb --config "$CONF" fleet plan "$F/file" 2>&1) && bad=1
+    case $said in *'fleet reads no lightbox.conf'*) ;; *) echo "--config: $said"; bad=1 ;; esac
+    for i in '' 'plan' 'plan a b' 'frob a'; do
+        # shellcheck disable=SC2086  # words of their own
+        said=$(lb fleet $i 2>&1) && bad=1
+        [ "$said" = 'Usage: lightbox fleet plan <file>' ] || { echo "fleet $i: $said"; bad=1; }
+    done
+    return $bad
+}
+
+# What a host answers is somebody else's: one that is not reached, that has no
+# lightbox, that answers with what is no list, more than is read or a box it
+# was not asked for is said, with nothing of it that a terminal would obey,
+# and the hosts after it are planned for all the same; fleet then ends with 1.
+# A running box as the file has it is the same, and an older lightbox's
+# answer, which does not say all of a box, is not taken for one.
+t_fleet_answers() {
+    local bad=0 esc said
+    esc=$(printf '\033')
+    fleet_hosts up down
+    printf '[host down]\n[host up]\n[box a]\nhost = down up\ncopy = true\n' > "$F/file"
+    on up create a --copy --restart always >/dev/null && on up create b --copy >/dev/null || return 1
+    on up ls --json | sed 's/"stopped"/"running"/' > "$F/up.ls"
+    on up inspect a --json | sed 's/"state":"stopped"/"state":"running"/' > "$F/up.a"
+    cp "$F/up.ls" "$F/up/ls" && cp "$F/up.a" "$F/up/inspect" || return 1
+    down() { # what is said of it
+        if plan > "$F/out" 2> "$F/err"; then echo "$1: fleet plan ended with 0"; bad=1; fi
+        grep -qF -- "$1" "$F/err" || { cat "$F/out" "$F/err"; echo "not said: $1"; bad=1; }
+        grep -qx 'Error: 1 of 2 hosts could not be planned for whole' "$F/err" || { echo "$1: not counted"; bad=1; }
+        ! grep -q "$esc" "$F/out" "$F/err" || { echo "$1: an escape of the host's went to the terminal"; bad=1; }
+        planned up same a '' || bad=1
+        python3 -I -c 'import os, sys; [os.unlink(p) for p in sys.argv[1:] if os.path.exists(p)]' \
+            "$F/down/says" "$F/down/status" "$F/down/ls" "$F/down/inspect"
+    }
+    echo 255 > "$F/down/status"; printf 'No ED25519 host key is known for down\r\nHost key %s[31mverification failed.\n' "$esc" > "$F/down/says"
+    down 'Error: down was not reached over ssh, as down:'
+    grep -qx '  down: No ED25519 host key is known for down' "$F/err" &&
+        grep -qx '  down: Host key ?\[31mverification failed.' "$F/err" || { cat "$F/err"; echo "what ssh said is not there"; bad=1; }
+    # with no host that answers there is no plan, and none is said
+    printf '[host down]\n' > "$F/alone"; echo 255 > "$F/down/status"
+    said=$(PATH="$F/bin:$PATH" "$LB" fleet plan "$F/alone" 2>/dev/null) && { echo "a fleet of no host that answers ended with 0"; bad=1; }
+    [ -z "$said" ] || { echo "a plan of no host: $said"; bad=1; }
+    echo 127 > "$F/down/status"; echo 'lightbox: not found' > "$F/down/says"
+    down 'Error: down: lightbox ls there failed:'
+    grep -qx '  down: lightbox: not found' "$F/err" || bad=1
+    echo 'Welcome to down' > "$F/down/ls"
+    down 'Error: down: lightbox ls --json there does not answer with its list of boxes'
+    echo '[{"name":"../../x","ip":"-","status":"running","pid":1}]' > "$F/down/ls"
+    down 'Error: down: lightbox ls --json there does not answer with its list of boxes'
+    printf '[{"name":"a","ip":"-","status":"\\u001b[2J","pid":1}]' > "$F/down/ls"
+    down 'Error: down: lightbox ls --json there does not answer with its list of boxes'
+    # an escape of one character, which is no ASCII control
+    printf '[{"name":"a","ip":"-","status":"\\u009b2J","pid":1}]' > "$F/down/ls"
+    down 'Error: down: lightbox ls --json there does not answer with its list of boxes'
+    python3 -I -c 'import json; print(json.dumps([{"name": "b%d" % i, "ip": "-", "status": "stopped", "pid": None} for i in range(1024)]))' > "$F/down/ls"
+    down 'Error: down: lightbox ls there lists 1024 boxes, the most it does, and there may be more'
+    head -c 5000000 /dev/zero | tr '\0' ' ' > "$F/down/ls"
+    down 'Error: down answers with more than lightbox reads'
+    cp "$F/up.ls" "$F/down/ls"; sed 's/"name":"a"/"name":"b"/' "$F/up.a" > "$F/down/inspect"
+    down 'Error: down: lightbox inspect --json there does not answer with the boxes it was asked for'
+    # one box that cannot be read, or not for whole
+    unread() { # what is said of it, the answer
+        cp "$F/up.ls" "$F/down/ls"; printf '%s' "$2" > "$F/down/inspect"
+        if plan > "$F/out" 2> "$F/err"; then echo "$1: fleet plan ended with 0"; bad=1; fi
+        planned down unknown a "$1" && planned up same a '' || bad=1
+        python3 -I -c 'import os, sys; [os.unlink(p) for p in sys.argv[1:]]' "$F/down/ls" "$F/down/inspect"
+    }
+    unread 'its configuration cannot be read there' ''
+    unread 'inspect there does not say its restart as 0.12.0 and later do' "$(sed 's/"restart":"always",//' "$F/up.a")"
+    unread 'inspect there does not say its mem as 0.12.0 and later do' "$(sed 's/"mem":"[^"]*"/"mem":"lots"/' "$F/up.a")"
+    unread 'inspect there does not say its volumes as 0.12.0 and later do' \
+        "$(sed 's|"volumes":\[\]|"volumes":[{"src":"/a","dst":"/b","ro":1}]|' "$F/up.a")"
+    # a create that was killed left its directory
+    echo '[{"name":"a","ip":"-","status":"creating","pid":null}]' > "$F/down/ls"; : > "$F/down/inspect"
+    plan > "$F/out" 2>&1 && planned down remake a 'its create never finished' || { cat "$F/out"; bad=1; }
+    return $bad
+}
+
+# inspect says the base a box's snapshot was taken of, and the name servers it
+# was made to ask: what fleet plan holds a box's rootfs and dns to.
+t_fleet_base_and_dns() {
+    local bad=0
+    fleet_hosts web1
+    # as a create with an overlay leaves it, which an ordinary user's cannot
+    on web1 create a --copy --restart always --dns 9.9.9.9 --dns 1.1.1.1 >/dev/null || return 1
+    mkdir -p "$F/web1/data/bases/0123456789ab/rootfs" && printf '/srv/alpine\n' > "$F/web1/data/bases/0123456789ab/source" &&
+        echo 'base=0123456789ab' >> "$F/web1/data/containers/a/.conf" || return 1
+    on web1 inspect a | grep -E '^(base|base_source|dns): '
+    [ "$(on web1 inspect a | grep -E '^(base|base_source|dns): ')" = 'base: 0123456789ab
+base_source: /srv/alpine
+dns: 9.9.9.9
+dns: 1.1.1.1' ] || { echo "inspect does not say them"; bad=1; }
+    of() { # word, why, the box's lines
+        printf "[host web1]\n[box a]\nhost = web1\n$3" > "$F/file"
+        plan > "$F/out" 2>&1 && planned web1 "$1" a "$2" || { cat "$F/out"; bad=1; }
+    }
+    of start 'it is stopped' ''
+    of start 'it is stopped' 'rootfs = /srv/alpine/\ndns = 9.9.9.9\ndns = 1.1.1.1\n'
+    of start 'it is stopped' 'base = 0123456789ab\n'
+    of remake 'base 0123456789ab -> 0123456789ac' 'base = 0123456789ac\n'
+    of remake 'rootfs /srv/alpine -> /srv/debian' 'rootfs = /srv/debian\n'
+    of remake 'storage overlay -> copy' 'copy = true\n'
+    of remake 'dns -1.1.1.1' 'dns = 9.9.9.9\n'
+    of remake 'dns in another order' 'dns = 1.1.1.1\ndns = 9.9.9.9\n'
+    return $bad
+}
+
+check 'fleet plan says what each host needs to have the boxes of the file, and changes nothing' t_fleet_plan
+check 'fleet plan asks over ssh with nothing taken on trust, and a host'"'"'s shell reads none of its words' t_fleet_ssh
+check "every option of create is a key of a fleet's box, held to what create takes" t_fleet_options
+check 'what is no fleet is refused before a host is asked, with its line' t_fleet_refusals
+check "a host's answer is not trusted, and one that fails does not stop the others" t_fleet_answers
+check 'inspect says the base and the name servers of a box, which fleet plan compares' t_fleet_base_and_dns
 
 summary validation

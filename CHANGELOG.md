@@ -2,9 +2,36 @@
 
 What changed for someone who uses lightbox, newest first. `ROADMAP.md` has the reasons and the finding each change closes.
 
+## 0.13.0
+
+Not tagged yet: what is written of the next release so far.
+
+The repository is at [github.com/lightlib-cc/lightbox](https://github.com/lightlib-cc/lightbox) since 2026-12-06, and lightc's at `lightlib-cc/lightc`; the pages are at [lightlib-cc.github.io/lightbox](https://lightlib-cc.github.io/lightbox/). A clone made before has `git submodule sync` to run once. A file of 0.9.0 to 0.12.0 is checked with `gh attestation verify <file> --repo OzkrAC/lightbox`, as it was built there.
+
+### Added
+
+- **`lightbox fleet plan <file>` says what would make other machines have the boxes a file names, over SSH.** The file names hosts and boxes, in the style of `lightbox.conf`, and a box's settings are `create`'s options without their dashes, held to what `create` takes before any host is asked:
+
+  ```
+  [host web1]
+  ssh = deploy@web1.lan       # without it, the host's name, an alias of ssh_config's too
+  port = 22                   # with sudo = false where lightbox is run without it, and
+                              # lightbox = <path> where it is not in the PATH there
+
+  [box nginx]
+  host = web1                 # or several, with blanks between
+  rootfs = /srv/alpine        # on the host, as every path
+  mem = 512M
+  publish = 0.0.0.0:80:80
+  read-only = true
+  ```
+
+  For each box it says one word and why: `create`, `start`, `update` for a limit that `update` changes, `remake` for anything else, which only a new box can have, or `same`; and `other` for a box the file does not name. It changes nothing, on any host. It runs as you, with your `ssh`, and needs no root here and no lightbox.conf; on a host it runs `sudo -n lightbox ls --json` and `inspect --json`, so the account there needs a line of sudoers for `lightbox` with no password, or is root's. It asks for no password, refuses a host whose key your `known_hosts` does not have, and forwards nothing. A box of a fleet has `--restart always` unless the file says otherwise. The limits, the OOM score, the log's size, the base and the name servers are compared where the file says them, as a host's own `lightbox.conf` gives them otherwise; everything else always is. A host needs lightbox 0.12.0 or later. A value with a quote, a backslash, an exclamation mark or a character that is not ASCII is refused, as shells read those differently.
+- **`inspect` says the base a container's snapshot was taken of, `base_source`, and the name servers it was made to ask, `dns`.**
+
 ## 0.12.0
 
-lightbox on lightc 0.2, hardened, and supervision. lightbox is built on lightc v0.2.1, and takes from it the system calls, the helpers, the SHA-256 and the gzip decoder it had of its own; the binary is a static PIE with the stack protector and a build ID, and the `.deb` has a package of its debugging symbols beside it. A container's monitor can start it again when it ends by itself, and `lightbox boot` at the host's boot. A container's output goes to its log through its monitor, which stamps each line with its time and keeps the log to a cap. `lightbox cp` copies into and out of a container that does not run, and a container can have IPv6, of a unique local prefix masqueraded behind the host. Each container's port at the bridge is pinned to its MAC address, so that a container of `--privileged --userns` takes nothing that the host sends another. Five changes may need you: the first five entries below.
+Tagged `v0.12.0`, at `b599d01`, the merge of pull request 11. lightbox on lightc 0.2, hardened, and supervision. lightbox is built on lightc v0.2.1, and takes from it the system calls, the helpers, the SHA-256 and the gzip decoder it had of its own; the binary is a static PIE with the stack protector and a build ID, and the `.deb` has a package of its debugging symbols beside it. A container's monitor can start it again when it ends by itself, and `lightbox boot` at the host's boot. A container's output goes to its log through its monitor, which stamps each line with its time and keeps the log to a cap. `lightbox cp` copies into and out of a container that does not run, and a container can have IPv6, of a unique local prefix masqueraded behind the host. Each container's port at the bridge is pinned to its MAC address, so that a container of `--privileged --userns` takes nothing that the host sends another. Five changes may need you: the first five entries below.
 
 ### Changes you may have to act on
 
