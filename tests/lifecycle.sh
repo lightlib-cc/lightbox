@@ -1778,17 +1778,12 @@ t_boot() {
     [ "$said" = 'No container of --restart always is to be started' ] || { printf '%s\n' "$said"; return 1; }
 }
 
-# fleet apply (ROADMAP H.2) against two hosts, which are this machine under a
-# configuration of its own each, behind an ssh that runs the command in a
-# shell and a sudo that is asked for no password. The boxes of the file are
-# made, started, and to start at boot; a second apply changes nothing and
-# starts nothing again; a changed limit is the running box's, with the same
-# init; a changed option stops the box and makes it again, at its address
-# and without the files it had; one that the host cannot make again runs on;
-# a box the file no longer names stays, and goes with --prune with all it
-# had on the host; and each change is in its host's audit log.
-t_fleet_apply() {
-    local d=$T/fleet h ip1 ip2 pid said
+# The hosts of a fleet's file, in $d: this machine under a configuration of
+# its own each, behind an ssh that runs the command in a shell and a sudo that
+# is asked for no password; with what asks them of a fleet and reads what it said.
+fleet_here() { # host...
+    local h
+    d=$T/fleet
     mkdir -p "$d/bin" || return 1
     cat > "$d/bin/ssh" <<'EOF'
 #!/bin/sh
@@ -1797,15 +1792,29 @@ LIGHTBOX_CONFIG="$FLEET/$2/lightbox.conf" exec sh -c "$3"
 EOF
     printf '#!/bin/sh\n[ "$1" = -n ] || exit 9\nshift\nexec "$@"\n' > "$d/bin/sudo"
     chmod +x "$d/bin/ssh" "$d/bin/sudo" && ln -s "$LB" "$d/bin/lightbox" || return 1
-    for h in one two; do
+    for h in "$@"; do
         mkdir -p "$d/$h/lb/containers" "$d/$h/run" &&
             sed -e "s#^lightbox_dir = .*#lightbox_dir = $d/$h/lb#" -e "s#^container_dir = .*#container_dir = $d/$h/lb/containers#" \
                 -e "s#^run_dir = .*#run_dir = $d/$h/run#" "$LIGHTBOX_CONFIG" > "$d/$h/lightbox.conf" || return 1
     done
-    ip1=$(next_ip) && ip2=$(next_ip) || return 1
     fleet() { FLEET="$d" PATH="$d/bin:$PATH" env -u LIGHTBOX_CONFIG timeout -k 5 60 "$LB" fleet "$@" >"$OUT/fleet" 2>&1 </dev/null; }
     on()    { local at=$1; shift; LIGHTBOX_CONFIG="$d/$at/lightbox.conf" C="$d/$at/lb/containers" RUN="$d/$at/run" "$@"; }
     said()  { grep -qx -- "$1" "$OUT/fleet" || { cat "$OUT/fleet"; echo "not said: $1"; return 1; }; }
+    # the options of the mode the suite is run in, as keys of a box
+    mode_keys() { mode_options | sed -E -e 's/^--([^ ]+)$/\1 = true/' -e 's/^--([^ ]+) (.*)$/\1 = \2/'; }
+}
+
+# fleet apply (ROADMAP H.2) against two hosts. The boxes of the file are
+# made, started, and to start at boot; a second apply changes nothing and
+# starts nothing again; a changed limit is the running box's, with the same
+# init; a changed option stops the box and makes it again, at its address
+# and without the files it had; one that the host cannot make again runs on;
+# a box the file no longer names stays, and goes with --prune with all it
+# had on the host; and each change is in its host's audit log.
+t_fleet_apply() {
+    local d ip1 ip2 pid
+    fleet_here one two || return 1
+    ip1=$(next_ip) && ip2=$(next_ip) || return 1
     changes() { # host: what was done there, by the words of the log, each with its status
         python3 -I -c '
 import json, sys
@@ -1819,10 +1828,10 @@ print(" ".join("%s:%d" % (a["argv"][0], b["status"]) for a, b in zip(lines[::2],
     file() { # the options of fla, and whether flb is in it
         printf '[host one]\n[host two]\n'
         printf '[box fla]\nhost = one\nip = %s\n%s\n' "$ip1" "$1"
-        mode_options | sed -E -e 's/^--([^ ]+)$/\1 = true/' -e 's/^--([^ ]+) (.*)$/\1 = \2/'
+        mode_keys
         [ -n "${2:-}" ] || return 0
         printf '[box flb]\nhost = two\nip = %s\n' "$ip2"
-        mode_options | sed -E -e 's/^--([^ ]+)$/\1 = true/' -e 's/^--([^ ]+) (.*)$/\1 = \2/'
+        mode_keys
     }
 
     file 'mem = 64M' both > "$d/file"
@@ -1876,6 +1885,57 @@ print(" ".join("%s:%d" % (a["argv"][0], b["status"]) for a, b in zip(lines[::2],
     printf '[host one]\n' > "$d/file"
     fleet apply "$d/file" --prune || { cat "$OUT/fleet"; return 1; }
     on one nothing_left fla
+}
+
+# A box of an image that is in a directory of the caller's (ROADMAP H.3): the
+# image a container was exported as is sent to the host, is a base there with
+# nothing else left of it, and the box runs on it; a second apply sends
+# nothing, and the box runs on; and of another image the box is made again, at
+# its address, without the files it had.
+t_fleet_image() {
+    local d ip pid id other
+    OVERLAY=1
+    fleet_here one || return 1
+    up flsrc || return 1
+    sh_in flsrc 'echo first > /made-here' && lb stop flsrc >/dev/null && lb export flsrc "$d/first" >/dev/null </dev/null &&
+        start flsrc && sh_in flsrc 'echo second > /made-here' && lb stop flsrc >/dev/null && lb export flsrc "$d/second" >/dev/null </dev/null ||
+        { echo "no images"; return 1; }
+    ip=$(next_ip) || return 1
+    file() { printf '[host one]\n[box flc]\nhost = one\nip = %s\nimage = %s\n' "$ip" "$1"; mode_keys; }
+    bases() { ls -A "$d/one/lb/bases" | paste -sd' '; }
+
+    file first > "$d/file"
+    cat "$d/file"
+    fleet apply "$d/file" || { cat "$OUT/fleet"; return 1; }
+    cat "$OUT/fleet"
+    said 'Plan: 1 copy, 1 create' || return 1
+    id=$(sed -n 's/^one: first copied, as the base \([0-9a-f]\{12\}\)$/\1/p' "$OUT/fleet")
+    [ -n "$id" ] && [ "$(bases)" = "$id" ] || { echo "its bases: $(bases)"; return 1; }
+    on one settled flc || return 1
+    [ "$(on one base_of flc)" = "$id" ] && [ "$(on one sh_in flc 'cat /made-here')" = first ] || { echo "flc is not of the image"; return 1; }
+    on one lb base ls | grep -q "^$id  .*  flc\$" || { on one lb base ls; return 1; }
+    on one sh_in flc 'echo its own > /root-file' || return 1
+
+    pid=$(on one pid_of flc)
+    fleet apply "$d/file" || { cat "$OUT/fleet"; return 1; }
+    said 'Plan: 1 same' && ! grep -q copying "$OUT/fleet" && [ "$(on one pid_of flc)" = "$pid" ] && [ "$(bases)" = "$id" ] ||
+        { cat "$OUT/fleet"; echo "the second apply did something"; return 1; }
+
+    file second > "$d/file"
+    fleet apply "$d/file" || { cat "$OUT/fleet"; return 1; }
+    cat "$OUT/fleet"
+    said 'Plan: 1 copy, 1 remake' && grep -q "^  remake   flc .* image $id -> second\$" "$OUT/fleet" || return 1
+    on one settled flc || return 1
+    other=$(on one base_of flc)
+    [ -n "$other" ] && [ "$other" != "$id" ] && [ "$(on one sh_in flc 'cat /made-here; test -e /root-file || echo gone' | paste -sd' ')" = 'second gone' ] &&
+        [ "$(on one addr_of flc)" = "$ip" ] || { echo "flc is not a new box of the second image at its address"; return 1; }
+    # the base before stays, as another box may be made of it, until base rm
+    on one lb base rm "$id" >/dev/null && [ "$(bases)" = "$other" ] || { echo "its bases: $(bases)"; return 1; }
+
+    on one port_of flc >/dev/null
+    printf '[host one]\n' > "$d/file"
+    fleet apply "$d/file" --prune || { cat "$OUT/fleet"; return 1; }
+    on one nothing_left flc
 }
 
 # stop is a command that changes a container, so it is where the record of a
@@ -6076,6 +6136,7 @@ if [ "$MODE" = inside ]; then
     check 'a start of a box whose monitor waits to start it ends the wait, and starts it once' t_restart_wait_taken_over
     check 'boot starts the boxes of --restart always that ran and no stop stopped' t_boot
     check 'fleet apply makes, updates and makes again the boxes of a file on two hosts, and --prune removes' t_fleet_apply
+    check 'fleet apply sends an image to a host once, and the box runs on it' t_fleet_image
     check 'a container stopped from inside is exited, and cleared away by the next command' t_stopped_from_inside_is_exited
     check 'after a reboot containers are stopped, and start'              t_after_a_reboot
     check 'a container started before the upgrade is seen, and stopped'   t_container_started_before_the_upgrade

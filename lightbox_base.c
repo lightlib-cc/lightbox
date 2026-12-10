@@ -13,11 +13,15 @@
  *                                      export wrote it: its digest and its size
  *                             image    the layers of an image it was unpacked
  *                                      from, a line each, where import made it
+ *                             from     the names in a registry the image was
+ *                                      copied by, a line each, where base
+ *                                      import was told with --from
  *
  * A snapshot is made in .<id>.new and renamed into place when it is whole,
  * so one that a killed command left is never taken for one, and the next
  * snapshot clears it away. The id is 12 hex digits of a hash of the source
- * and the time.
+ * and the time. An image that base import - is sent is in .image-<pid> until
+ * it is unpacked, under a lock of its own.
  */
 
 bool base_id_ok(const char *id) {
@@ -89,6 +93,51 @@ static bool base_unfinished_ok(const char *name) {
     return base_id_ok(id);
 }
 
+/* ".image-<pid>": an image that the base import - of that process is sent */
+#define RECEIVED_PREFIX ".image-"
+
+static bool received_ok(const char *name) {
+    size_t len = lc_string_length(name), prefix = sizeof(RECEIVED_PREFIX) - 1;
+    if (!lc_string_starts_with(name, len, RECEIVED_PREFIX, prefix) || len == prefix || len > prefix + 10)
+        return false;
+    for (size_t i = prefix; i < len; i++)
+        if (name[i] < '0' || name[i] > '9')
+            return false;
+    return true;
+}
+
+/* The lock a base import - holds on the directory it receives an image into,
+ * or a negative number where another process has it. */
+static lc_sysret received_lock(const char *path) {
+    lc_sysret fd = lc_kernel_open_file(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
+    if (fd < 0)
+        return fd;
+    lc_sysret rc = lc_kernel_flock((int32_t)fd, LOCK_EX | LOCK_NB);
+    if (rc < 0) {
+        lc_kernel_close_file((int32_t)fd);
+        return rc;
+    }
+    return fd;
+}
+
+/* Those of commands that were killed: nobody holds the lock of one. An image
+ * is received without the store's lock, as that takes as long as a line
+ * takes; its directory is made and locked under it. */
+static void received_clear(const char *dir, char names[][NAME_MAX_LEN + 1]) {
+    int count = list_entries(dir, received_ok, names, MAX_LISTED, NULL);
+    for (int i = 0; i < count; i++) {
+        char path[MAX_PATH];
+        if (lc_path_join(path, sizeof(path), dir, names[i]).error)
+            continue;
+        lc_sysret fd = received_lock(path);
+        if (fd < 0)
+            continue;
+        require_rm_rf(path);
+        lc_kernel_close_file((int32_t)fd);
+        (void)LC_PRINT_LINE(STDOUT, "Removed an image that was not received whole, which a command that was killed left: ", path);
+    }
+}
+
 /*
  * What a command that was killed while it made a snapshot left in the
  * directory of the bases: a .<id>.new with up to a base's size in it
@@ -104,6 +153,7 @@ void bases_clear_unfinished(void) {
     static char names[MAX_LISTED][NAME_MAX_LEN + 1];
     char dir[MAX_PATH];
     bases_dir_path(dir);
+    received_clear(dir, names);
     int count = list_entries(dir, base_unfinished_ok, names, MAX_LISTED, NULL);
     for (int i = 0; i < count; i++) {
         char path[MAX_PATH];
@@ -312,6 +362,54 @@ static bool base_image_read(const char *id, char layers[BASE_IMAGE_TEXT_MAX]) {
     return true;
 }
 
+/*
+ * <bases>/<id>/from: the names an image of the snapshot's layers was copied
+ * from a registry by, each with its digest, on a line. The digest is of what
+ * the registry has, an index of the image for several architectures most
+ * often, and nothing in the image says it: it is what the importer says, and
+ * fleet plan knows by it whether a host has the image. The newest is last,
+ * and the oldest go where the record is full.
+ */
+#define BASE_FROM_MAX 8192
+
+static size_t base_from_read(const char *id, char text[BASE_FROM_MAX]) {
+    char path[MAX_PATH];
+    int n = base_file_path(path, id, "from") ? read_file(path, text, BASE_FROM_MAX) : -1;
+    text[n > 0 ? n : 0] = '\0';
+    return n > 0 ? (size_t)n : 0;
+}
+
+/* The line at *at, its newline made an end, or NULL after the last */
+static const char *base_from_next(char *text, size_t *at) {
+    if (!text[*at])
+        return NULL;
+    char *line = text + *at;
+    while (text[*at] && text[*at] != '\n') (*at)++;
+    if (text[*at])
+        text[(*at)++] = '\0';
+    return line;
+}
+
+static int base_from_add(const char *id, const char *reference) {
+    static char had[BASE_FROM_MAX], text[BASE_FROM_MAX];
+    size_t len = lc_string_length(reference) + 1, size = base_from_read(id, had), skip = 0;
+    while (size - skip + len >= sizeof(text)) {
+        while (had[skip] && had[skip] != '\n') skip++;
+        skip += had[skip] != '\0';
+    }
+    bool cut = false;
+    size_t pos = str_append(text, 0, had + skip, sizeof(text), &cut);
+    size_t at = skip;
+    for (const char *line; (line = base_from_next(had, &at)); )
+        if (streq(line, reference))
+            return 0;
+    pos = str_append(text, pos, reference, sizeof(text), &cut);
+    (void)str_append(text, pos, "\n", sizeof(text), &cut);
+    char path[MAX_PATH];
+    return cut || !base_file_path(path, id, "from") ||
+           write_text(path, text, MODE_PRIVATE_FILE, LC_FILE_WRITE_ATOMIC).error ? -1 : 0;
+}
+
 bool base_of_layers(const char *layers, char id[BASE_ID_TEXT]) {
     static char ids[MAX_LISTED][NAME_MAX_LEN + 1];
     static char kept[BASE_IMAGE_TEXT_MAX];
@@ -485,8 +583,70 @@ static int base_users(const char *id, char *out, size_t max) {
     return users;
 }
 
+/* Lines of a text as an array of them */
+static void json_lines(char *text) {
+    size_t at = 0;
+    lc_print_char(STDOUT, '[');
+    for (const char *line, *comma = ""; (line = base_from_next(text, &at)); comma = ",") {
+        print_str(STDOUT, comma);
+        json_string(line);
+    }
+    lc_print_char(STDOUT, ']');
+}
+
+/*
+ * Every snapshot with all that is on record of it, for a program: the layers
+ * of the image it was unpacked from, the digest an export wrote it as, and
+ * the names it has in registries, by which fleet plan knows what a host has.
+ */
+static void base_ls_json(void) {
+    static char ids[MAX_LISTED][NAME_MAX_LEN + 1], names[MAX_LISTED][NAME_MAX_LEN + 1], of[MAX_LISTED][BASE_ID_TEXT];
+    static char layers[BASE_IMAGE_TEXT_MAX], from[BASE_FROM_MAX];
+    static container_config config;
+    int count = list_bases(ids, MAX_LISTED), ncontainers = list_containers(names, MAX_LISTED, NULL);
+    for (int c = 0; c < ncontainers; c++)
+        (void)str_copy(of[c], container_config_load(names[c], &config) == NULL ? config.base : "", sizeof(of[c]));
+    const char *comma = "";
+    lc_print_char(STDOUT, '[');
+    for (int i = 0; i < count; i++) {
+        char source[MAX_PATH], when[UTC_TEXT_LEN + 1] = { 0 }, digest[LC_SHA256_HEX + 1];
+        int64_t s, n;
+        uint64_t size;
+        if (!base_read(ids[i], source, &s, &n))
+            continue;
+        format_utc(when, s, n);
+        print_str(STDOUT, comma);
+        comma = ",";
+        lc_print_char(STDOUT, '{');
+        json_key("id", true);      json_string(ids[i]);
+        json_key("taken", false);  json_string(when);
+        json_key("source", false); json_string(source);
+        if (!base_image_read(ids[i], layers))
+            layers[0] = '\0';
+        json_key("layers", false); json_lines(layers);
+        json_key("layer", false);
+        if (base_layer_read(ids[i], digest, &size))
+            print_str(STDOUT, "\"" LAYER_RECORD_PREFIX), print_str(STDOUT, digest), lc_print_char(STDOUT, '"');
+        else
+            print_str(STDOUT, "null");
+        (void)base_from_read(ids[i], from);
+        json_key("from", false);   json_lines(from);
+        json_key("containers", false);
+        lc_print_char(STDOUT, '[');
+        for (int c = 0, first = 1; c < ncontainers; c++) {
+            if (!streq(of[c], ids[i]))
+                continue;
+            print_str(STDOUT, first ? "" : ",");
+            json_string(names[c]);
+            first = 0;
+        }
+        print_str(STDOUT, "]}");
+    }
+    print_str(STDOUT, "]\n");
+}
+
 static void base_ls(void) {
-    static char ids[MAX_LISTED][NAME_MAX_LEN + 1];
+    static char ids[MAX_LISTED][NAME_MAX_LEN + 1], from[BASE_FROM_MAX];
     int count = list_bases(ids, MAX_LISTED);
     print_str(STDOUT, "ID            TAKEN (UTC)          SOURCE  CONTAINERS\n");
     for (int i = 0; i < count; i++) {
@@ -499,24 +659,85 @@ static void base_ls(void) {
         when[10] = ' ';
         when[19] = '\0';
         int used = base_users(ids[i], users, sizeof(users));
+        /* the name an image has in its registry says more than its first layer's digest */
+        const char *called = source;
+        (void)base_from_read(ids[i], from);
+        for (size_t at = 0; from[at]; )
+            called = base_from_next(from, &at);
         print_str(STDOUT, ids[i]);
         print_str(STDOUT, "  ");
         print_str(STDOUT, when);
         print_str(STDOUT, "  ");
-        print_str(STDOUT, source);
+        print_str(STDOUT, called);
         print_str(STDOUT, "  ");
         print_str(STDOUT, used ? users : "-");
         lc_print_char(STDOUT, '\n');
     }
 }
 
+/* ─── base import - (ROADMAP H.3) ───────────────────────────────────────── */
+
+static char received[MAX_PATH];     /* the directory; empty: none is made */
+
+static void received_undo(void) {
+    if (received[0])
+        require_rm_rf(received);
+}
+
+static int64_t received_read(void *from, void *data, size_t len) {
+    return lc_kernel_read_retry(*(const int32_t *)from, data, len);
+}
+
+/*
+ * The image that standard input is, a tar archive of its directory, as
+ * lightbox fleet apply sends one: unpacked by the process that unpacks a
+ * layer, which is held to this directory, into one that only root enters,
+ * beside the snapshots. It is read there as any image is, and goes when the
+ * snapshot of it is made, or on any failure.
+ */
+static void image_receive(void) {
+    static tar_reader r;
+    static int32_t in = STDIN;
+    char dir[MAX_PATH], name[sizeof(RECEIVED_PREFIX) + 12], path[MAX_PATH];
+    bases_dir_path(dir);
+    (void)LC_FORMAT(name, sizeof(name), RECEIVED_PREFIX, lc_kernel_get_process_id());
+    if (lc_path_join(path, sizeof(path), dir, name).error)
+        die2("Error: the path of a base snapshot is too long: ", dir);
+
+    int32_t store = store_lock();
+    (void)lc_kernel_mkdirat(AT_FDCWD, dir, MODE_PRIVATE_DIR);       /* it may be there */
+    bases_clear_unfinished();
+    if (lc_file_exists(path).value)
+        require_rm_rf(path);        /* of a process that had this one's number */
+    if (lc_kernel_mkdirat(AT_FDCWD, path, MODE_PRIVATE_DIR) < 0)
+        die2("Error: cannot make a directory for the image in ", dir);
+    lc_bytes_copy(received, path, sizeof(received));
+    on_failure(received_undo);
+    lc_sysret fd = received_lock(received);
+    if (fd < 0)
+        die2("Error: cannot lock the directory for the image: ", received);
+    store_unlock(store);
+
+    r = (tar_reader){ .source = received_read, .from = &in, .source_fd = STDIN, .into = TAR_INTO_COPY, .no_setid = true,
+                      .owner_given = true };
+    if (tar_read_tree(&r, (int32_t)fd) != 0) {
+        (void)LC_PRINT_LINE(STDERR, "Error: what came on standard input is no archive of an image: ", r.failed_at,
+                            r.failed_at[0] ? ": " : "", r.failure ? r.failure : "it could not be read");
+        fail_now();
+    }
+}
+
 void cmd_base(int argc, char **argv) {
     if (argc < 1)
-        die("Usage: lightbox base ls | base rm <id>... | base add <dir> | base import <dir>");
+        die("Usage: lightbox base ls [--json] | base rm <id>... | base add <dir> | base import <dir>|-");
     if (streq(argv[0], "ls")) {
-        if (argc > 1)
-            die2(argv[1][0] == '-' ? "Error: unknown option: " : "Error: unexpected argument: ", argv[1]);
-        base_ls();
+        bool json = argc > 1 && streq(argv[1], "--json");
+        if (argc > 1 + json)
+            die2(argv[1 + json][0] == '-' ? "Error: unknown option: " : "Error: unexpected argument: ", argv[1 + json]);
+        if (json)
+            base_ls_json();
+        else
+            base_ls();
         return;
     }
     if (streq(argv[0], "add")) {
@@ -551,18 +772,63 @@ void cmd_base(int argc, char **argv) {
          * read as import reads one, whole and held to its digests before
          * root is asked for and before anything is made, and is unpacked as
          * import unpacks one. A snapshot that is those layers already is it.
+         * With - the directory is an archive on standard input.
          */
-        if (argc != 2)
-            die(argc < 2 ? "Usage: lightbox base import <dir>" : "Error: base import takes one directory, with an image in it");
+        const char *from = NULL, *given = NULL, *pinned = NULL, *digest;
+        for (int i = 1; i < argc; i++) {
+            if (streq(argv[i], "--digest")) {
+                size_t prefix = sizeof(LAYER_RECORD_PREFIX) - 1;
+                if (pinned || i + 1 >= argc)
+                    die(pinned ? "Error: --digest is given twice" : "Error: --digest needs the digest of the image's manifest");
+                pinned = argv[++i];
+                size_t len = lc_string_length(pinned);
+                if (!lc_string_starts_with(pinned, len, LAYER_RECORD_PREFIX, prefix) ||
+                    !lc_sha256_hex_valid(pinned + prefix, len - prefix))
+                    die2("Error: --digest is sha256:<64 hex digits>, not: ", pinned);
+                pinned += prefix;
+            } else if (streq(argv[i], "--from")) {
+                if (from || i + 1 >= argc)
+                    die(from ? "Error: --from is given twice" : "Error: --from needs the name the image has in its registry");
+                from = argv[++i];
+                const char *why = image_reference(from, &digest);
+                if (why) {
+                    (void)LC_PRINT_LINE(STDERR, "Error: --from is no name of an image in a registry: ", why);
+                    fail_now();
+                }
+            } else if (argv[i][0] == '-' && argv[i][1]) {
+                die2("Error: unknown option: ", argv[i]);
+            } else if (given) {
+                die("Error: base import takes one directory, with an image in it");
+            } else {
+                given = argv[i];
+            }
+        }
+        if (!given)
+            die("Usage: lightbox base import <dir>|- [--digest sha256:<digest>] [--from docker://<registry>/<name>@sha256:<digest>]");
         static image img;
-        image_open(argv[1], &img);
-        require_root("base import");
+        if (streq(given, "-")) {
+            require_root("base import");
+            require_tool("rm", tool_path_rm());
+            image_receive();
+            image_open_received(received, &img);
+        } else {
+            image_open(given, &img);
+            require_root("base import");
+        }
+        if (pinned && !streq(pinned, img.manifest)) {
+            (void)LC_PRINT_LINE(STDERR, "Error: the image is sha256:", img.manifest, ", and not sha256:", pinned, " as --digest has it");
+            fail_now();
+        }
         (void)store_lock();
         char id[BASE_ID_TEXT], layers[24];
         bool took = false;
         image_unpacked unpacked = { 0 };
         if (image_base(&img, img.nlayers, id, &took, &unpacked) != 0)
             die("Error: the image was not unpacked, and no snapshot of it is kept");
+        if (from && base_from_add(id, from) != 0)
+            die2("Error: cannot put on record what the image was copied from, in the snapshot ", id);
+        received_undo();
+        on_failure(NULL);
         int n = img.nlayers, at = (int)sizeof(layers);
         layers[--at] = '\0';
         do { layers[--at] = (char)('0' + n % 10); n /= 10; } while (n);

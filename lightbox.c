@@ -8774,10 +8774,14 @@ static const struct { const char *name; const char *text; const char *more; } co
         "                                digest it is named by first. The limits no option gives are the\n"
         "                                image's, where they are no more than lightbox.conf's; as root\n", NULL },
     { "base",
-        "  base ls                       List the snapshots of bases that containers overlay\n"
+        "  base ls [--json]              List the snapshots of bases that containers overlay\n"
         "  base add <dir>                Take a new snapshot of a base, for the containers made after it\n"
         "  base import <dir>             Unpack the image in <dir>, an OCI image layout as skopeo copies\n"
         "                                one from a registry, into a snapshot, for create --base; as root\n"
+        "  base import -                 The same of a tar archive of such a directory on standard input\n"
+        "         --digest sha256:<hex>  Refuse an image whose manifest has another digest\n"
+        "         --from <name>          The name it has in its registry, for base ls to show:\n"
+        "                                docker://<registry>/<name>@sha256:<digest>\n"
         "  base rm <id>...               Remove snapshots that no container uses\n", NULL },
     { "setup",
         "  setup                         Setup host networking\n"
@@ -8874,19 +8878,23 @@ static void print_usage(int32_t fd, const char *command) {
  */
 static void via_fleet(char **args, int nargs) {
     static const char *const asks[] = { "ls", "inspect" };
+    static const char *const bases[] = { "ls", "import" };
     static const char *const changes[] = { "create", "start", "stop", "update", "rm" };
-    if (in_list(args[0], asks, sizeof(asks) / sizeof(asks[0])) || create_checked)
+    /* a base is of no box: its lines have null for one */
+    bool base = streq(args[0], "base") && nargs > 1 && in_list(args[1], bases, sizeof(bases) / sizeof(bases[0]));
+    if (in_list(args[0], asks, sizeof(asks) / sizeof(asks[0])) || create_checked || (base && streq(args[1], "ls")))
         return;
-    if (!in_list(args[0], changes, sizeof(changes) / sizeof(changes[0])))
-        die2("Error: --via fleet is for ls, inspect, create, start, stop, update and rm, and not for ", args[0]);
-    if (nargs < 2 || !name_is_valid(args[1]) || args[1][0] == '-')
+    if (!base && !in_list(args[0], changes, sizeof(changes) / sizeof(changes[0])))
+        die2("Error: --via fleet is for ls, inspect, create, start, stop, update, rm, base ls and base import, and not for ",
+             args[0]);
+    if (!base && (nargs < 2 || !name_is_valid(args[1]) || args[1][0] == '-'))
         die2("Error: with --via fleet the name of the box comes right after ", args[0]);
     /* one box a command, as a line of the log names one */
-    if (!streq(args[0], "create") && !streq(args[0], "update") && nargs > 2 && args[2][0] != '-')
+    if (!base && !streq(args[0], "create") && !streq(args[0], "update") && nargs > 2 && args[2][0] != '-')
         die2("Error: with --via fleet a command is for one box: ", args[2]);
-    const char *name = args[1];
+    const char *name = base ? NULL : args[1];
     static container_config config;
-    if (container_config_load(name, &config) != NULL)
+    if (base || container_config_load(name, &config) != NULL)
         config.id[0] = '\0';        /* not created yet, or not readable */
 
     static char entry[MAX_PATH];
@@ -8904,7 +8912,7 @@ static void via_fleet(char **args, int nargs) {
     }
     lc_wait_status status;
     int code = wait_child((int32_t)pid, &status) == 0 ? lc_wait_status_exit_code(&status) : failure_status;
-    if (!config.id[0] && container_config_load(name, &config) != NULL)
+    if (!base && !config.id[0] && container_config_load(name, &config) != NULL)
         config.id[0] = '\0';
     exec_audit_end(code, false);
     lc_kernel_exit(code);

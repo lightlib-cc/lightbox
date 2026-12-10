@@ -3,10 +3,11 @@
  *
  * A fleet's file names hosts and the boxes that are to run on them, and
  * lightbox fleet plan says what would make each host have them, and lightbox
- * fleet apply says it and does it. Both run as whoever calls them, on a machine that need not have a box or a lightbox.conf
- * of its own: ssh carries every command to lightbox on the host, the
- * caller's keys and known_hosts are all the authentication there is, and
- * nothing listens on a host that did not before.
+ * fleet apply says it and does it. Both run as whoever calls them, on a
+ * machine that need not have a box or a lightbox.conf of its own: ssh carries
+ * every command to lightbox on the host, the caller's keys and known_hosts
+ * are all the authentication there is, and nothing listens on a host that
+ * did not before.
  *
  *   [host web1]
  *   ssh = deploy@web1.lan       # without it, the host's name: an alias of ssh_config's too
@@ -21,6 +22,12 @@
  *   mem = 512M
  *   publish = 0.0.0.0:80:80
  *   read-only = true
+ *
+ *   [box app]
+ *   host = web1
+ *   image = images/app          # in the place of rootfs: an image here, in a directory, which
+ *                               # apply sends to the host, or docker://<registry>/<name>@sha256:
+ *                               # <digest>, which the host's skopeo copies
  *
  * What goes to a host is the one thing here that could do more than was
  * meant, as ssh hands it to a shell there. It is made of lightbox's own
@@ -48,6 +55,7 @@
 #define FLEET_COMMAND_MAX ((size_t)120 * 1024)
 #define FLEET_ANSWER_MAX  ((size_t)4 << 20)
 #define FLEET_SAID_MAX    4096                  /* of what ssh and the host say on stderr */
+#define FLEET_IMAGES_MAX  64                    /* a bit each of a host's base */
 
 /* ─── The file ──────────────────────────────────────────────────────────── */
 
@@ -72,6 +80,15 @@ struct fleet_box {
     uint64_t    hosts;
     int         line;
     size_t      first, count;   /* its lines of fleet_lines */
+    int         image;          /* of fleet_images; -1: none */
+};
+
+/* What image = names, once for all the boxes that name it */
+struct fleet_image {
+    const char *given;
+    const char *digest;         /* of a name in a registry; NULL: a directory here */
+    image       here;           /* and then what is in it, and its layers as a base keeps them */
+    char        layers[BASE_IMAGE_TEXT_MAX];
 };
 
 static char fleet_text[FLEET_FILE_MAX + 1];     /* cut into the texts the rest points to */
@@ -82,6 +99,12 @@ static struct fleet_box fleet_boxes[FLEET_BOXES_MAX];
 static int fleet_nboxes;
 static struct fleet_line fleet_lines[FLEET_LINES_MAX];
 static size_t fleet_nlines;
+static struct fleet_image fleet_images[FLEET_IMAGES_MAX];
+static int fleet_nimages;
+/* The base each image is on each host, empty where the host has none of it,
+ * and the host that box_option says an image's base of; -1: none yet. */
+static char image_bases[FLEET_HOSTS_MAX][FLEET_IMAGES_MAX][BASE_ID_TEXT];
+static int at_host = -1;
 
 /* Where in the file a failure is: said after what it is, as the parsers of
  * create's options end the command themselves. */
@@ -198,7 +221,7 @@ static void section_begin(char *inside) {
         die("Error: a box's name is 1 to " STRINGIFY(NAME_MAX_LEN) " of [a-zA-Z0-9_-], and does not begin with a dash");
     if (fleet_nboxes == FLEET_BOXES_MAX)
         die("Error: a fleet has at most " STRINGIFY(FLEET_BOXES_MAX) " boxes");
-    fleet_boxes[fleet_nboxes++] = (struct fleet_box){ .name = name, .line = at_line, .first = fleet_nlines };
+    fleet_boxes[fleet_nboxes++] = (struct fleet_box){ .name = name, .line = at_line, .first = fleet_nlines, .image = -1 };
 }
 
 /* The value of a key of the section the last lines are of, or NULL */
@@ -248,8 +271,9 @@ static const char *box_given(const struct fleet_box *box, const char *key) {
  * The options of create a box has, one a call from *l = 0 on, in the order
  * of the file, and --restart always at their end where the file has none: a
  * box of a fleet runs on when nobody looks after it, started again after any
- * end, and at boot. *value is NULL for an option that takes none. False when
- * there is no more.
+ * end, and at boot. An image is the base it is on the host in hand, or where
+ * that is not known an id that is none, for create's parser to see one.
+ * *value is NULL for an option that takes none. False when there is no more.
  */
 static bool box_option(const struct fleet_box *box, size_t *l, const char **option, const char **value) {
     while (*l < box->count) {
@@ -257,10 +281,16 @@ static bool box_option(const struct fleet_box *box, size_t *l, const char **opti
         if (streq(line->key, "host") || streq(line->key, "ip"))
             continue;
         at_line = line->line;
+        if (streq(line->key, "image")) {
+            const char *base = at_host >= 0 && box->image >= 0 ? image_bases[at_host][box->image] : "";
+            *option = "--base";
+            *value = base[0] ? base : "000000000000";
+            return true;
+        }
         bool takes_value;
         *option = create_option_of(line->key, &takes_value);
         if (!*option)
-            die2("Error: a box has host, ip and the options of create, and not: ", line->key);
+            die2("Error: a box has host, ip, image and the options of create, and not: ", line->key);
         *value = takes_value ? line->value : NULL;
         if (!takes_value && !flag_value(line->key, line->value))
             continue;
@@ -325,6 +355,63 @@ static void box_hosts(struct fleet_box *box) {
         box->hosts |= (uint64_t)1 << h;
         names += len;
     }
+}
+
+/*
+ * The image a box names. One in a directory here, from the file's own
+ * directory on where its path is not absolute, is looked at now: what is no
+ * image is refused with its line, and its layers are what a host is asked
+ * for. Its blobs are not read for that; the host holds them to their digests.
+ */
+static void box_image(struct fleet_box *box) {
+    const char *given = NULL;
+    for (size_t l = box->first; l < box->first + box->count; l++)
+        if (streq(fleet_lines[l].key, "image")) {
+            given = fleet_lines[l].value;
+            at_line = fleet_lines[l].line;
+        }
+    if (!given)
+        return;
+    if (box_given(box, "base") || box_given(box, "rootfs"))
+        die("Error: a box is made of one of image, rootfs and base");
+    for (int i = 0; i < fleet_nimages; i++)
+        if (streq(fleet_images[i].given, given)) {
+            box->image = i;
+            return;
+        }
+    if (fleet_nimages == FLEET_IMAGES_MAX)
+        die("Error: a fleet has at most " STRINGIFY(FLEET_IMAGES_MAX) " images");
+    struct fleet_image *img = &fleet_images[fleet_nimages];
+    img->given = given;
+    const char *scheme = given;
+    while (*scheme && !lc_string_starts_with(scheme, lc_string_length(scheme), "://", 3)) scheme++;
+    if (*scheme) {
+        const char *why = image_reference(given, &img->digest);
+        if (why) {
+            (void)LC_PRINT_LINE(STDERR, "Error: image is a directory here, or a name in a registry with its digest, and not ",
+                                given, ": ", why);
+            fail_now();
+        }
+    } else {
+        char dir[MAX_PATH], path[MAX_PATH];
+        size_t len = 0;
+        for (size_t i = 0; fleet_path[i]; i++)
+            if (fleet_path[i] == '/')
+                len = i + 1;
+        if (given[0] == '/' || !len) {
+            str_copy_or_die(path, given, sizeof(path), "the image's directory");
+        } else {
+            if (len >= sizeof(dir))
+                die2("Error: the path is too long: ", fleet_path);
+            lc_bytes_copy(dir, fleet_path, len);
+            dir[len] = '\0';
+            if (lc_path_join(path, sizeof(path), dir, given).error)
+                die2("Error: the path is too long: ", given);
+        }
+        image_look(path, &img->here);
+        image_layers_text(&img->here, img->here.nlayers, img->layers);
+    }
+    box->image = fleet_nimages++;
 }
 
 /*
@@ -418,6 +505,7 @@ static void fleet_read(const char *path) {
                     die2("Error: ip is an IPv4 address, not: ", fleet_lines[l].value);
                 box->address = fleet_lines[l].value;
             }
+        box_image(box);
         box_request(box, &request);
         at_line = box->line;
         for (int o = 0; o < b; o++)
@@ -501,17 +589,22 @@ static void print_said(const struct fleet_host *host, const struct answer *a) {
  * written, and nothing of the caller's, its agent, its display or a port, is
  * forwarded. A connection the caller's ssh shares is used where there is
  * one, and none is made to be shared: what is left of one would hold the
- * pipes below. False when there is no answer, once said.
+ * pipes below. The command's standard input is empty, or with sends the
+ * archive of that image, which a process of its own writes. False when there
+ * is no answer, once said.
  */
-static bool host_ask(const struct fleet_host *host, const char *command, struct answer *a) {
+static bool host_ask(const struct fleet_host *host, const char *command, const image *sends, struct answer *a) {
     const char *argv[40];
     int n = 0;
     static const char *const fixed[] = {
-        "ssh", "-n", "-T", "-a", "-x",
+        "-T", "-a", "-x",
         "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no",
         "-o", "ClearAllForwardings=yes", "-o", "PermitLocalCommand=no", "-o", "RemoteCommand=none",
         "-o", "ControlMaster=no", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
     };
+    argv[n++] = "ssh";
+    if (!sends)
+        argv[n++] = "-n";
     for (size_t i = 0; i < sizeof(fixed) / sizeof(fixed[0]); i++)
         argv[n++] = fixed[i];
     if (host->port) {
@@ -525,6 +618,22 @@ static bool host_ask(const struct fleet_host *host, const char *command, struct 
 
     a->out_len = a->said_len = 0;
     a->status = -1;
+    /* before the pipes of the answer are made, so that it holds none of them;
+     * it ends with ssh, by the signal of a pipe that nobody reads */
+    int32_t sent[2] = { -1, -1 };
+    lc_sysret sender = -1;
+    if (sends) {
+        if (lc_kernel_create_pipe(sent, O_CLOEXEC) < 0)
+            die("Error: cannot make a pipe for ssh");
+        sender = lc_kernel_fork();
+        if (sender < 0)
+            die("Error: no process can be made to send an image");
+        if (sender == 0) {
+            lc_kernel_close_file(sent[0]);
+            lc_kernel_exit(image_send(sends, sent[1]) == 0 ? 0 : 1);
+        }
+        lc_kernel_close_file(sent[1]);
+    }
     int32_t out[2], said[2];
     if (lc_kernel_create_pipe(out, O_CLOEXEC) < 0)
         die("Error: cannot make a pipe for ssh");
@@ -536,8 +645,8 @@ static bool host_ask(const struct fleet_host *host, const char *command, struct 
     if (pid == 0) {
         uint64_t no_signals = 0;
         lc_kernel_set_signal_mask(LC_SIG_SETMASK, &no_signals, NULL);
-        lc_sysret null = lc_kernel_open_file("/dev/null", O_RDONLY | O_CLOEXEC, 0);
-        if (null < 0 || lc_kernel_duplicate_fd((int32_t)null, STDIN, 0) < 0 ||
+        lc_sysret in = sends ? sent[0] : lc_kernel_open_file("/dev/null", O_RDONLY | O_CLOEXEC, 0);
+        if (in < 0 || lc_kernel_duplicate_fd((int32_t)in, STDIN, 0) < 0 ||
             lc_kernel_duplicate_fd(out[1], STDOUT, 0) < 0 || lc_kernel_duplicate_fd(said[1], STDERR, 0) < 0)
             lc_kernel_exit(255);
         (void)exec_program(fleet_ssh, argv, (const char *const *)(uintptr_t)fleet_env);
@@ -546,6 +655,8 @@ static bool host_ask(const struct fleet_host *host, const char *command, struct 
     }
     lc_kernel_close_file(out[1]);
     lc_kernel_close_file(said[1]);
+    if (sends)
+        lc_kernel_close_file(sent[0]);
 
     bool long_answer = false;
     int32_t from[2] = { out[0], said[0] };
@@ -590,6 +701,8 @@ static bool host_ask(const struct fleet_host *host, const char *command, struct 
     if (wait_child((int32_t)pid, &status) < 0)
         die("Error: lost track of ssh");
     a->status = lc_wait_status_exit_code(&status);
+    if (sends)
+        (void)wait_child((int32_t)sender, &(lc_wait_status){ 0 });
     if (long_answer) {
         (void)LC_PRINT_LINE(STDERR, "Error: ", host->name, " answers with more than lightbox reads");
         return false;
@@ -632,11 +745,9 @@ static void command_word(struct command *c, const char *word) {
  * refuses the first of them, with nothing changed there. */
 static bool fleet_applies;
 
-/* lightbox there, after what was put in the command before it: by sudo,
- * which asks for no password, as there is nobody to ask. */
-static void command_lightbox(struct command *c, const struct fleet_host *host) {
-    if (c->at)
-        c->at = str_append(c->text, c->at, ";", FLEET_COMMAND_MAX, &c->cut);
+/* The words that run lightbox there: by sudo, which asks for no password, as
+ * there is nobody to ask. */
+static void lightbox_words(struct command *c, const struct fleet_host *host) {
     if (host->sudo) {
         command_word(c, "sudo");
         command_word(c, "-n");
@@ -646,6 +757,13 @@ static void command_lightbox(struct command *c, const struct fleet_host *host) {
         command_word(c, "--via");
         command_word(c, "fleet");
     }
+}
+
+/* lightbox there, as a command after those put in before it */
+static void command_lightbox(struct command *c, const struct fleet_host *host) {
+    if (c->at)
+        c->at = str_append(c->text, c->at, ";", FLEET_COMMAND_MAX, &c->cut);
+    lightbox_words(c, host);
 }
 
 /* ─── A box as its host says it is ──────────────────────────────────────── */
@@ -1024,8 +1142,9 @@ struct listed {
 static struct listed listed[MAX_LISTED];
 static int nlisted;
 
-enum { PLAN_CREATE, PLAN_START, PLAN_UPDATE, PLAN_REMAKE, PLAN_REMOVE, PLAN_SAME, PLAN_OTHER, PLAN_UNKNOWN, PLAN_KINDS };
+enum { PLAN_COPY, PLAN_CREATE, PLAN_START, PLAN_UPDATE, PLAN_REMAKE, PLAN_REMOVE, PLAN_SAME, PLAN_OTHER, PLAN_UNKNOWN, PLAN_KINDS };
 static const char *const plan_words[PLAN_KINDS] = {
+    [PLAN_COPY] = "copy",
     [PLAN_CREATE] = "create", [PLAN_START] = "start", [PLAN_UPDATE] = "update", [PLAN_REMAKE] = "remake",
     [PLAN_REMOVE] = "remove", [PLAN_SAME] = "same", [PLAN_OTHER] = "other", [PLAN_UNKNOWN] = "unknown",
 };
@@ -1033,15 +1152,16 @@ static int plan_counts[PLAN_KINDS];
 static bool fleet_prunes;       /* --prune: a box the file does not name is removed */
 
 /*
- * What apply has to do, in the order it does it on a host: what goes first,
- * with its address and its ports; then every new box is made, with nothing
+ * What apply has to do, in the order it does it on a host: the images it has
+ * not, as a line that breaks then takes nothing down; what goes, with its
+ * address and its ports; then every new box is made, with nothing
  * taken down yet and so that a box and those of its links are all there when
  * one starts; then the limits; then each box to make again, from its check
  * to its start; and last the new boxes and those that did not run start.
  */
-enum { DO_REMOVE = 1, DO_CREATE = 2, DO_UPDATE = 4, DO_REMAKE = 8, DO_START = 16 };
+enum { DO_REMOVE = 1, DO_CREATE = 2, DO_UPDATE = 4, DO_REMAKE = 8, DO_START = 16, DO_COPY = 32 };
 static const struct { int what; const char *word; } step_words[] = {
-    { DO_REMOVE, "remove" }, { DO_CREATE, "create" }, { DO_UPDATE, "update" }, { DO_REMAKE, "remake" }, { DO_START, "start" },
+    { DO_COPY, "copy" }, { DO_REMOVE, "remove" }, { DO_CREATE, "create" }, { DO_UPDATE, "update" }, { DO_REMAKE, "remake" }, { DO_START, "start" },
 };
 #define STEP_WORDS (sizeof(step_words) / sizeof(step_words[0]))
 
@@ -1050,20 +1170,23 @@ struct step {
     int  todo;                  /* of DO_: what is left of it */
     bool up;                    /* it runs, and is stopped before it is removed */
     const struct fleet_box *box;    /* NULL: not in the file */
+    const struct fleet_image *image;    /* to copy, and then no box */
     char name[NAME_MAX_LEN + 1];
     char ip[IPV4_TEXT_MAX];     /* what a box to make again has now; empty: none */
+    char base[BASE_ID_TEXT];    /* its base, where another image is all that it is made again for */
 };
 #define FLEET_STEPS_MAX 32768
 static struct step steps[FLEET_STEPS_MAX];
 static int nsteps;
 
-static void step_add(int host, int todo, const struct fleet_box *box, const char *name, bool up, const char *ip) {
+static struct step *step_add(int host, int todo, const struct fleet_box *box, const char *name, bool up, const char *ip) {
     if (nsteps == FLEET_STEPS_MAX)
         die("Error: the hosts need more than " STRINGIFY(FLEET_STEPS_MAX) " changes, and none was made");
     struct step *s = &steps[nsteps++];
     *s = (struct step){ .host = host, .todo = todo, .box = box, .up = up };
     (void)str_copy(s->name, name, sizeof(s->name));
     (void)str_copy(s->ip, ip, sizeof(s->ip));
+    return s;
 }
 
 static void plan_line(int kind, const char *name, const char *why, const char *more) {
@@ -1098,7 +1221,7 @@ static bool host_list(const struct fleet_host *host, struct command *c, struct a
     command_word(c, "ls");
     command_word(c, "--json");
     nlisted = 0;
-    if (!host_ask(host, c->text, a))
+    if (!host_ask(host, c->text, NULL, a))
         return false;
     if (a->status != 0) {
         static const char unknown[] = "Error: unknown command: --via";
@@ -1169,7 +1292,7 @@ static bool host_inspect(const struct fleet_host *host, struct command *c, struc
         return true;
     if (c->cut)
         die2("Error: the boxes of this host do not fit in one command: ", host->name);
-    if (!host_ask(host, c->text, a))
+    if (!host_ask(host, c->text, NULL, a))
         return false;
     for (size_t at = 0; at < a->out_len; ) {
         size_t len = 0;
@@ -1186,6 +1309,132 @@ static bool host_inspect(const struct fleet_host *host, struct command *c, struc
     return true;
 }
 
+/* ─── The images of a host ──────────────────────────────────────────────── */
+
+/* What base ls says of a host: every base on it, and which of the file's
+ * images it is, a bit each */
+static struct { char id[BASE_ID_TEXT]; uint64_t images; } bases_there[MAX_LISTED];
+static int nbases_there;
+
+/* An item of a list of texts of a host's: false where it is none that fits */
+static bool item_text_at(json_value v, char *out, size_t max) {
+    int64_t len = json_text(v, out, max);
+    return len >= 0 && !lc_string_has_control(out, (size_t)len);
+}
+
+/* Which of the images a base is: one of a directory here by its layers, as
+ * the host's own import knows it, and one of a registry by the digest it was
+ * copied by. False where the host does not say it as base ls does. */
+static bool base_images(json_value base, uint64_t *images) {
+    static char layers[BASE_IMAGE_TEXT_MAX], text[1024];
+    json_value list;
+    json_item item;
+    size_t at = 0;
+    bool cut = false;
+    *images = 0;
+    layers[0] = '\0';
+    if (json_at(base, "/layers", &list) != 1 || json_kind_of(list) != JSON_ARRAY)
+        return false;
+    for (bool more = json_first(list, &item); more; more = json_next(&item)) {
+        if (!item_text_at(item.value, text, sizeof(text)))
+            return false;
+        at = str_append(layers, at, text, sizeof(layers), &cut);
+        at = str_append(layers, at, "\n", sizeof(layers), &cut);
+    }
+    int exported = member_text(base, "/layer", text, sizeof(text) - 1);
+    if (cut || exported < 0)
+        return false;
+    if (exported)
+        text[lc_string_length(text) + 1] = '\0', text[lc_string_length(text)] = '\n';
+    for (int i = 0; i < fleet_nimages; i++)
+        if (!fleet_images[i].digest && (streq(layers, fleet_images[i].layers) || (exported && streq(text, fleet_images[i].layers))))
+            *images |= (uint64_t)1 << i;
+    if (json_at(base, "/from", &list) != 1 || json_kind_of(list) != JSON_ARRAY)
+        return false;
+    for (bool more = json_first(list, &item); more; more = json_next(&item)) {
+        const char *digest;
+        if (!item_text_at(item.value, text, sizeof(text)) || image_reference(text, &digest))
+            return false;
+        for (int i = 0; i < fleet_nimages; i++)
+            if (fleet_images[i].digest && streq(digest, fleet_images[i].digest))
+                *images |= (uint64_t)1 << i;
+    }
+    return true;
+}
+
+/* base ls --json of a host, into bases_there and image_bases. False when
+ * there is none, once said. */
+static bool host_bases(int h, struct command *c, struct answer *a) {
+    const struct fleet_host *host = &fleet_hosts[h];
+    c->at = 0;
+    c->cut = false;
+    command_lightbox(c, host);
+    command_word(c, "base");
+    command_word(c, "ls");
+    command_word(c, "--json");
+    nbases_there = 0;
+    if (!host_ask(host, c->text, NULL, a))
+        return false;
+    if (a->status != 0) {
+        static const char unknown[] = "Error: unknown option: --json";
+        if (lc_string_starts_with(a->said, a->said_len, unknown, sizeof(unknown) - 1)) {
+            (void)LC_PRINT_LINE(STDERR, "Error: ", host->name, ": the lightbox there is older than 0.13.0, and does not"
+                                " say which images it has: a box there has rootfs or base, and no image");
+            return false;
+        }
+        return answer_refused(host, "base ls", "failed:", a);
+    }
+    json_value root;
+    json_refusal why;
+    if (json_check(a->out, a->out_len, &root, &why) != 0 || json_kind_of(root) != JSON_ARRAY)
+        return answer_refused(host, "base ls --json", "does not answer with its list of bases", a);
+    json_item item;
+    for (bool more = json_first(root, &item); more; more = json_next(&item)) {
+        if (nbases_there == MAX_LISTED)
+            return answer_refused(host, "base ls --json", "lists more bases than lightbox reads", a);
+        char *id = bases_there[nbases_there].id;
+        uint64_t *images = &bases_there[nbases_there].images;
+        if (member_text(item.value, "/id", id, BASE_ID_TEXT) != 1 || !base_id_ok(id) || !base_images(item.value, images))
+            return answer_refused(host, "base ls --json", "does not answer with its list of bases", a);
+        for (int i = 0; i < fleet_nimages; i++)
+            if ((*images & ((uint64_t)1 << i)) && !image_bases[h][i][0])
+                (void)str_copy(image_bases[h][i], id, BASE_ID_TEXT);
+        nbases_there++;
+    }
+    return true;
+}
+
+/* Is the base of a box this image? */
+static bool base_is(const char *id, int img) {
+    for (int i = 0; i < nbases_there; i++)
+        if (streq(bases_there[i].id, id))
+            return (bases_there[i].images & ((uint64_t)1 << img)) != 0;
+    return false;
+}
+
+/* The image of a box to be made, which its host has not: said before the box
+ * is, and once for all the boxes that name it. */
+static void plan_image(int h, const struct fleet_box *box) {
+    static uint64_t planned[FLEET_HOSTS_MAX];
+    if (box->image < 0 || image_bases[h][box->image][0] || (planned[h] & ((uint64_t)1 << box->image)))
+        return;
+    planned[h] |= (uint64_t)1 << box->image;
+    const struct fleet_image *img = &fleet_images[box->image];
+    char why[96];
+    if (img->digest) {
+        (void)str_copy(why, "not there: its skopeo copies it", sizeof(why));
+    } else {
+        uint64_t size = 0;
+        for (int i = 0; i < img->here.nlayers; i++)
+            size += img->here.layers[i].size;
+        bool large = size >= 10000000;
+        size = large ? (size + 999999) / 1000000 : (size + 999) / 1000;
+        (void)LC_FORMAT(why, sizeof(why), "not there: ", size, large ? " MB" : " KB", " are sent");
+    }
+    plan_line(PLAN_COPY, img->given, why, "");
+    step_add(h, DO_COPY, NULL, "", false, "")->image = img;
+}
+
 /* Is the box up, or about to be by its own monitor? */
 static bool state_is_up(const char *state) {
     return streq(state, "running") || streq(state, "restarting");
@@ -1194,11 +1443,13 @@ static bool state_is_up(const char *state) {
 static void plan_box(int h, const struct fleet_box *box, struct listed *l) {
     const struct fleet_host *host = &fleet_hosts[h];
     if (!l) {
+        plan_image(h, box);
         plan_line(PLAN_CREATE, box->name, "", "");
         step_add(h, DO_CREATE | DO_START, box, box->name, false, "");
         return;
     }
     if (streq(l->state, "creating")) {
+        plan_image(h, box);
         plan_line(PLAN_REMAKE, box->name, "", "its create never finished");
         step_add(h, DO_REMAKE, box, box->name, false, "");
         return;
@@ -1220,11 +1471,21 @@ static void plan_box(int h, const struct fleet_box *box, struct listed *l) {
         return;
     }
     box_request(box, &wanted);
+    if (box->image >= 0)
+        wanted.base_id = NULL;      /* held to the image below, which more than one base may be */
     box_compare(&there, &wanted, &d);
+    /* as with a base, a copy keeps no record of what it is of */
+    bool image_alone = false;
+    if (box->image >= 0 && there.config.base[0] && !base_is(there.config.base, box->image)) {
+        image_alone = !d.remake && !d.update;
+        differs(&d, "image", there.config.base, fleet_images[box->image].given, false);
+    }
     bool up = state_is_up(there.state);
     char start[48] = "";
     if (!up)
         (void)LC_FORMAT(start, sizeof(start), d.update ? "; start, as it is " : "it is ", there.state);
+    if (d.remake)
+        plan_image(h, box);
     if (d.remake)
         plan_line(PLAN_REMAKE, box->name, d.why, "");
     else if (d.update)
@@ -1233,9 +1494,11 @@ static void plan_box(int h, const struct fleet_box *box, struct listed *l) {
         plan_line(up ? PLAN_SAME : PLAN_START, box->name, "", start);
     /* one made again keeps the address it has where the file gives none:
      * the rules of the boxes linked to it name that */
-    if (d.remake)
-        step_add(h, DO_REMAKE, box, box->name, up, wanted.cfg.net == NET_NONE ? "" : there.ip);
-    else if (d.update || !up)
+    if (d.remake) {
+        struct step *s = step_add(h, DO_REMAKE, box, box->name, up, wanted.cfg.net == NET_NONE ? "" : there.ip);
+        if (image_alone)
+            (void)str_copy(s->base, there.config.base, sizeof(s->base));
+    } else if (d.update || !up)
         step_add(h, (d.update ? DO_UPDATE : 0) | (up ? 0 : DO_START), box, box->name, up, "");
     if (wanted.rootfs && !there.source[0] && streq(there.storage, "overlay"))
         (void)LC_PRINT_LINE(STDERR, "Note: ", host->name, ": inspect there does not say the base of ", box->name,
@@ -1258,7 +1521,13 @@ static void plan_other(int h, const struct listed *l) {
 
 static bool plan_host(int h, struct command *c, struct answer *a) {
     const struct fleet_host *host = &fleet_hosts[h];
+    at_host = h;
     if (!host_list(host, c, a))
+        return false;
+    bool images = false;
+    for (int b = 0; b < fleet_nboxes; b++)
+        images = images || (fleet_boxes[b].image >= 0 && (fleet_boxes[b].hosts & ((uint64_t)1 << h)));
+    if (images && !host_bases(h, c, a))
         return false;
     for (int b = 0; b < fleet_nboxes; b++) {
         struct listed *l = fleet_boxes[b].hosts & ((uint64_t)1 << h) ? listed_of(fleet_boxes[b].name) : NULL;
@@ -1313,6 +1582,7 @@ static void command_create(struct command *c, const struct step *s) {
  * when it is not, once that is said. */
 static bool change(enum change what, const struct step *s, struct command *c, struct answer *a) {
     const struct fleet_host *host = &fleet_hosts[s->host];
+    at_host = s->host;
     c->at = 0;
     c->cut = false;
     command_lightbox(c, host);
@@ -1334,7 +1604,7 @@ static bool change(enum change what, const struct step *s, struct command *c, st
     }
     if (c->cut)
         die2("Error: the options of this box do not fit in one command: ", s->name);
-    if (!host_ask(host, c->text, a)) {
+    if (!host_ask(host, c->text, NULL, a)) {
         if (what != CHANGE_CHECK)
             (void)LC_PRINT_LINE(STDERR, "Error: whether ", s->name, " was ", change_words[what].done, " on ", host->name,
                                 " is not known here; fleet plan asks it again");
@@ -1361,14 +1631,78 @@ static bool remove_box(const struct step *s, struct command *c, struct answer *a
     return (!s->up || change(CHANGE_STOP, s, c, a)) && change(CHANGE_REMOVE, s, c, a);
 }
 
+/*
+ * An image onto a host, as a base of it. One in a directory here is sent
+ * through ssh, and read by the base import there, held to the digest it has
+ * here. One in a registry is copied by the skopeo of the host, as the account
+ * ssh is for and with the passwords that has for registries, into a directory
+ * that goes again, and then imported: skopeo holds what the registry answers
+ * to the digest, which may name an index of several architectures, and takes
+ * the host's. The shell that does it is given the words of it as arguments,
+ * and reads none of them.
+ */
+static bool copy_image(const struct step *s, struct command *c, struct answer *a) {
+    static const char script[] =
+        "d=$(mktemp -d /var/tmp/lightbox.XXXXXX) || exit 1; r=$1; shift; "
+        "skopeo copy --quiet \"$r\" \"oci:$d/image\" && \"$@\" \"$d/image\" --from \"$r\"; "
+        "s=$?; rm -rf \"$d\"; exit $s";
+    const struct fleet_host *host = &fleet_hosts[s->host];
+    const struct fleet_image *img = s->image;
+    const char *base = image_bases[s->host][img - fleet_images];
+    (void)LC_PRINT_LINE(STDOUT, host->name, ": copying ", img->given);
+    c->at = 0;
+    c->cut = false;
+    if (img->digest) {
+        command_word(c, "sh");
+        command_word(c, "-c");
+        command_word(c, script);
+        command_word(c, "sh");
+        command_word(c, img->given);
+    }
+    lightbox_words(c, host);
+    command_word(c, "base");
+    command_word(c, "import");
+    if (!img->digest) {
+        char digest[8 + LC_SHA256_HEX];
+        (void)LC_FORMAT(digest, sizeof(digest), "sha256:", img->here.manifest);
+        command_word(c, "-");
+        command_word(c, "--digest");
+        command_word(c, digest);
+    }
+    if (c->cut)
+        die2("Error: the copy of this image does not fit in one command: ", img->given);
+    if (!host_ask(host, c->text, img->digest ? NULL : &img->here, a)) {
+        (void)LC_PRINT_LINE(STDERR, "Error: whether ", img->given, " was copied to ", host->name,
+                            " is not known here; fleet plan asks it again");
+        return false;
+    }
+    if (a->status != 0)
+        return answer_refused(host, "base import", "failed:", a);
+    print_said(host, a);
+    if (!host_bases(s->host, c, a))
+        return false;
+    if (!base[0])
+        return answer_refused(host, "base ls", "does not list the image that was copied", a);
+    (void)LC_PRINT_LINE(STDOUT, host->name, ": ", img->given, " copied, as the base ", base);
+    return true;
+}
+
 static bool step_do(struct step *s, int what, struct command *c, struct answer *a) {
     bool done = false;
     switch (what) {
+        case DO_COPY:   done = copy_image(s, c, a); break;
         case DO_REMOVE: done = remove_box(s, c, a); break;
         case DO_CREATE: done = change(CHANGE_CREATE, s, c, a); break;
         case DO_UPDATE: done = change(CHANGE_UPDATE, s, c, a); break;
         case DO_START:  done = change(CHANGE_START, s, c, a); break;
         case DO_REMAKE:
+            /* the image that was copied may be the base it has, by another
+             * name: its files then stay */
+            if (s->base[0] && streq(s->base, image_bases[s->host][s->box->image])) {
+                (void)LC_PRINT_LINE(STDOUT, fleet_hosts[s->host].name, ": ", s->name, " is of that image already, and stays");
+                s->todo = s->up ? 0 : DO_START;
+                return true;
+            }
             /* the host says that it can make the new one while the old one
              * still runs: what the file has wrong takes no box down */
             if (!change(CHANGE_CHECK, s, c, a) || !remove_box(s, c, a))
@@ -1403,7 +1737,8 @@ static void fleet_apply(struct command *c, struct answer *a) {
     for (int i = 0; i < nsteps; i++)
         for (size_t w = 0; w < STEP_WORDS; w++)
             if (steps[i].todo & step_words[w].what)
-                (void)LC_PRINT_LINE(STDERR, "  ", fleet_hosts[steps[i].host].name, ": ", step_words[w].word, " ", steps[i].name);
+                (void)LC_PRINT_LINE(STDERR, "  ", fleet_hosts[steps[i].host].name, ": ", step_words[w].word, " ",
+                                    steps[i].image ? steps[i].image->given : steps[i].name);
     lc_kernel_exit(failure_status);
 }
 

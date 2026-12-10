@@ -769,6 +769,9 @@ typedef struct {
 /* One entry of a directory, name, and what is in it where it is one, at the
  * archive's top as as, and the archive's end: what lightbox cp sends. */
 [[nodiscard]] int tar_write_one(tar_writer *w, int32_t dirfd, const char *name, const char *as);
+/* Several, each by its path under the directory, which is its name in the
+ * archive too, and the archive's end: what an image is sent as. */
+[[nodiscard]] int tar_write_names(tar_writer *w, int32_t dirfd, const char *const *names, size_t count);
 
 /* Where an archive's bytes come from, in order: how many were put at data,
  * at most len, 0 at the archive's end, or less than 0 to end the reading.
@@ -889,6 +892,12 @@ size_t json_count(json_value v);
 /* A number written with digits alone, 0 to 2^64 - 1: no sign, no fraction
  * and no exponent, which is how a size and a version are written. */
 [[nodiscard]] bool json_whole(json_value v, uint64_t *number);
+
+/* ─── JSON, printed (lightbox_meta.c) ───────────────────────────────────── */
+
+void json_string(const char *s);
+/* "key": with the comma that separates it from the member before it */
+void json_key(const char *key, bool first);
 
 /* ─── Base snapshots (lightbox_base.c) ──────────────────────────────────── */
 
@@ -1020,6 +1029,7 @@ typedef struct {
 typedef struct {
     char        dir[MAX_PATH];
     char        manifest[LC_SHA256_HEX + 1];
+    char        config[LC_SHA256_HEX + 1];
     int         nlayers;
     image_layer layers[IMAGE_LAYERS_MAX];
     char        name[NAME_MAX_LEN + 1];     /* what the container was called where it was exported */
@@ -1037,6 +1047,24 @@ typedef struct {
  * that import takes ends the process, said; what an image says of its
  * container and import does not take is said too, as a note. */
 void image_open(const char *dir, image *img);
+/* The same for a directory an image was received into, which is the
+ * command's own and is not named: what came is said to be wrong. */
+void image_open_received(const char *dir, image *img);
+/*
+ * An image that is for another machine (ROADMAP H.3): its manifest and its
+ * configuration are held to their digests, and its layers are there and of
+ * their size, but not read, and none is open. What architecture it is for is
+ * for the machine it is sent to. What is no image ends the process, said.
+ */
+void image_look(const char *dir, image *img);
+/* The name of an image in a registry, with its digest: docker://<registry>/
+ * <name>@sha256:<64 hex digits>, of letters, digits and what a shell reads as
+ * no word of its own. NULL, with where the digits begin; or why it is none. */
+[[nodiscard]] const char *image_reference(const char *text, const char **digest);
+/* Such an image as an archive: its two files and the blobs it is made of, and
+ * nothing else that its directory has. 0, or -1 once said, where it is not
+ * the descriptor that failed. */
+[[nodiscard]] int image_send(const image *img, int32_t fd);
 /* The first count layers as base_image_keep and base_of_layers take them */
 void image_layers_text(const image *img, int count, char out[BASE_IMAGE_TEXT_MAX]);
 

@@ -10,7 +10,7 @@ static void print_padded(const char *s, int width) {
  * byte outside printable ASCII written as \u00XX. The values lightbox prints
  * are ASCII by construction; escaping the rest keeps the output valid JSON
  * whatever a damaged file holds. */
-static void json_string(const char *s) {
+void json_string(const char *s) {
     static const char hex[] = "0123456789abcdef";
     lc_print_char(STDOUT, '"');
     for (; *s; s++) {
@@ -30,7 +30,7 @@ static void json_string(const char *s) {
 }
 
 /* "key": with the comma that separates it from the member before it */
-static void json_key(const char *key, bool first) {
+void json_key(const char *key, bool first) {
     if (!first) lc_print_char(STDOUT, ',');
     json_string(key);
     lc_print_char(STDOUT, ':');
