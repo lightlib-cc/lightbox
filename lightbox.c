@@ -8803,7 +8803,9 @@ static const struct { const char *name; const char *text; const char *more; } co
         "  fleet apply <file>            Say it and do it, a box at a time, up to the first failure\n"
         "         --remake               Make a box again where the plan says so, without the files written\n"
         "                                in it; nothing is changed on any host without this\n"
-        "         --prune                Remove the boxes of those hosts that <file> does not name\n", NULL },
+        "         --prune                Remove the boxes of those hosts that <file> does not name\n"
+        "         --prune-images         Remove the images that fleet apply brought to those hosts and\n"
+        "                                that no box there is of any more\n", NULL },
 };
 #define COMMANDS (sizeof(command_help) / sizeof(command_help[0]))
 
@@ -8875,6 +8877,10 @@ static void print_usage(int32_t fd, const char *command) {
 
 /* ─── --via fleet ───────────────────────────────────────────────────────── */
 
+bool fleet_asks(void) {
+    return streq(exec_via, "fleet");
+}
+
 /*
  * A command that fleet apply runs on a host (ROADMAP H.2): what changes a
  * box is in the host's audit log, a line before it is done and one with its
@@ -8884,20 +8890,22 @@ static void print_usage(int32_t fd, const char *command) {
  */
 static void via_fleet(char **args, int nargs) {
     static const char *const asks[] = { "ls", "inspect" };
-    static const char *const bases[] = { "ls", "import" };
+    static const char *const bases[] = { "ls", "import", "rm" };
     static const char *const changes[] = { "create", "start", "stop", "update", "rm" };
     /* a base is of no box: its lines have null for one */
     bool base = streq(args[0], "base") && nargs > 1 && in_list(args[1], bases, sizeof(bases) / sizeof(bases[0]));
     if (in_list(args[0], asks, sizeof(asks) / sizeof(asks[0])) || create_checked || (base && streq(args[1], "ls")))
         return;
     if (!base && !in_list(args[0], changes, sizeof(changes) / sizeof(changes[0])))
-        die2("Error: --via fleet is for ls, inspect, create, start, stop, update, rm, base ls and base import, and not for ",
+        die2("Error: --via fleet is for ls, inspect, create, start, stop, update, rm, base ls, base import and base rm, and not for ",
              args[0]);
     if (!base && (nargs < 2 || !name_is_valid(args[1]) || args[1][0] == '-'))
         die2("Error: with --via fleet the name of the box comes right after ", args[0]);
     /* one box a command, as a line of the log names one */
     if (!base && !streq(args[0], "create") && !streq(args[0], "update") && nargs > 2 && args[2][0] != '-')
         die2("Error: with --via fleet a command is for one box: ", args[2]);
+    if (base && streq(args[1], "rm") && nargs > 3)
+        die2("Error: with --via fleet a command is for one base: ", args[3]);
     const char *name = base ? NULL : args[1];
     static container_config config;
     if (base || container_config_load(name, &config) != NULL)

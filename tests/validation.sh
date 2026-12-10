@@ -2895,6 +2895,29 @@ check 'update writes the limits into a stopped container'"'"'s .conf'       t_up
 check 'create --userns is root'"'"'s, and inspect and doctor show the ranges' t_userns_as_a_user_sees_it
 check 'base add, ls and rm manage the snapshots of bases'              t_base_snapshots
 check 'a snapshot a killed command left is cleared by the next, and by base rm' t_base_unfinished
+
+# What a container is of is in its configuration: where one cannot be read,
+# base rm removes nothing, as the snapshot that container runs on would pass
+# for one that nothing uses. One whose create was killed wrote none, and has
+# nothing to lose.
+t_base_rm_unread() {
+    local bad=0 id said
+    lb create reads 10.0.0.2 --copy > /dev/null && lb create torn 10.0.0.3 --copy > /dev/null || return 1
+    id=$(lb base add "$BASE" | sed -n 's/^Base \([0-9a-f]\{12\}\) taken of .*/\1/p')
+    [ -n "$id" ] && printf 'base=%s\na_line_of_a_newer=1\n' "$id" >> "$C/torn/.conf" || return 1
+    said=$(lb base rm "$id" 2>&1) && { echo "a snapshot that a container runs on was removed"; bad=1; }
+    printf '%s\n' "$said"
+    case $said in "Error: $C/torn/.conf: line "*". Which base the container 'torn' overlays is not known, and no base is removed") ;; *) echo "it is not said why"; bad=1 ;; esac
+    [ -d "$W/data/bases/$id/rootfs" ] || { echo "it is gone"; return 1; }
+    sed -i '/^a_line_of_a_newer=/d' "$C/torn/.conf"
+    said=$(lb base rm "$id" 2>&1) && { echo "a snapshot in use was removed"; bad=1; }
+    case $said in "Error: base $id is used by: torn") ;; *) printf '%s\n' "$said"; bad=1 ;; esac
+    sed -i '/^base=/d' "$C/torn/.conf"
+    mkdir "$C/killed" && : > "$C/killed/.creating" || return 1
+    lb base rm "$id" > /dev/null && [ ! -e "$W/data/bases/$id" ] || { echo "a snapshot that nothing uses was not removed"; bad=1; }
+    return $bad
+}
+check 'base rm removes nothing while the configuration of a container cannot be read' t_base_rm_unread
 check 'start without root is a clean error'                   t_start_without_root_is_a_clean_error
 
 # ─── Images (ROADMAP Track I) ───────────────────────────────────────────────
@@ -3839,9 +3862,21 @@ host=${2#*@}
 [ $# -eq 3 ] || exit 9
 if [ -e "$F/$host/says" ]; then cat "$F/$host/says" >&2; fi
 if [ -e "$F/$host/status" ]; then exit "$(cat "$F/$host/status")"; fi
-case $3 in *' base ls --json') said=bases ;; *' ls --json') said=ls ;; *) said=inspect ;; esac
-if [ -e "$F/$host/$said" ]; then cat "$F/$host/$said"; exit 0; fi
-PATH="$F/pretend:$F/bin:$PATH" LIGHTBOX_CONFIG="$F/$host/lightbox.conf" exec sh -c "$3"
+export PATH="$F/pretend:$F/bin:$PATH" LIGHTBOX_CONFIG="$F/$host/lightbox.conf"
+# what a file here says in the place of a command, each on lines of its own
+said() { [ -e "$F/$host/$1" ] && cat "$F/$host/$1" && { [ -z "$(tail -c 1 "$F/$host/$1")" ] || echo; }; }
+case $3 in
+    *' inspect --json '*';'*' base ls --json')
+        # nothing to say in its place: the whole command, whose words may have a ; in quotes
+        if [ -e "$F/$host/inspect" ] || [ -e "$F/$host/bases" ]; then
+            said inspect || sh -c "${3%;*}"
+            said bases || sh -c "${3##*;}"
+            exit
+        fi ;;
+    *' base ls --json') said bases && exit ;;
+    *' ls --json') said ls && exit ;;
+esac
+exec sh -c "$3"
 SSH
     cat > "$F/bin/sudo" <<'SUDO'
 #!/bin/sh
@@ -3996,15 +4031,18 @@ EOF
 -o ClearAllForwardings=yes -o PermitLocalCommand=no -o RemoteCommand=none -o ControlMaster=no -o ConnectTimeout=10 \
 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -p 2222 -- deploy@web1 sudo -n lightbox ls --json " ] ||
         { echo "ssh was given:"; cat "$F/words.0"; bad=1; }
-    [ "$(tail -n 3 "$F/words.1" | tr '\n' ' ')" = "-- deploy@web1 sudo -n lightbox inspect --json a " ] || { tail -n 3 "$F/words.1"; bad=1; }
+    [ "$(tail -n 3 "$F/words.1" | tr '\n' ' ')" = "-- deploy@web1 sudo -n lightbox inspect --json a; sudo -n lightbox base ls --json " ] || { tail -n 3 "$F/words.1"; bad=1; }
     [ "$(tail -n 3 "$F/words.2")" = "--
 root@web2
 '$dir/lightbox' ls --json" ] || { tail -n 3 "$F/words.2"; bad=1; }
     [ "$(tail -n 3 "$F/words.4" | tr '\n' ' ')" = "-- web3 lightbox ls --json " ] || { tail -n 3 "$F/words.4"; bad=1; }
     [ "$(cat "$F/sudo")" = "sudo lightbox ls --json
-sudo lightbox inspect --json a" ] || { cat "$F/sudo"; echo "sudo was asked for more or less"; bad=1; }
+sudo lightbox inspect --json a
+sudo lightbox base ls --json" ] || { cat "$F/sudo"; echo "sudo was asked for more or less"; bad=1; }
     [ ! -e "$F/ran" ] || { echo "a host's shell read the path as its own"; bad=1; }
-    [ ! -e "$F/words.5" ] || { echo "a host with no box of the file's was asked twice"; bad=1; }
+    # one with no box of the file's has none to say more of, but the images that were brought to it
+    [ "$(tail -n 3 "$F/words.5" | tr '\n' ' ')" = "-- web3 lightbox base ls --json " ] && [ ! -e "$F/words.6" ] ||
+        { echo "web3 was asked something else, or more"; bad=1; }
     # an ssh of the directory it is run in is not the caller's
     if (cd "$F/bin" && PATH=: "$LB" fleet plan "$F/file") > "$F/out" 2>&1; then echo "an ssh of no absolute PATH was run"; bad=1; fi
     grep -q '^Error: there is no ssh in PATH' "$F/out" || { cat "$F/out"; bad=1; }
@@ -4126,7 +4164,7 @@ t_fleet_refusals() {
     for i in '' 'plan' 'plan a b' 'frob a' 'apply' 'plan --prune' 'plan a --frob' '--prune plan a' 'plan a --remake' 'apply --remake'; do
         # shellcheck disable=SC2086  # words of their own
         said=$(lb fleet $i 2>&1) && bad=1
-        [ "$said" = 'Usage: lightbox fleet plan <file> [--prune] | fleet apply <file> [--prune] [--remake]' ] || { echo "fleet $i: $said"; bad=1; }
+        [ "$said" = 'Usage: lightbox fleet plan <file> [--prune] [--prune-images] | fleet apply <file> [--prune] [--prune-images] [--remake]' ] || { echo "fleet $i: $said"; bad=1; }
     done
     return $bad
 }
@@ -4346,13 +4384,13 @@ assert b["id"] == sys.argv[2] and len(b["layers"]) == 1 and b["layer"] is None a
     cat "$F/out"
     planned web1 remake app "image $id -> $F/images/next" && planned web1 remake also "image $id -> $F/images/next" &&
         planned web2 remake app "image $there -> $F/images/next" || bad=1
-    grep -qx 'Plan: 1 copy, 3 remake' "$F/out" && [ "$(grep -c ': copying' "$F/out")" = 1 ] || { echo "not one image to one host"; bad=1; }
+    grep -qx 'Plan: 1 copy, 3 remake, 2 unused' "$F/out" && [ "$(grep -c ': copying' "$F/out")" = 1 ] || { echo "not one image to one host"; bad=1; }
     second=$(sed -n 's/^web1: .* copied, as the base \([0-9a-f]\{12\}\)$/\1/p' "$F/out")
     [ -n "$second" ] && [ "$second" != "$id" ] && [ "$(cat "$F/web1/data/bases/$second/rootfs/more")" = more ] &&
         grep -Eqx "(base|copied)=$second" "$F/web1/data/containers/app/.conf" &&
         { grep -q '^base=' "$F/web2/data/containers/app/.conf" || [ "$(cat "$F/web2/data/containers/app/rootfs/more")" = more ]; } ||
         { echo "app is not of the other image"; bad=1; }
-    plan > "$F/out" 2>&1 && grep -qx 'Plan: 3 start' "$F/out" || { cat "$F/out"; echo "the boxes of the other image are not as the file has them"; bad=1; }
+    plan > "$F/out" 2>&1 && grep -qx 'Plan: 3 start, 2 unused' "$F/out" || { cat "$F/out"; echo "the boxes of the other image are not as the file has them"; bad=1; }
 
     # what the host finds wrong stops the apply, with no box touched and nothing left there
     cp -r "$F/images/next" "$F/images/bad" && echo again > "$W/more" && tar -C "$W" --owner=0 --group=0 -cf "$W/more.tar" more &&
@@ -4435,9 +4473,10 @@ EOF
     [ ! -e "$F/skopeo" ] || { cat "$F/out"; echo "an image of that digest was copied again"; bad=1; }
     # and another digest is copied, and may be the image the box has
     of_name "$name@sha256:$b"
-    apply --remake > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
+    apply --remake --prune-images > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
     cat "$F/out"
     planned web1 remake app "image $id -> $name@sha256:$b" || bad=1
+    grep -qx "web1: the base $id is of an image of the file, and stays" "$F/out" || { echo "its base was to be removed"; bad=1; }
     grep -qx 'web1: app is of that image already, and stays' "$F/out" && ! grep -q 'app removed' "$F/out" &&
         [ "$(cat "$F/web1/data/bases/$id/from")" = "$name@sha256:$a
 $name@sha256:$b" ] || { echo "the box was made again, or the base does not have both names"; bad=1; }
@@ -4493,6 +4532,76 @@ EOF
     return $rc
 }
 
+# An image that apply brought is said once no box is of it, and goes with
+# --prune-images alone, after the boxes are made again: not while a box is of
+# it, be that a copy, nor one that somebody imported by hand, before or since.
+t_fleet_prune_images() {
+    need_python || return 77
+    unshare -r --mount true 2>/dev/null || { echo "user namespaces are not available to this user"; return 77; }
+    local bad=0 first second hand n
+    fleet_hosts web1
+    pretend_root
+    mkdir -p "$F/images" || return 1
+    # shellcheck disable=SC2016     # the script is for the shell in the namespace
+    HOME="$W/home" LIGHTBOX_CONFIG="$CONF" unshare -r --mount -- bash -c '
+        "$2" create web 10.0.0.2 --copy > /dev/null && "$2" export web "$1/images/first" > /dev/null' _ "$F" "$LB" || return 1
+    for n in second hand; do
+        cp -r "$F/images/first" "$F/images/$n" && echo $n > "$W/$n" && tar -C "$W" --owner=0 --group=0 -cf "$W/$n.tar" $n &&
+            python3 -I "$IMAGE_EDIT" "$F/images/$n" no-annotations && python3 -I "$IMAGE_EDIT" "$F/images/$n" add-layer "$W/$n.tar" || { echo "no images"; return 1; }
+    done
+    of() { # the image of app, and of also
+        printf '[host web1]\n[box app]\nhost = web1\nimage = images/%s\n[box also]\nhost = web1\nimage = images/%s\n' "$1" "$2" > "$F/file"
+    }
+    by_hand() { # image
+        HOME="$W/home" LIGHTBOX_CONFIG="$F/web1/lightbox.conf" unshare -r --mount -- "$LB" base import "$F/images/$1" > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
+    }
+    bases() { ls "$F/web1/data/bases" | sort | paste -sd' '; }
+    by_hand hand && hand=$(bases) || return 1
+    of first first
+    apply > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
+    first=$(sed -n 's/^web1: images\/first copied, as the base //p' "$F/out")
+    [ -n "$first" ] && [ -e "$F/web1/data/bases/$first/fleet" ] && [ ! -e "$F/web1/data/bases/$hand/fleet" ] || { echo "not marked as fleet apply's, or the other is"; return 1; }
+
+    # one of the two is of it still
+    of second first
+    plan --prune-images > "$F/out" 2>&1 && grep -qx 'Plan: 1 copy, 1 start, 1 remake' "$F/out" || { cat "$F/out"; echo "an image a box is of was to go, or one imported by hand"; bad=1; }
+    of second second
+    plan > "$F/out" 2>&1 && planned web1 unused "$first" 'an image that was sent, which no box is of' &&
+        grep -qx 'fleet apply removes an unused image only with --prune-images' "$F/out" || { cat "$F/out"; bad=1; }
+    apply --remake > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
+    second=$(sed -n 's/^web1: images\/second copied, as the base //p' "$F/out")
+    [ "$(bases)" = "$(printf '%s\n' "$first" "$second" "$hand" | sort | paste -sd' ')" ] || { cat "$F/out"; echo "its bases: $(bases)"; return 1; }
+
+    # back to the first, which is there; and the second goes, last of all
+    of first first
+    rm -f "$F"/words.*
+    apply --remake --prune-images > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
+    cat "$F/out"
+    planned web1 prune "$second" 'an image that was sent, which no box is of' && grep -qx 'Plan: 2 remake, 1 prune' "$F/out" || bad=1
+    [ "$(tail -n 2 "$F/out")" = "web1: the base $second removed
+Applied: the hosts have the boxes of the file" ] && [ "$(asked | tail -n 1)" = "web1 base rm $second" ] &&
+        [ "$(bases)" = "$(printf '%s\n' "$first" "$hand" | sort | paste -sd' ')" ] || { echo "its bases: $(bases)"; bad=1; }
+    python3 -I -c '
+import json, sys
+a, b = [json.loads(l) for l in open(sys.argv[1])][-2:]
+assert a["event"] == "start" and a["via"] == "fleet" and a["argv"] == ["base", "rm", sys.argv[2]] and a["box"] is None, a
+assert b["event"] == "end" and b["status"] == 0 and b["exec_id"] == a["exec_id"], b
+' "$F/web1/data/audit.log" "$second" || { echo "the audit log does not have it"; bad=1; }
+
+    # the last boxes go, and what they were of with them
+    printf '[host web1]\n' > "$F/file"
+    plan --prune --prune-images > "$F/out" 2>&1 && grep -qx 'Plan: 2 remove, 1 prune' "$F/out" || { cat "$F/out"; bad=1; }
+    plan --prune-images > "$F/out" 2>&1 && grep -qx 'Plan: 2 other' "$F/out" || { cat "$F/out"; echo "boxes that stay were to lose their image"; bad=1; }
+    # but for one that somebody here imported too
+    by_hand first || return 1
+    grep -q ' already, ' "$F/out" && [ ! -e "$F/web1/data/bases/$first/fleet" ] || { echo "it is fleet apply's after an import by hand"; bad=1; }
+    apply --prune --prune-images > "$F/out" 2>&1 && grep -qx 'Plan: 2 remove' "$F/out" || { cat "$F/out"; bad=1; }
+    if on web1 --via fleet base rm "$first" > "$F/out" 2>&1; then echo "an image imported by hand was removed"; bad=1; fi
+    grep -qx "Error: base $first was not brought by fleet apply, which leaves it" "$F/out" || { cat "$F/out"; bad=1; }
+    [ "$(bases)" = "$(printf '%s\n' "$first" "$hand" | sort | paste -sd' ')" ] || { echo "its bases: $(bases)"; bad=1; }
+    return $bad
+}
+
 # What a host says of its bases is read as what it says of its boxes is: a
 # lightbox that does not know the question, and what no base ls says.
 t_fleet_bases_answers() {
@@ -4522,9 +4631,25 @@ t_fleet_bases_answers() {
     answers "$(base 0123456789ab '[]' null null)" no "$no"
     answers "$(base 0123456789ab '[]' null '["alpine"]')" no "$no"
     answers "$(python3 -I -c 'print("[" + ",".join("{\"id\":\"%012x\",\"layers\":[],\"layer\":null,\"from\":[]}" % i for i in range(1025)) + "]")')" no 'lists more bases than lightbox reads'
+    # which of them fleet apply brought, and the boxes of those
+    brought() { printf '[{"id":"0123456789ab","layers":[],"layer":null,"from":["docker://b.lan/x@sha256:%s"],"fleet":%s,"containers":%s,"copies":%s}]' "$d" "$@"; }
+    printf '[host web1]\n' > "$F/file"
+    answers "$(brought true '[]' '[]')" yes "^  unused   0123456789ab          docker://b.lan/x@sha256:$d, which no box is of\$"
+    answers "$(brought false '[]' '[]')" yes '^Plan: no box in the file'
+    answers "$(brought true '["theirs"]' '[]')" yes '^Plan: no box in the file'     # made since ls was asked
+    answers "$(brought true '[]' '["theirs"]')" yes '^Plan: no box in the file'
+    answers "$(brought 1 '[]' '[]')" no "$no"
+    answers "$(brought true null '[]')" no "$no"
+    answers "$(brought true '[]' '{}')" no "$no"
+    answers "$(brought true '["../x"]' '[]')" no "$no"
+    answers "$(brought true '["\u001b[2J"]' '[]')" no "$no"
+    # a lightbox that does not say its bases is planned for all the same, where no image is asked of it
     rm "$F/web1/bases"
     mkdir -p "$F/pretend"
     printf '#!/bin/sh\necho "Error: unknown option: --json" >&2\nexit 1\n' > "$F/pretend/lightbox"
+    chmod +x "$F/pretend/lightbox"
+    plan > "$F/out" 2>&1 && grep -qx 'Plan: no box in the file, and none on its hosts' "$F/out" || { cat "$F/out"; bad=1; }
+    printf '[host web1]\n[box app]\nhost = web1\nimage = docker://a.lan/app@sha256:%s\n' "$d" > "$F/file"
     chmod +x "$F/pretend/lightbox"
     if plan > "$F/out" 2>&1; then bad=1; fi
     grep -q '^Error: web1: the lightbox there is older than 0.13.0, and does not say which images it has' "$F/out" || { cat "$F/out"; bad=1; }
@@ -4654,8 +4779,9 @@ web2: new started
 Applied: the hosts have the boxes of the file' ] || { echo "not what was to be done, or not in that order"; bad=1; }
     cat > "$F/wanted" <<EOF
 web1 ls --json
-web1 inspect --json again; inspect --json low
+web1 inspect --json again; inspect --json low; base ls --json
 web2 ls --json
+web2 base ls --json
 web1 rm first -f
 web1 create new 10.0.0.77 --copy --restart always
 web1 update low --mem 64M --pids 9
@@ -4763,7 +4889,7 @@ t_fleet_remake() {
   web2: old
 Nothing was changed on any host. With --remake, fleet apply makes them again' ] && grep -qx 'Plan: 2 create, 1 remake' "$F/out" &&
         ! grep -q '^fleet apply does that' "$F/out" || { echo "it is not said which"; bad=1; }
-    [ "$before" = "$(are)" ] && ! asked | grep -Ev '^web[12] (ls|inspect) --json' || { echo "a host was changed, or asked for a change"; bad=1; }
+    [ "$before" = "$(are)" ] && ! asked | grep -Ev '^web[12] (ls --json|(inspect --json old; )?base ls --json)$' || { echo "a host was changed, or asked for a change"; bad=1; }
 
     apply --remake > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
     grep -qx 'web2: old created' "$F/out" && [ ! -e "$F/web2/data/containers/old/rootfs/mine" ] && [ -d "$F/web1/data/containers/new" ] ||
@@ -4821,8 +4947,9 @@ t_check_and_via() {
     says 'Error: --check is for create, and not for rm' --check rm here
     says 'Error: --via says what runs the command, which is fleet' --via me ls
     says 'Error: --via says what runs the command, which is fleet' --via
-    says 'Error: --via fleet is for ls, inspect, create, start, stop, update, rm, base ls and base import, and not for exec' --via fleet exec here true
-    says 'Error: --via fleet is for ls, inspect, create, start, stop, update, rm, base ls and base import, and not for base' --via fleet base rm 0123456789ab
+    says 'Error: --via fleet is for ls, inspect, create, start, stop, update, rm, base ls, base import and base rm, and not for exec' --via fleet exec here true
+    says 'Error: --via fleet is for ls, inspect, create, start, stop, update, rm, base ls, base import and base rm, and not for base' --via fleet base add /
+    says 'Error: with --via fleet a command is for one base: 0123456789ac' --via fleet base rm 0123456789ab 0123456789ac
     says 'Error: --via fleet is what fleet apply runs' --via fleet fleet plan x
     says 'Error: with --via fleet the name of the box comes right after rm' --via fleet rm -f here
     says 'Error: with --via fleet a command is for one box: too' --via fleet rm here too
@@ -4841,6 +4968,7 @@ check 'base import - takes an image from standard input as it takes a directory,
 check 'a box of an image here is made on each host of the image, which is sent once' t_fleet_image
 check "a box of an image in a registry is made of what the host's skopeo copies by its digest" t_fleet_registry_image
 check 'a box is made of an image that skopeo copies from a registry' t_fleet_skopeo
+check 'fleet --prune-images removes the images fleet apply brought that no box is of, and no other' t_fleet_prune_images
 check 'what a host says of its bases is believed only as far as base ls says it' t_fleet_bases_answers
 check 'what is no fleet is refused before a host is asked, with its line' t_fleet_refusals
 check "a host's answer is not trusted, and one that fails does not stop the others" t_fleet_answers

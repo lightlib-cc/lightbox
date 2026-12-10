@@ -368,6 +368,8 @@ void container_config_init(container_config *config);
 /* the same for text in hand, which it cuts into lines; path is for the message */
 [[nodiscard]] const char *container_config_parse(char *text, const char *path, container_config *config);
 void container_config_load_or_die(const char *name, container_config *config);
+/* Is there one at all? A create that was killed wrote none. */
+[[nodiscard]] bool container_config_exists(const char *name);
 
 /* Write it, replacing the file in one step. NULL, or what went wrong. */
 [[nodiscard]] const char *container_config_save(const char *name, const container_config *config);
@@ -899,6 +901,9 @@ size_t json_count(json_value v);
 void json_string(const char *s);
 /* "key": with the comma that separates it from the member before it */
 void json_key(const char *key, bool first);
+
+/* Is this command one that fleet apply runs here, by --via fleet? (lightbox.c) */
+[[nodiscard]] bool fleet_asks(void);
 
 /* ─── Base snapshots (lightbox_base.c) ──────────────────────────────────── */
 

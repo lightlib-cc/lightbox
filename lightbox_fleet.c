@@ -1145,20 +1145,25 @@ struct listed {
     char        name[NAME_MAX_LEN + 1];
     char        state[16];
     bool        of_fleet;
+    bool        leaves;         /* the plan removes it, or makes it again */
+    int         base;           /* of bases_there, the one it is of; -1: none, or not said */
     const char *inspected;      /* what inspect says of it, where the file has it */
     size_t      inspected_len;
 };
 static struct listed listed[MAX_LISTED];
 static int nlisted;
 
-enum { PLAN_COPY, PLAN_CREATE, PLAN_START, PLAN_UPDATE, PLAN_REMAKE, PLAN_REMOVE, PLAN_SAME, PLAN_OTHER, PLAN_UNKNOWN, PLAN_KINDS };
+enum { PLAN_COPY, PLAN_CREATE, PLAN_START, PLAN_UPDATE, PLAN_REMAKE, PLAN_REMOVE, PLAN_PRUNE, PLAN_SAME, PLAN_OTHER, PLAN_UNUSED, PLAN_UNKNOWN,
+       PLAN_KINDS };
 static const char *const plan_words[PLAN_KINDS] = {
     [PLAN_COPY] = "copy",
     [PLAN_CREATE] = "create", [PLAN_START] = "start", [PLAN_UPDATE] = "update", [PLAN_REMAKE] = "remake",
-    [PLAN_REMOVE] = "remove", [PLAN_SAME] = "same", [PLAN_OTHER] = "other", [PLAN_UNKNOWN] = "unknown",
+    [PLAN_REMOVE] = "remove", [PLAN_PRUNE] = "prune", [PLAN_SAME] = "same", [PLAN_OTHER] = "other", [PLAN_UNUSED] = "unused",
+    [PLAN_UNKNOWN] = "unknown",
 };
 static int plan_counts[PLAN_KINDS];
 static bool fleet_prunes;       /* --prune: a box the file does not name is removed */
+static bool fleet_prunes_images;    /* --prune-images: an image fleet apply brought and no box is of is removed */
 static bool fleet_remakes;      /* --remake: a box may be made again, without the files it has */
 
 /*
@@ -1167,11 +1172,13 @@ static bool fleet_remakes;      /* --remake: a box may be made again, without th
  * address and its ports; then every new box is made, with nothing
  * taken down yet and so that a box and those of its links are all there when
  * one starts; then the limits; then each box to make again, from its check
- * to its start; and last the new boxes and those that did not run start.
+ * to its start; then the new boxes and those that did not run start; and
+ * last go the images that no box is of by then.
  */
-enum { DO_REMOVE = 1, DO_CREATE = 2, DO_UPDATE = 4, DO_REMAKE = 8, DO_START = 16, DO_COPY = 32 };
+enum { DO_REMOVE = 1, DO_CREATE = 2, DO_UPDATE = 4, DO_REMAKE = 8, DO_START = 16, DO_COPY = 32, DO_PRUNE = 64 };
 static const struct { int what; const char *word; } step_words[] = {
     { DO_COPY, "copy" }, { DO_REMOVE, "remove" }, { DO_CREATE, "create" }, { DO_UPDATE, "update" }, { DO_REMAKE, "remake" }, { DO_START, "start" },
+    { DO_PRUNE, "prune" },
 };
 #define STEP_WORDS (sizeof(step_words) / sizeof(step_words[0]))
 
@@ -1180,7 +1187,7 @@ struct step {
     int  todo;                  /* of DO_: what is left of it */
     bool up;                    /* it runs, and is stopped before it is removed */
     bool loses;                 /* to make it again takes what was written in it: for --remake alone */
-    const struct fleet_box *box;    /* NULL: not in the file */
+    const struct fleet_box *box;    /* NULL: not in the file, or an image to prune, whose id is the name */
     const struct fleet_image *image;    /* to copy, and then no box */
     char name[NAME_MAX_LEN + 1];
     char ip[IPV4_TEXT_MAX];     /* what a box to make again has now; empty: none */
@@ -1253,7 +1260,8 @@ static bool host_list(const struct fleet_host *host, struct command *c, struct a
         if (nlisted == MAX_LISTED || member_text(item.value, "/name", l->name, sizeof(l->name)) != 1 ||
             !name_is_valid(l->name) || !member_state(item.value, "/status", l->state, sizeof(l->state)))
             return answer_refused(host, "ls --json", "does not answer with its list of boxes", a);
-        l->of_fleet = false;
+        l->of_fleet = l->leaves = false;
+        l->base = -1;
         l->inspected = NULL;
         nlisted++;
     }
@@ -1288,7 +1296,13 @@ static bool inspected_box(const char *text, size_t len, json_value *box) {
  * read, one that create never finished among them. False when the host does
  * not answer, once said.
  */
-static bool host_inspect(const struct fleet_host *host, struct command *c, struct answer *a) {
+static bool bases_read(int h, const char *text, size_t len, bool plans, struct answer *a);
+static bool bases_refused(int h, struct answer *a);
+
+/* What inspect says of each box of the file's that is there, a line each,
+ * and base ls of the host's bases, in one connection */
+static bool host_inspect(int h, struct command *c, struct answer *a) {
+    const struct fleet_host *host = &fleet_hosts[h];
     c->at = 0;
     c->cut = false;
     for (int i = 0; i < nlisted; i++) {
@@ -1299,8 +1313,10 @@ static bool host_inspect(const struct fleet_host *host, struct command *c, struc
         command_word(c, "--json");
         command_word(c, listed[i].name);
     }
-    if (!c->at)
-        return true;
+    command_lightbox(c, host);
+    command_word(c, "base");
+    command_word(c, "ls");
+    command_word(c, "--json");
     if (c->cut)
         die2("Error: the boxes of this host do not fit in one command: ", host->name);
     if (!host_ask(host, c->text, NULL, a))
@@ -1311,20 +1327,29 @@ static bool host_inspect(const struct fleet_host *host, struct command *c, struc
         json_value v;
         char text[NAME_MAX_LEN + 1];
         struct listed *l;
+        bool last = at + len + 1 >= a->out_len;
+        if (last && (!inspected_box(a->out + at, len, &v) || json_at(v, "/name", &(json_value){ 0 }) != 1))
+            return bases_read(h, a->out + at, len, true, a);
         if (!inspected_box(a->out + at, len, &v) || member_text(v, "/name", text, sizeof(text)) != 1 || !(l = listed_of(text)) || !l->of_fleet || l->inspected)
             return answer_refused(host, "inspect --json", "does not answer with the boxes it was asked for", a);
         l->inspected = a->out + at;
         l->inspected_len = len;
         at += len + 1;
     }
-    return true;
+    return bases_refused(h, a);
 }
 
 /* ─── The images of a host ──────────────────────────────────────────────── */
 
 /* What base ls says of a host: every base on it, and which of the file's
  * images it is, a bit each */
-static struct { char id[BASE_ID_TEXT]; uint64_t images; } bases_there[MAX_LISTED];
+static struct {
+    char       id[BASE_ID_TEXT];
+    uint64_t   images;
+    bool       fleet;           /* fleet apply brought it, and may remove it */
+    bool       used;            /* by a box that ls did not list */
+    json_value from;            /* its newest name in a registry, as the answer has it; no text: none */
+} bases_there[MAX_LISTED];
 static int nbases_there;
 
 /* An item of a list of texts of a host's: false where it is none that fits */
@@ -1336,7 +1361,7 @@ static bool item_text_at(json_value v, char *out, size_t max) {
 /* Which of the images a base is: one of a directory here by its layers, as
  * the host's own import knows it, and one of a registry by the digest it was
  * copied by. False where the host does not say it as base ls does. */
-static bool base_images(json_value base, uint64_t *images) {
+static bool base_images(json_value base, uint64_t *images, json_value *from) {
     static char layers[BASE_IMAGE_TEXT_MAX], text[1024];
     json_value list;
     json_item item;
@@ -1366,6 +1391,7 @@ static bool base_images(json_value base, uint64_t *images) {
         const char *digest;
         if (!item_text_at(item.value, text, sizeof(text)) || image_reference(text, &digest))
             return false;
+        *from = item.value;
         for (int i = 0; i < fleet_nimages; i++)
             if (fleet_images[i].digest && streq(digest, fleet_images[i].digest))
                 *images |= (uint64_t)1 << i;
@@ -1373,8 +1399,91 @@ static bool base_images(json_value base, uint64_t *images) {
     return true;
 }
 
-/* base ls --json of a host, into bases_there and image_bases. False when
- * there is none, once said. */
+/* The boxes that are of a base that fleet apply brought, each to that base:
+ * those that overlay it, and the copies, which would not be known for what
+ * they are without it. False where the host does not say it as base ls does. */
+static bool base_boxes(json_value base, int at) {
+    json_value list;
+    json_item item;
+    char name[NAME_MAX_LEN + 1];
+    if (json_at(base, "/fleet", &list) != 1)
+        return true;            /* a lightbox that marks none */
+    if (!member_flag(base, "/fleet", &bases_there[at].fleet))
+        return false;
+    static const char *const of[] = { "/containers", "/copies" };
+    for (size_t i = 0; bases_there[at].fleet && i < sizeof(of) / sizeof(of[0]); i++) {
+        if (json_at(base, of[i], &list) != 1 || json_kind_of(list) != JSON_ARRAY)
+            return false;
+        for (bool more = json_first(list, &item); more; more = json_next(&item)) {
+            if (!item_text_at(item.value, name, sizeof(name)) || !name_is_valid(name))
+                return false;
+            struct listed *l = listed_of(name);
+            if (l)
+                l->base = at;
+            else
+                bases_there[at].used = true;
+        }
+    }
+    return true;
+}
+
+/* Has the file a box of an image on this host? */
+static bool host_has_images(int h) {
+    for (int b = 0; b < fleet_nboxes; b++)
+        if (fleet_boxes[b].image >= 0 && (fleet_boxes[b].hosts & ((uint64_t)1 << h)))
+            return true;
+    return false;
+}
+
+/* A host that did not answer with its bases: one whose lightbox is too old to
+ * say them has none of fleet apply's, and is no less planned for where the
+ * file has no image for it. Otherwise false, once said. */
+static bool bases_refused(int h, struct answer *a) {
+    const struct fleet_host *host = &fleet_hosts[h];
+    static const char unknown[] = "Error: unknown option: --json";
+    bool old = false;
+    for (size_t i = 0; i < a->said_len && !old; i++)
+        old = (i == 0 || a->said[i - 1] == '\n') && lc_string_starts_with(a->said + i, a->said_len - i, unknown, sizeof(unknown) - 1);
+    if (!old)
+        return answer_refused(host, "base ls", a->status ? "failed:" : "does not answer with its list of bases", a);
+    if (!host_has_images(h))
+        return true;
+    (void)LC_PRINT_LINE(STDERR, "Error: ", host->name, ": the lightbox there is older than 0.13.0, and does not"
+                        " say which images it has: a box there has rootfs or base, and no image");
+    return false;
+}
+
+/* What base ls --json says, into bases_there and image_bases; and where a
+ * host is planned for, whose boxes are in listed, which boxes are of which.
+ * False when it is no such list, once said. */
+static bool bases_read(int h, const char *text, size_t len, bool plans, struct answer *a) {
+    const struct fleet_host *host = &fleet_hosts[h];
+    json_value root;
+    json_refusal why;
+    nbases_there = 0;
+    if (json_check(text, len, &root, &why) != 0 || json_kind_of(root) != JSON_ARRAY)
+        return answer_refused(host, "base ls --json", "does not answer with its list of bases", a);
+    json_item item;
+    for (bool more = json_first(root, &item); more; more = json_next(&item)) {
+        if (nbases_there == MAX_LISTED)
+            return answer_refused(host, "base ls --json", "lists more bases than lightbox reads", a);
+        int at = nbases_there;
+        char *id = bases_there[at].id;
+        uint64_t *images = &bases_there[at].images;
+        bases_there[at].fleet = bases_there[at].used = false;
+        bases_there[at].from = (json_value){ 0 };
+        if (member_text(item.value, "/id", id, BASE_ID_TEXT) != 1 || !base_id_ok(id) ||
+            !base_images(item.value, images, &bases_there[at].from) || (plans && !base_boxes(item.value, at)))
+            return answer_refused(host, "base ls --json", "does not answer with its list of bases", a);
+        for (int i = 0; i < fleet_nimages; i++)
+            if ((*images & ((uint64_t)1 << i)) && !image_bases[h][i][0])
+                (void)str_copy(image_bases[h][i], id, BASE_ID_TEXT);
+        nbases_there++;
+    }
+    return true;
+}
+
+/* The same asked again, once an image was copied */
 static bool host_bases(int h, struct command *c, struct answer *a) {
     const struct fleet_host *host = &fleet_hosts[h];
     c->at = 0;
@@ -1383,36 +1492,9 @@ static bool host_bases(int h, struct command *c, struct answer *a) {
     command_word(c, "base");
     command_word(c, "ls");
     command_word(c, "--json");
-    nbases_there = 0;
     if (!host_ask(host, c->text, NULL, a))
         return false;
-    if (a->status != 0) {
-        static const char unknown[] = "Error: unknown option: --json";
-        if (lc_string_starts_with(a->said, a->said_len, unknown, sizeof(unknown) - 1)) {
-            (void)LC_PRINT_LINE(STDERR, "Error: ", host->name, ": the lightbox there is older than 0.13.0, and does not"
-                                " say which images it has: a box there has rootfs or base, and no image");
-            return false;
-        }
-        return answer_refused(host, "base ls", "failed:", a);
-    }
-    json_value root;
-    json_refusal why;
-    if (json_check(a->out, a->out_len, &root, &why) != 0 || json_kind_of(root) != JSON_ARRAY)
-        return answer_refused(host, "base ls --json", "does not answer with its list of bases", a);
-    json_item item;
-    for (bool more = json_first(root, &item); more; more = json_next(&item)) {
-        if (nbases_there == MAX_LISTED)
-            return answer_refused(host, "base ls --json", "lists more bases than lightbox reads", a);
-        char *id = bases_there[nbases_there].id;
-        uint64_t *images = &bases_there[nbases_there].images;
-        if (member_text(item.value, "/id", id, BASE_ID_TEXT) != 1 || !base_id_ok(id) || !base_images(item.value, images))
-            return answer_refused(host, "base ls --json", "does not answer with its list of bases", a);
-        for (int i = 0; i < fleet_nimages; i++)
-            if ((*images & ((uint64_t)1 << i)) && !image_bases[h][i][0])
-                (void)str_copy(image_bases[h][i], id, BASE_ID_TEXT);
-        nbases_there++;
-    }
-    return true;
+    return a->status == 0 ? bases_read(h, a->out, a->out_len, false, a) : bases_refused(h, a) && false;
 }
 
 /* Is a base of the host's this image? -1: the host has no such base, as base
@@ -1462,6 +1544,7 @@ static void plan_box(int h, const struct fleet_box *box, struct listed *l) {
     }
     if (streq(l->state, "creating")) {
         plan_image(h, box);
+        l->leaves = true;
         plan_line(PLAN_REMAKE, box->name, "", "its create never finished");
         step_add(h, DO_REMAKE, box, box->name, false, "");
         return;
@@ -1509,7 +1592,7 @@ static void plan_box(int h, const struct fleet_box *box, struct listed *l) {
      * the rules of the boxes linked to it name that */
     if (d.remake) {
         struct step *s = step_add(h, DO_REMAKE, box, box->name, up, wanted.cfg.net == NET_NONE ? "" : there.ip);
-        s->loses = true;
+        s->loses = l->leaves = true;
         if (image_alone)
             (void)str_copy(s->base, of, sizeof(s->base));
     } else if (d.update || !up)
@@ -1530,14 +1613,55 @@ static void plan_box(int h, const struct fleet_box *box, struct listed *l) {
  * for one of a run, which goes with that; one that is being created, by
  * somebody or by a create that was killed; and one whose name a command
  * would take for an option. */
-static void plan_other(int h, const struct listed *l) {
+static void plan_other(int h, struct listed *l) {
     const char *left = !fleet_prunes ? "not in the file, and left as it is" :
                        run_box_name(l->name) ? "the box of a run, which removes it" :
                        streq(l->state, "creating") ? "not in the file, and left: its create has not finished" :
                        l->name[0] == '-' ? "not in the file, and left: its name begins with a dash" : NULL;
     plan_line(left ? PLAN_OTHER : PLAN_REMOVE, l->name, "", left ? left : "not in the file");
-    if (!left)
+    if (!left) {
+        l->leaves = true;
         step_add(h, DO_REMOVE, NULL, l->name, state_is_up(l->state), "");
+    }
+}
+
+/* Is a base one that the file has a box of on this host, as far as is known
+ * before its images are copied, or after? */
+static bool base_in_file(int h, const char *id) {
+    for (int b = 0; b < fleet_nboxes; b++) {
+        const struct fleet_box *box = &fleet_boxes[b];
+        if (!(box->hosts & ((uint64_t)1 << h)))
+            continue;
+        const char *of = box->image >= 0 ? image_bases[h][box->image] : box_given(box, "base");
+        if (of && streq(of, id))
+            return true;
+    }
+    return false;
+}
+
+/*
+ * The images that fleet apply brought here, and that no box is of once the
+ * plan is done: each new image of a box leaves the one before it, and a host
+ * fills with them. They are always said, and removed with --prune-images
+ * alone. An image that somebody imported by hand is not one of them, and one
+ * that a box is a copy of is kept: without it the box is not known for what
+ * it is of, and a new image of it would go unseen.
+ */
+static void plan_unused(int h) {
+    for (int i = 0; i < nbases_there; i++) {
+        bool used = !bases_there[i].fleet || bases_there[i].used || base_in_file(h, bases_there[i].id);
+        for (int l = 0; l < nlisted && !used; l++)
+            used = listed[l].base == i && !listed[l].leaves;
+        if (used)
+            continue;
+        char from[1024] = "";
+        if (bases_there[i].from.text && json_text(bases_there[i].from, from, sizeof(from)) < 0)
+            from[0] = '\0';
+        plan_line(fleet_prunes_images ? PLAN_PRUNE : PLAN_UNUSED, bases_there[i].id, from[0] ? from : "an image that was sent",
+                  ", which no box is of");
+        if (fleet_prunes_images)
+            step_add(h, DO_PRUNE, NULL, bases_there[i].id, false, "");
+    }
 }
 
 static bool plan_host(int h, struct command *c, struct answer *a) {
@@ -1545,17 +1669,13 @@ static bool plan_host(int h, struct command *c, struct answer *a) {
     at_host = h;
     if (!host_list(host, c, a))
         return false;
-    bool images = false;
-    for (int b = 0; b < fleet_nboxes; b++)
-        images = images || (fleet_boxes[b].image >= 0 && (fleet_boxes[b].hosts & ((uint64_t)1 << h)));
-    if (images && !host_bases(h, c, a))
-        return false;
+    nbases_there = 0;
     for (int b = 0; b < fleet_nboxes; b++) {
         struct listed *l = fleet_boxes[b].hosts & ((uint64_t)1 << h) ? listed_of(fleet_boxes[b].name) : NULL;
         if (l)
             l->of_fleet = true;
     }
-    if (!host_inspect(host, c, a))
+    if (!host_inspect(h, c, a))
         return false;
     print_str(STDOUT, host->name);
     if (!streq(host->name, host->target)) {
@@ -1571,6 +1691,7 @@ static bool plan_host(int h, struct command *c, struct answer *a) {
     for (int i = 0; i < nlisted; i++)
         if (!listed[i].of_fleet)
             plan_other(h, &listed[i]);
+    plan_unused(h);
     if (unknown != plan_counts[PLAN_UNKNOWN])
         print_said(host, a);
     return unknown == plan_counts[PLAN_UNKNOWN];
@@ -1708,9 +1829,36 @@ static bool copy_image(const struct step *s, struct command *c, struct answer *a
     return true;
 }
 
+/* An image off a host. base rm there leaves one that a box overlays, and one
+ * that somebody imported by hand since the plan was made. */
+static bool prune_image(const struct step *s, struct command *c, struct answer *a) {
+    const struct fleet_host *host = &fleet_hosts[s->host];
+    if (base_in_file(s->host, s->name)) {       /* as an image that was copied turned out to be it */
+        (void)LC_PRINT_LINE(STDOUT, host->name, ": the base ", s->name, " is of an image of the file, and stays");
+        return true;
+    }
+    c->at = 0;
+    c->cut = false;
+    command_lightbox(c, host);
+    command_word(c, "base");
+    command_word(c, "rm");
+    command_word(c, s->name);
+    if (!host_ask(host, c->text, NULL, a)) {
+        (void)LC_PRINT_LINE(STDERR, "Error: whether the base ", s->name, " was removed on ", host->name,
+                            " is not known here; fleet plan asks it again");
+        return false;
+    }
+    if (a->status != 0)
+        return answer_refused(host, "base rm", "failed:", a);
+    print_said(host, a);
+    (void)LC_PRINT_LINE(STDOUT, host->name, ": the base ", s->name, " removed");
+    return true;
+}
+
 static bool step_do(struct step *s, int what, struct command *c, struct answer *a) {
     bool done = false;
     switch (what) {
+        case DO_PRUNE:  done = prune_image(s, c, a); break;
         case DO_COPY:   done = copy_image(s, c, a); break;
         case DO_REMOVE: done = remove_box(s, c, a); break;
         case DO_CREATE: done = change(CHANGE_CREATE, s, c, a); break;
@@ -1788,6 +1936,8 @@ void cmd_fleet(int argc, char **argv, char **envp) {
     for (int i = 1; i < argc && known; i++) {
         if (streq(argv[i], "--prune"))
             fleet_prunes = true;
+        else if (streq(argv[i], "--prune-images"))
+            fleet_prunes_images = true;
         else if (streq(argv[i], "--remake") && streq(argv[0], "apply"))
             fleet_remakes = true;
         else if (argv[i][0] == '-' || file)
@@ -1796,7 +1946,7 @@ void cmd_fleet(int argc, char **argv, char **envp) {
             file = argv[i];
     }
     if (!known || !file)
-        die("Usage: lightbox fleet plan <file> [--prune] | fleet apply <file> [--prune] [--remake]");
+        die("Usage: lightbox fleet plan <file> [--prune] [--prune-images] | fleet apply <file> [--prune] [--prune-images] [--remake]");
     fleet_applies = streq(argv[0], "apply");
     fleet_read(file);
     fleet_env = envp;
@@ -1831,6 +1981,8 @@ void cmd_fleet(int argc, char **argv, char **envp) {
         print_str(STDOUT, "fleet apply does that only with --remake\n");
     if (plan_counts[PLAN_REMOVE])
         print_str(STDOUT, "A box to remove goes with the files of its own\n");
+    if (plan_counts[PLAN_UNUSED])
+        print_str(STDOUT, "fleet apply removes an unused image only with --prune-images\n");
     if (failed) {
         (void)LC_PRINT_LINE(STDERR, "Error: ", failed, " of ", fleet_nhosts, fleet_nhosts == 1 ? " host" : " hosts",
                             " could not be planned for whole", fleet_applies ? ", and nothing was changed on any" : "");

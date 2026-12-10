@@ -16,6 +16,9 @@
  *                             from     the names in a registry the image was
  *                                      copied by, a line each, where base
  *                                      import was told with --from
+ *                             fleet    there where fleet apply brought it,
+ *                                      and nobody imported it by hand since:
+ *                                      the mark of what it may remove again
  *
  * A snapshot is made in .<id>.new and renamed into place when it is whole,
  * so one that a killed command left is never taken for one, and the next
@@ -564,6 +567,32 @@ int overlay_upper_whole(const char *upper, char *found, size_t max) {
 
 /* ─── lightbox base ls | rm | add ──────────────────────────────────────── */
 
+/* Is it known of every container which snapshot it overlays? Not where the
+ * configuration of one cannot be read, as with a line of a newer lightbox's or
+ * of a hand's: the snapshot it runs on would look like one that nothing uses.
+ * One whose create never finished, and wrote none, has nothing on it. */
+static bool base_users_known(void) {
+    static char names[MAX_LISTED][NAME_MAX_LEN + 1];
+    static container_config config;
+    bool more;
+    int count = list_containers(names, MAX_LISTED, &more);
+    if (more) {
+        print_str(STDERR, "Error: there are more containers than lightbox lists, and what they overlay is not known: no base is removed\n");
+        return false;
+    }
+    for (int i = 0; i < count; i++) {
+        char creating[MAX_PATH];
+        const char *wrong = container_config_load(names[i], &config);
+        container_creating_path(creating, names[i]);
+        if (!wrong || (lc_file_exists(creating).value && !container_config_exists(names[i])))
+            continue;
+        (void)LC_PRINT_LINE(STDERR, "Error: ", wrong, ". Which base the container '", names[i],
+                            "' overlays is not known, and no base is removed");
+        return false;
+    }
+    return true;
+}
+
 /* The containers on a snapshot, as their configurations say, with ", "
  * between them: how many. */
 static int base_users(const char *id, char *out, size_t max) {
@@ -583,6 +612,26 @@ static int base_users(const char *id, char *out, size_t max) {
     return users;
 }
 
+/*
+ * <bases>/<id>/fleet: fleet apply brought the snapshot, and may take it away
+ * again (ROADMAP H.4). It is put on a snapshot that its import made, and not
+ * on one that was here; and an import by hand of the same image takes it off,
+ * as somebody then wants the image here, whatever the fleet does.
+ */
+static bool base_of_fleet(const char *id) {
+    char path[MAX_PATH];
+    return base_file_path(path, id, "fleet") && lc_file_exists(path).value;
+}
+
+static int base_fleet_mark(const char *id, bool took) {
+    char path[MAX_PATH];
+    if (fleet_asks() ? !took : !base_of_fleet(id))
+        return 0;
+    if (!base_file_path(path, id, "fleet"))
+        return -1;
+    return (fleet_asks() ? write_text(path, "", MODE_PRIVATE_FILE, LC_FILE_WRITE_ATOMIC) : lc_file_remove_durable(path)).error ? -1 : 0;
+}
+
 /* Lines of a text as an array of them */
 static void json_lines(char *text) {
     size_t at = 0;
@@ -597,15 +646,20 @@ static void json_lines(char *text) {
 /*
  * Every snapshot with all that is on record of it, for a program: the layers
  * of the image it was unpacked from, the digest an export wrote it as, and
- * the names it has in registries, by which fleet plan knows what a host has.
+ * the names it has in registries, by which fleet plan knows what a host has;
+ * whether fleet apply brought it, the containers that overlay it, which base
+ * rm leaves it for, and those that are copies of it.
  */
 static void base_ls_json(void) {
-    static char ids[MAX_LISTED][NAME_MAX_LEN + 1], names[MAX_LISTED][NAME_MAX_LEN + 1], of[MAX_LISTED][BASE_ID_TEXT];
+    static char ids[MAX_LISTED][NAME_MAX_LEN + 1], names[MAX_LISTED][NAME_MAX_LEN + 1], of[MAX_LISTED][BASE_ID_TEXT], copied[MAX_LISTED][BASE_ID_TEXT];
     static char layers[BASE_IMAGE_TEXT_MAX], from[BASE_FROM_MAX];
     static container_config config;
     int count = list_bases(ids, MAX_LISTED), ncontainers = list_containers(names, MAX_LISTED, NULL);
-    for (int c = 0; c < ncontainers; c++)
-        (void)str_copy(of[c], container_config_load(names[c], &config) == NULL ? config.base : "", sizeof(of[c]));
+    for (int c = 0; c < ncontainers; c++) {
+        bool read = container_config_load(names[c], &config) == NULL;
+        (void)str_copy(of[c], read ? config.base : "", sizeof(of[c]));
+        (void)str_copy(copied[c], read ? config.copied : "", sizeof(copied[c]));
+    }
     const char *comma = "";
     lc_print_char(STDOUT, '[');
     for (int i = 0; i < count; i++) {
@@ -631,16 +685,20 @@ static void base_ls_json(void) {
             print_str(STDOUT, "null");
         (void)base_from_read(ids[i], from);
         json_key("from", false);   json_lines(from);
-        json_key("containers", false);
-        lc_print_char(STDOUT, '[');
-        for (int c = 0, first = 1; c < ncontainers; c++) {
-            if (!streq(of[c], ids[i]))
-                continue;
-            print_str(STDOUT, first ? "" : ",");
-            json_string(names[c]);
-            first = 0;
+        json_key("fleet", false);  print_str(STDOUT, base_of_fleet(ids[i]) ? "true" : "false");
+        for (int copies = 0; copies < 2; copies++) {
+            json_key(copies ? "copies" : "containers", false);
+            lc_print_char(STDOUT, '[');
+            for (int c = 0, first = 1; c < ncontainers; c++) {
+                if (!streq(copies ? copied[c] : of[c], ids[i]))
+                    continue;
+                print_str(STDOUT, first ? "" : ",");
+                json_string(names[c]);
+                first = 0;
+            }
+            lc_print_char(STDOUT, ']');
         }
-        print_str(STDOUT, "]}");
+        lc_print_char(STDOUT, '}');
     }
     print_str(STDOUT, "]\n");
 }
@@ -827,6 +885,8 @@ void cmd_base(int argc, char **argv) {
             die("Error: the image was not unpacked, and no snapshot of it is kept");
         if (from && base_from_add(id, from) != 0)
             die2("Error: cannot put on record what the image was copied from, in the snapshot ", id);
+        if (base_fleet_mark(id, took) != 0)
+            die2("Error: cannot put on record whether fleet apply brought the image, in the snapshot ", id);
         received_undo();
         on_failure(NULL);
         int n = img.nlayers, at = (int)sizeof(layers);
@@ -855,6 +915,8 @@ void cmd_base(int argc, char **argv) {
         require_tool("rm", tool_path_rm());
         (void)store_lock();
         bases_clear_unfinished();
+        if (!base_users_known())
+            lc_kernel_exit(failure_status);
         int failed = 0;
         for (int i = 1; i < argc; i++) {
             char path[MAX_PATH], users[1024];
@@ -871,6 +933,12 @@ void cmd_base(int argc, char **argv) {
                 print_str(STDERR, " is used by: ");
                 print_str(STDERR, users);
                 lc_print_char(STDERR, '\n');
+                failed++;
+                continue;
+            }
+            /* what was imported by hand since the fleet's plan was made stays */
+            if (fleet_asks() && !base_of_fleet(argv[i])) {
+                (void)LC_PRINT_LINE(STDERR, "Error: base ", argv[i], " was not brought by fleet apply, which leaves it");
                 failed++;
                 continue;
             }

@@ -1066,6 +1066,12 @@ const char *container_config_parse(char *text, const char *path, container_confi
     return NULL;
 }
 
+bool container_config_exists(const char *name) {
+    char path[MAX_PATH];
+    container_conf_path(path, name);
+    return lc_file_exists(path).value;
+}
+
 const char *container_config_load(const char *name, container_config *config) {
     static char text[CONF_MAX];
     char path[MAX_PATH];

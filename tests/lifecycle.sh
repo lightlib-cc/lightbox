@@ -1898,8 +1898,9 @@ print(" ".join("%s:%d" % (a["argv"][0], b["status"]) for a, b in zip(lines[::2],
 # A box of an image that is in a directory of the caller's (ROADMAP H.3): the
 # image a container was exported as is sent to the host, is a base there with
 # nothing else left of it, and the box runs on it; a second apply sends
-# nothing, and the box runs on; and of another image the box is made again, at
-# its address, without the files it had.
+# nothing, and the box runs on; of another image the box is made again, at its
+# address, without the files it had; and the image before goes, with
+# --prune-images, from under a box that runs.
 t_fleet_image() {
     local d ip pid id other
     OVERLAY=1
@@ -1910,7 +1911,7 @@ t_fleet_image() {
         { echo "no images"; return 1; }
     ip=$(next_ip) || return 1
     file() { printf '[host one]\n[box flc]\nhost = one\nip = %s\nimage = %s\n' "$ip" "$1"; mode_keys; }
-    bases() { ls -A "$d/one/lb/bases" | paste -sd' '; }
+    bases() { LC_ALL=C ls -A "$d/one/lb/bases" | paste -sd' '; }
 
     file first > "$d/file"
     cat "$d/file"
@@ -1932,17 +1933,22 @@ t_fleet_image() {
     file second > "$d/file"
     fleet apply "$d/file" --remake || { cat "$OUT/fleet"; return 1; }
     cat "$OUT/fleet"
-    said 'Plan: 1 copy, 1 remake' && grep -q "^  remake   flc .* image $id -> second\$" "$OUT/fleet" || return 1
+    said 'Plan: 1 copy, 1 remake, 1 unused' && grep -q "^  remake   flc .* image $id -> second\$" "$OUT/fleet" || return 1
     on one settled flc || return 1
     other=$(on one base_of flc)
     [ -n "$other" ] && [ "$other" != "$id" ] && [ "$(on one sh_in flc 'cat /made-here; test -e /root-file || echo gone' | paste -sd' ')" = 'second gone' ] &&
         [ "$(on one addr_of flc)" = "$ip" ] || { echo "flc is not a new box of the second image at its address"; return 1; }
-    # the base before stays, as another box may be made of it, until base rm
-    on one lb base rm "$id" >/dev/null && [ "$(bases)" = "$other" ] || { echo "its bases: $(bases)"; return 1; }
+    # the image before stays until it is asked to go, and then the box runs on
+    [ "$(bases)" = "$(printf '%s\n' "$id" "$other" | LC_ALL=C sort | paste -sd' ')" ] || { echo "its bases: $(bases)"; return 1; }
+    pid=$(on one pid_of flc)
+    fleet apply "$d/file" --prune-images || { cat "$OUT/fleet"; return 1; }
+    said 'Plan: 1 prune, 1 same' && said "one: the base $id removed" && [ "$(bases)" = "$other" ] && [ "$(on one pid_of flc)" = "$pid" ] &&
+        [ "$(on one sh_in flc 'cat /made-here')" = second ] || { cat "$OUT/fleet"; echo "its bases: $(bases)"; return 1; }
 
     on one port_of flc >/dev/null
     printf '[host one]\n' > "$d/file"
-    fleet apply "$d/file" --prune || { cat "$OUT/fleet"; return 1; }
+    fleet apply "$d/file" --prune --prune-images || { cat "$OUT/fleet"; return 1; }
+    said 'Plan: 1 remove, 1 prune' && [ -z "$(bases)" ] || { cat "$OUT/fleet"; echo "its bases: $(bases)"; return 1; }
     on one nothing_left flc
 }
 
