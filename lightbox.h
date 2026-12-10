@@ -217,6 +217,7 @@ typedef struct {
     int  ndns;                  /* the name servers create gave it, which outside lets it ask */
     char dns[MAX_DNS][16];
     char base[13];              /* the snapshot it overlays; empty: a copy of its base */
+    char copied[13];            /* the snapshot --base made that copy of, which may be gone; empty: none, or not known */
     char ttl[DURATION_TEXT_MAX];    /* --ttl as given; empty: none */
     char id[BOX_ID_LEN + 1];    /* empty: made before boxes had one */
     int  profile;               /* PROFILE_NONE, or PROFILE_AGENT: made with --profile agent */

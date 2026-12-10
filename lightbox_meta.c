@@ -608,6 +608,7 @@ void cmd_inspect(int argc, char **argv) {
         report_text(&r, "io", config.io[0] ? config.io : NULL);
         report_text(&r, "storage", config.base[0] ? "overlay" : "copy");
         report_text(&r, "base", config.base[0] ? config.base : NULL);
+        report_text(&r, "base_copied", config.copied[0] ? config.copied : NULL);
         char source[MAX_PATH];
         report_text(&r, "base_source", base_source_read(config.base, source) ? source : NULL);
         report_flag(&r, "userns", config.userns, "1", "0");

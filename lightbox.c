@@ -2078,6 +2078,10 @@ static void cmd_create(int argc, char **argv) {
         create_err = write_etc_files(root, name, ip, resolv, former);
         if (create_err)
             goto fail_create;
+        /* what it is of, for fleet plan to compare: nothing holds the
+         * snapshot for a copy, and base rm takes it */
+        if (base_id)
+            lc_bytes_copy(cfg->copied, base_id, BASE_ID_TEXT);
     }
 
     /* store IP: none for --net none */
@@ -7180,11 +7184,12 @@ static void import_replace(const image *img, const char *name, bool force) {
             require_rm_rf(dirs[i]);
     if (lc_kernel_renameat2(AT_FDCWD, root, AT_FDCWD, old, 0) < 0 || lc_kernel_renameat2(AT_FDCWD, fresh, AT_FDCWD, root, 0) < 0)
         replace_failed("failed to put the image's files in the place of the container's", name);
-    if (overlay && !streq(cfg.base, base)) {
+    if (overlay ? !streq(cfg.base, base) : cfg.copied[0] != '\0') {
         lc_bytes_copy(cfg.base, base, sizeof(cfg.base));
+        cfg.copied[0] = '\0';       /* a copy of this image, and of that snapshot no more */
         const char *wrong = container_config_save(name, &cfg);
         if (wrong)
-            replace_failed("failed to write which snapshot the container overlays", name);
+            replace_failed("failed to write which snapshot the container is of", name);
     }
     if (overlay ? overlay_etc(name, &cfg, ip, resolv, img->name) != 0
                 : write_etc_files(root, name, ip, resolv, img->name) != NULL)

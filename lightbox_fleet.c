@@ -911,7 +911,11 @@ static const char *box_read(json_value v, struct box_there *b) {
             !name_is_valid(c->links[c->nlinks])) return "links";
         c->nlinks++;
     }
-    /* these two since 0.13 */
+    /* these three since 0.13 */
+    if (json_at(v, "/base_copied", &list) == 1) {
+        int copied = member_text(v, "/base_copied", c->copied, sizeof(c->copied));
+        if (copied < 0 || (copied && !base_id_ok(c->copied))) return "base_copied";
+    }
     if (json_at(v, "/base_source", &list) == 1 && member_text(v, "/base_source", b->source, sizeof(b->source)) < 0)
         return "base_source";
     if (json_at(v, "/dns", &list) == 1) {
@@ -938,6 +942,11 @@ struct difference {
 
 static void why_add(struct difference *d, const char *text) {
     d->at = str_append(d->why, d->at, text, sizeof(d->why) - 4, &d->cut);
+}
+
+/* The base a box is of, an overlay or a copy; empty: not on record */
+static const char *base_of(const container_config *c) {
+    return c->base[0] ? c->base : c->copied;
 }
 
 /* "<what> <had> -> <wanted>", after a semicolon where it is not the first */
@@ -1111,12 +1120,12 @@ static void box_compare(const struct box_there *there, create_request *wanted, s
     list_differs(d, "link", h, h->nlinks, w, w->nlinks, link_text, false);
 
     /* Its root. A host that cannot mount an overlay makes a copy of what was
-     * to be one, so a copy is no difference; and a copy keeps no record of
-     * the base it is of. */
+     * to be one, so a copy is no difference; what it is a copy of is. */
     if (wanted->full_copy && streq(there->storage, "overlay"))
         differs(d, "storage", "overlay", "copy", false);
-    if (wanted->base_id && h->base[0] && !streq(h->base, wanted->base_id))
-        differs(d, "base", h->base, wanted->base_id, false);
+    const char *of = base_of(h);
+    if (wanted->base_id && of[0] && !streq(of, wanted->base_id))
+        differs(d, "base", of, wanted->base_id, false);
     if (wanted->rootfs && there->source[0] && !same_directory(there->source, wanted->rootfs))
         differs(d, "rootfs", there->source, wanted->rootfs, false);
     if (wanted->ndns && there->dns_said) {
@@ -1404,12 +1413,13 @@ static bool host_bases(int h, struct command *c, struct answer *a) {
     return true;
 }
 
-/* Is the base of a box this image? */
-static bool base_is(const char *id, int img) {
+/* Is a base of the host's this image? -1: the host has no such base, as base
+ * rm takes one that boxes are copies of. */
+static int base_is(const char *id, int img) {
     for (int i = 0; i < nbases_there; i++)
         if (streq(bases_there[i].id, id))
             return (bases_there[i].images & ((uint64_t)1 << img)) != 0;
-    return false;
+    return -1;
 }
 
 /* The image of a box to be made, which its host has not: said before the box
@@ -1474,11 +1484,12 @@ static void plan_box(int h, const struct fleet_box *box, struct listed *l) {
     if (box->image >= 0)
         wanted.base_id = NULL;      /* held to the image below, which more than one base may be */
     box_compare(&there, &wanted, &d);
-    /* as with a base, a copy keeps no record of what it is of */
+    const char *of = base_of(&there.config);
+    int is = box->image < 0 ? 1 : of[0] ? base_is(of, box->image) : -1;
     bool image_alone = false;
-    if (box->image >= 0 && there.config.base[0] && !base_is(there.config.base, box->image)) {
+    if (is == 0) {
         image_alone = !d.remake && !d.update;
-        differs(&d, "image", there.config.base, fleet_images[box->image].given, false);
+        differs(&d, "image", of, fleet_images[box->image].given, false);
     }
     bool up = state_is_up(there.state);
     char start[48] = "";
@@ -1497,12 +1508,19 @@ static void plan_box(int h, const struct fleet_box *box, struct listed *l) {
     if (d.remake) {
         struct step *s = step_add(h, DO_REMAKE, box, box->name, up, wanted.cfg.net == NET_NONE ? "" : there.ip);
         if (image_alone)
-            (void)str_copy(s->base, there.config.base, sizeof(s->base));
+            (void)str_copy(s->base, of, sizeof(s->base));
     } else if (d.update || !up)
         step_add(h, (d.update ? DO_UPDATE : 0) | (up ? 0 : DO_START), box, box->name, up, "");
     if (wanted.rootfs && !there.source[0] && streq(there.storage, "overlay"))
         (void)LC_PRINT_LINE(STDERR, "Note: ", host->name, ": inspect there does not say the base of ", box->name,
                             ", which 0.13.0 and later do: its rootfs is not compared");
+    /* A copy of a rootfs, one that was made before 0.13.0, or one of a base
+     * that was removed since: said, as a change of it would go unseen. */
+    const char *unknown = is < 0 ? "image" : wanted.base_id && !of[0] ? "base" :
+                          wanted.rootfs && streq(there.storage, "copy") ? "rootfs" : NULL;
+    if (unknown && !d.remake)
+        (void)LC_PRINT_LINE(STDERR, "Note: ", host->name, ": ", box->name, " is a copy, and what it was made of is not"
+                            " on record there: its ", unknown, " is not compared");
 }
 
 /* A box of the host's that the file does not name. With --prune it goes, but

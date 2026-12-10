@@ -3698,7 +3698,10 @@ t_import_replace() {
         grep -qx "Container .web. replaced: generation 3 in the place of generation 3" "$W/force.out" && [ "$(gen web)" = "$(gen there)" ] &&
             [ "$(cat "$C/web/rootfs/etc/hostname")" = web ] && grep -qx "mem=128M" "$C/web/.conf" && grep -q "^vol=" "$C/web/.conf" ||
             fail "--force did not put the image in the place of the container, with its settings kept: $(cat "$W/force.out")"
+        # one that create --base made a copy of a snapshot is a copy of that no more
+        grep -q "^base=" "$C/fresh/.conf" || echo copied=0123456789ab >> "$C/fresh/.conf"
         "$LB" import "$W/foreign" fresh --replace --force > "$W/foreign.out" 2>&1 || { cat "$W/foreign.out"; fail "replace --force by an image of no line"; }
+        ! grep -q "^copied=" "$C/fresh/.conf" || fail "a container that was replaced is on record as a copy of what it was made of before"
         [ ! -e "$C/fresh/.generation" ] && [ "$(cat "$C/fresh/rootfs/work.txt" | paste -sd" ")" = "one two" ] || fail "an image of no line left the container of one"
 
         echo "--- an image that cannot be unpacked leaves the container as it was"
@@ -3894,11 +3897,6 @@ else
 fi
 LB
     chmod +x "$F/pretend/lightbox"
-}
-# A box's snapshot on record, as a create with an overlay leaves it: where none
-# mounts in a user namespace the box is a copy, which keeps none.
-of_base() { # host, box, id
-    grep -q '^base=' "$F/$1/data/containers/$2/.conf" || echo "base=$3" >> "$F/$1/data/containers/$2/.conf"
 }
 # a line of the plan: the word, the box, and what it says of it
 planned() { # host, word, box, why
@@ -4227,6 +4225,21 @@ dns: 1.1.1.1' ] || { echo "inspect does not say them"; bad=1; }
     of remake 'storage overlay -> copy' 'copy = true\n'
     of remake 'dns -1.1.1.1' 'dns = 9.9.9.9\n'
     of remake 'dns in another order' 'dns = 1.1.1.1\ndns = 9.9.9.9\n'
+
+    # a copy of a base says which, and one of a rootfs does not
+    sed -i 's/^base=/copied=/' "$F/web1/data/containers/a/.conf"
+    [ "$(on web1 inspect a | grep -E '^(storage|base|base_copied|base_source): ')" = 'storage: copy
+base: -
+base_copied: 0123456789ab
+base_source: -' ] || { on web1 inspect a; echo "inspect does not say what a copy is of"; bad=1; }
+    of start 'it is stopped' 'base = 0123456789ab\n'
+    ! grep -q '^Note:' "$F/out" || { cat "$F/out"; bad=1; }
+    of remake 'base 0123456789ab -> 0123456789ac' 'base = 0123456789ac\n'
+    of start 'it is stopped' 'rootfs = /srv/alpine\n'
+    grep -qx 'Note: web1: a is a copy, and what it was made of is not on record there: its rootfs is not compared' "$F/out" || { cat "$F/out"; bad=1; }
+    sed -i '/^copied=/d' "$F/web1/data/containers/a/.conf"
+    of start 'it is stopped' 'base = 0123456789ac\n'
+    grep -qx 'Note: web1: a is a copy, and what it was made of is not on record there: its base is not compared' "$F/out" || { cat "$F/out"; bad=1; }
     return $bad
 }
 
@@ -4308,7 +4321,8 @@ assert b["id"] == sys.argv[2] and len(b["layers"]) == 1 and b["layer"] is None a
 ' "$F/bases" "$id" || { cat "$F/bases"; echo "base ls --json does not say it"; bad=1; }
     [ $bad -eq 0 ] || return 1
 
-    of_base web1 app "$id"
+    # an overlay of the base or, where none mounts in a user namespace, a copy of it
+    grep -Eqx "(base|copied)=$id" "$F/web1/data/containers/app/.conf" || { echo "app does not know what it is of"; return 1; }
     rm -f "$F"/words.* "$F/sent"
     plan > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
     grep -qx 'Plan: 3 start' "$F/out" || { cat "$F/out"; echo "a second plan is not of starts alone, which are only pretended here"; bad=1; }
@@ -4318,17 +4332,27 @@ assert b["id"] == sys.argv[2] and len(b["layers"]) == 1 and b["layer"] is None a
     # another image; which web2 was given by hand, compressed another way
     HOME="$W/home" LIGHTBOX_CONFIG="$F/web2/lightbox.conf" unshare -r --mount -- "$LB" base import "$F/images/next" > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
     there=$(on web2 base ls --json | python3 -I -c 'import json, sys; print(next(b["id"] for b in json.load(sys.stdin) if len(b["layers"]) == 1))')
-    of_base web2 app "$there"
+    # of a copy whose base was removed there is nothing to compare, which is said
+    cp -r "$F/web1/data/bases" "$F/bases.kept"
+    if grep -q '^copied=' "$F/web1/data/containers/app/.conf" && on web1 base rm "$id" > /dev/null; then
+        of_image images/app
+        plan > "$F/out" 2>&1
+        grep -qx 'Note: web1: app is a copy, and what it was made of is not on record there: its image is not compared' "$F/out" &&
+            grep -qx 'Plan: 3 start' "$F/out" || { cat "$F/out"; echo "a base that was removed is not said, or the box is to be made again"; bad=1; }
+        rm -rf "$F/web1/data/bases" && cp -r "$F/bases.kept" "$F/web1/data/bases" || return 1
+    fi
     of_image "$F/images/next"
     apply > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
     cat "$F/out"
-    planned web1 remake app "image $id -> $F/images/next" && planned web2 remake app "image $there -> $F/images/next" || bad=1
-    grep -qx 'Plan: 1 copy, 1 start, 2 remake' "$F/out" && [ "$(grep -c ': copying' "$F/out")" = 1 ] || { echo "not one image to one host"; bad=1; }
+    planned web1 remake app "image $id -> $F/images/next" && planned web1 remake also "image $id -> $F/images/next" &&
+        planned web2 remake app "image $there -> $F/images/next" || bad=1
+    grep -qx 'Plan: 1 copy, 3 remake' "$F/out" && [ "$(grep -c ': copying' "$F/out")" = 1 ] || { echo "not one image to one host"; bad=1; }
     second=$(sed -n 's/^web1: .* copied, as the base \([0-9a-f]\{12\}\)$/\1/p' "$F/out")
     [ -n "$second" ] && [ "$second" != "$id" ] && [ "$(cat "$F/web1/data/bases/$second/rootfs/more")" = more ] &&
-        { grep -qx "base=$second" "$F/web1/data/containers/app/.conf" || [ "$(cat "$F/web1/data/containers/app/rootfs/more")" = more ]; } &&
+        grep -Eqx "(base|copied)=$second" "$F/web1/data/containers/app/.conf" &&
         { grep -q '^base=' "$F/web2/data/containers/app/.conf" || [ "$(cat "$F/web2/data/containers/app/rootfs/more")" = more ]; } ||
         { echo "app is not of the other image"; bad=1; }
+    plan > "$F/out" 2>&1 && grep -qx 'Plan: 3 start' "$F/out" || { cat "$F/out"; echo "the boxes of the other image are not as the file has them"; bad=1; }
 
     # what the host finds wrong stops the apply, with no box touched and nothing left there
     cp -r "$F/images/next" "$F/images/bad" && echo again > "$W/more" && tar -C "$W" --owner=0 --group=0 -cf "$W/more.tar" more &&
@@ -4410,7 +4434,6 @@ EOF
     apply > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
     [ ! -e "$F/skopeo" ] || { cat "$F/out"; echo "an image of that digest was copied again"; bad=1; }
     # and another digest is copied, and may be the image the box has
-    of_base web1 app "$id"
     of_name "$name@sha256:$b"
     apply > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
     cat "$F/out"
