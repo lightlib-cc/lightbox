@@ -174,12 +174,23 @@ addr_of()  { cat "$C/$1/.ip"; }
 # shellcheck disable=SC2046  # the address's four numbers, one word each
 mac_of()   { printf '02:6c:%02x:%02x:%02x:%02x\n' $(printf '%s\n' "$1" | tr . ' '); }
 
+# The address after the last one given, from .2 again after .254: there are
+# more boxes in a run than addresses, and those of the cases before are gone
+# with their cases. One that a box of this case has is passed over.
 next_ip() {
-    local last
-    last=$(($(cat "$T/next_ip") + 1))
-    [ "$last" -le 254 ] || { echo "lifecycle: out of addresses" >&2; return 1; }
-    echo "$last" > "$T/next_ip"
-    echo "$NETP.$last"
+    local last tries=0
+    last=$(cat "$T/next_ip")
+    while [ "$tries" -lt 253 ]; do
+        tries=$((tries + 1))
+        last=$((last + 1))
+        [ "$last" -le 254 ] || last=2
+        grep -qsxF -- "$NETP.$last" "$C"/*/.ip && continue
+        echo "$last" > "$T/next_ip"
+        echo "$NETP.$last"
+        return 0
+    done
+    echo "lifecycle: out of addresses" >&2
+    return 1
 }
 
 box() { # name [create options] : create a container on the next free address
