@@ -839,11 +839,15 @@ t_exec_status() {
     [ $a -eq 0 ] && [ $b -eq 7 ] && [ $c -eq 143 ] && [ $d -eq 127 ] && [ $e -eq 126 ] && [ $f -eq 126 ] && [ $g -eq 125 ]
 }
 
-# Is a process running with this command line, its words joined by spaces?
+# Is a process running with this command line, its words joined by spaces? No
+# program is started to see it, as one for each process took a second where
+# many run, which is as long as some of those that are looked for do.
 running_cmd() { # words
-    local f
+    local f words
     for f in /proc/[0-9]*/cmdline; do
-        [ "$(tr '\0' ' ' < "$f" 2>/dev/null)" = "$1 " ] && return 0
+        words=()
+        { mapfile -d '' -t words < "$f"; } 2>/dev/null
+        [ "${words[*]}" = "$1" ] && return 0
     done
     return 1
 }
@@ -1289,19 +1293,19 @@ t_exec_timeout_without_its_exec() {
     sh_in exkeep true || return 1
     [ -z "$(exec_cgroups exkeep)" ] || { echo "left: $(exec_cgroups exkeep)"; return 1; }
 
-    "$LB" exec exkeep --timeout 1s /bin/sh -c "exec sleep 1079" >/dev/null 2>"$OUT/exkeep.err" </dev/null &
+    "$LB" exec exkeep --timeout 4s /bin/sh -c "exec sleep 1079" >/dev/null 2>"$OUT/exkeep.err" </dev/null &
     front=$!
     wait_until 5 running_cmd 'sleep 1079' || { echo "the second did not start"; kill -KILL "$front"; return 1; }
     kill -STOP "$front"
     began=$(date +%s%N)
-    wait_until 5 none_running 'sleep 1079' || { kill -KILL "$front"; echo "the command outlived its deadline"; return 1; }
+    wait_until 8 none_running 'sleep 1079' || { kill -KILL "$front"; echo "the command outlived its deadline"; return 1; }
     ms=$(( ($(date +%s%N) - began) / 1000000 ))
     kill -CONT "$front"
     wait "$front"
     rc=$?
     cat "$OUT/exkeep.err"
     echo "with exec stopped, the command ended $ms ms after that; exec returned $rc"
-    [ "$ms" -lt 3000 ] && [ "$rc" = 124 ]
+    [ "$ms" -lt 6000 ] && [ "$rc" = 124 ]
 }
 
 # --ttl (ROADMAP 8.8): a container ends at the end of its lifetime from its
