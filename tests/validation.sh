@@ -4123,10 +4123,10 @@ t_fleet_refusals() {
         PATH="$F/bin:$PATH" "$LB" fleet plan /dev/stdin > "$F/out" 2>&1 && planned web1 create late '' || { cat "$F/out"; bad=1; }
     said=$(lb --config "$CONF" fleet plan "$F/file" 2>&1) && bad=1
     case $said in *'fleet reads no lightbox.conf'*) ;; *) echo "--config: $said"; bad=1 ;; esac
-    for i in '' 'plan' 'plan a b' 'frob a' 'apply' 'plan --prune' 'plan a --frob' '--prune plan a'; do
+    for i in '' 'plan' 'plan a b' 'frob a' 'apply' 'plan --prune' 'plan a --frob' '--prune plan a' 'plan a --remake' 'apply --remake'; do
         # shellcheck disable=SC2086  # words of their own
         said=$(lb fleet $i 2>&1) && bad=1
-        [ "$said" = 'Usage: lightbox fleet plan|apply <file> [--prune]' ] || { echo "fleet $i: $said"; bad=1; }
+        [ "$said" = 'Usage: lightbox fleet plan <file> [--prune] | fleet apply <file> [--prune] [--remake]' ] || { echo "fleet $i: $said"; bad=1; }
     done
     return $bad
 }
@@ -4342,7 +4342,7 @@ assert b["id"] == sys.argv[2] and len(b["layers"]) == 1 and b["layer"] is None a
         rm -rf "$F/web1/data/bases" && cp -r "$F/bases.kept" "$F/web1/data/bases" || return 1
     fi
     of_image "$F/images/next"
-    apply > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
+    apply --remake > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
     cat "$F/out"
     planned web1 remake app "image $id -> $F/images/next" && planned web1 remake also "image $id -> $F/images/next" &&
         planned web2 remake app "image $there -> $F/images/next" || bad=1
@@ -4435,7 +4435,7 @@ EOF
     [ ! -e "$F/skopeo" ] || { cat "$F/out"; echo "an image of that digest was copied again"; bad=1; }
     # and another digest is copied, and may be the image the box has
     of_name "$name@sha256:$b"
-    apply > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
+    apply --remake > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
     cat "$F/out"
     planned web1 remake app "image $id -> $name@sha256:$b" || bad=1
     grep -qx 'web1: app is of that image already, and stays' "$F/out" && ! grep -q 'app removed' "$F/out" &&
@@ -4635,7 +4635,7 @@ EOF
         return 1
     ip=$(on web1 inspect again | sed -n 's/^ip: //p')
     id=$(on web1 inspect again | grep '^id: ')
-    apply --prune > "$F/out" 2> "$F/err" || { cat "$F/out" "$F/err"; return 1; }
+    apply --prune --remake > "$F/out" 2> "$F/err" || { cat "$F/out" "$F/err"; return 1; }
     cat "$F/out" "$F/err"
     planned web1 remove first 'not in the file' || bad=1
     grep -qx 'Plan: 2 create, 1 update, 1 remake, 1 remove' "$F/out" &&
@@ -4699,7 +4699,7 @@ t_fleet_apply_stops() {
     local bad=0 before
     fleet_hosts web1 web2
     stops() { # what is said on stderr
-        if apply > "$F/out" 2> "$F/err"; then echo "fleet apply ended with 0"; bad=1; fi
+        if apply --remake > "$F/out" 2> "$F/err"; then echo "fleet apply ended with 0"; bad=1; fi
         grep -qF -- "$1" "$F/err" || { cat "$F/out" "$F/err"; echo "not said: $1"; bad=1; }
     }
     are() { tree_sum "$F/web1"; tree_sum "$F/web2"; }
@@ -4735,6 +4735,43 @@ t_fleet_apply_stops() {
     grep -qx "  web1: Error: base rootfs does not exist: $F/not-here" "$F/err" && grep -qx '  web1: remake b' "$F/err" ||
         { cat "$F/err"; bad=1; }
     unchanged 'a box that cannot be made again'
+    return $bad
+}
+
+# What was written in a box goes when it is made again, so that without
+# --remake an apply that would do it changes nothing at all: not the other
+# boxes of the file either, on that host or another. A box whose create never
+# finished has nothing to lose, and needs no flag.
+t_fleet_remake() {
+    local bad=0 before
+    fleet_hosts web1 web2
+    pretend
+    are() { tree_sum "$F/web1"; tree_sum "$F/web2"; }
+    of() { # the lines of the box old
+        printf '[host web1]\n[host web2]\n[box new]\nhost = web1 web2\ncopy = true\n[box old]\nhost = web2\ncopy = true\n%b' "$1" > "$F/file"
+    }
+    on web2 create old --copy --restart always > /dev/null && echo mine > "$F/web2/data/containers/old/rootfs/mine" || return 1
+    of 'read-only = true\n'
+    before=$(are)
+    plan > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
+    planned web2 remake old 'read-only false -> true' && grep -qx 'Plan: 2 create, 1 remake' "$F/out" &&
+        grep -qx 'fleet apply does that only with --remake' "$F/out" || { cat "$F/out"; echo "the plan does not say what it takes"; bad=1; }
+    rm -f "$F"/words.*
+    if apply > "$F/out" 2> "$F/err"; then echo "a box was made again without --remake"; bad=1; fi
+    cat "$F/out" "$F/err"
+    [ "$(cat "$F/err")" = 'Error: these boxes would be made again, and what was written in them lost, but for their volumes:
+  web2: old
+Nothing was changed on any host. With --remake, fleet apply makes them again' ] && grep -qx 'Plan: 2 create, 1 remake' "$F/out" &&
+        ! grep -q '^fleet apply does that' "$F/out" || { echo "it is not said which"; bad=1; }
+    [ "$before" = "$(are)" ] && ! asked | grep -Ev '^web[12] (ls|inspect) --json' || { echo "a host was changed, or asked for a change"; bad=1; }
+
+    apply --remake > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
+    grep -qx 'web2: old created' "$F/out" && [ ! -e "$F/web2/data/containers/old/rootfs/mine" ] && [ -d "$F/web1/data/containers/new" ] ||
+        { cat "$F/out"; echo "--remake did not do it"; bad=1; }
+
+    : > "$F/web2/data/containers/old/.creating"
+    plan > "$F/out" 2>&1 && planned web2 remake old 'its create never finished' && ! grep -q -e '--remake' "$F/out" || { cat "$F/out"; bad=1; }
+    apply > "$F/out" 2>&1 && grep -qx 'web2: old created' "$F/out" || { cat "$F/out"; echo "a box that was never whole was not made"; bad=1; }
     return $bad
 }
 
@@ -4810,6 +4847,7 @@ check "a host's answer is not trusted, and one that fails does not stop the othe
 check 'inspect says the base and the name servers of a box, which fleet plan compares' t_fleet_base_and_dns
 check 'fleet apply does what the plan says, in an order that takes no box down early, and it is in the audit log' t_fleet_apply
 check 'fleet apply stops at the first failure and says what is left, and a box that cannot be made again stays' t_fleet_apply_stops
+check 'fleet apply makes no box again without --remake, and then changes nothing on any host' t_fleet_remake
 check 'fleet --prune removes the boxes the file does not name, but not one of a run or one being made' t_fleet_prune
 check "create's --check makes nothing, and a change of --via fleet is recorded or not made" t_check_and_via
 

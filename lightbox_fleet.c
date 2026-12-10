@@ -1159,6 +1159,7 @@ static const char *const plan_words[PLAN_KINDS] = {
 };
 static int plan_counts[PLAN_KINDS];
 static bool fleet_prunes;       /* --prune: a box the file does not name is removed */
+static bool fleet_remakes;      /* --remake: a box may be made again, without the files it has */
 
 /*
  * What apply has to do, in the order it does it on a host: the images it has
@@ -1178,6 +1179,7 @@ struct step {
     int  host;
     int  todo;                  /* of DO_: what is left of it */
     bool up;                    /* it runs, and is stopped before it is removed */
+    bool loses;                 /* to make it again takes what was written in it: for --remake alone */
     const struct fleet_box *box;    /* NULL: not in the file */
     const struct fleet_image *image;    /* to copy, and then no box */
     char name[NAME_MAX_LEN + 1];
@@ -1507,6 +1509,7 @@ static void plan_box(int h, const struct fleet_box *box, struct listed *l) {
      * the rules of the boxes linked to it name that */
     if (d.remake) {
         struct step *s = step_add(h, DO_REMAKE, box, box->name, up, wanted.cfg.net == NET_NONE ? "" : there.ip);
+        s->loses = true;
         if (image_alone)
             (void)str_copy(s->base, of, sizeof(s->base));
     } else if (d.update || !up)
@@ -1737,9 +1740,28 @@ static bool step_do(struct step *s, int what, struct command *c, struct answer *
     return done;
 }
 
+/* How many boxes the plan makes again that have files to lose. One whose
+ * create never finished has none, and is made again with no flag. */
+static int boxes_that_lose(void) {
+    int count = 0;
+    for (int i = 0; i < nsteps; i++)
+        count += steps[i].loses;
+    return count;
+}
+
 /* Host by host, in the file's order, and a box at a time: what the plan
- * says, up to the first that fails. */
+ * says, up to the first that fails. A change of a line in the file may be all
+ * that takes the files a box has written, which nothing brings back: without
+ * --remake that is refused, before anything is changed on any host, and not
+ * passed over, which would leave the hosts with half of what the file says. */
 static void fleet_apply(struct command *c, struct answer *a) {
+    if (boxes_that_lose() && !fleet_remakes) {
+        print_str(STDERR, "Error: these boxes would be made again, and what was written in them lost, but for their volumes:\n");
+        for (int i = 0; i < nsteps; i++)
+            if (steps[i].loses)
+                (void)LC_PRINT_LINE(STDERR, "  ", fleet_hosts[steps[i].host].name, ": ", steps[i].name);
+        die("Nothing was changed on any host. With --remake, fleet apply makes them again");
+    }
     bool whole = true;
     for (int h = 0; h < fleet_nhosts && whole; h++)
         for (size_t w = 0; w < STEP_WORDS && whole; w++)
@@ -1766,13 +1788,15 @@ void cmd_fleet(int argc, char **argv, char **envp) {
     for (int i = 1; i < argc && known; i++) {
         if (streq(argv[i], "--prune"))
             fleet_prunes = true;
+        else if (streq(argv[i], "--remake") && streq(argv[0], "apply"))
+            fleet_remakes = true;
         else if (argv[i][0] == '-' || file)
             known = false;
         else
             file = argv[i];
     }
     if (!known || !file)
-        die("Usage: lightbox fleet plan|apply <file> [--prune]");
+        die("Usage: lightbox fleet plan <file> [--prune] | fleet apply <file> [--prune] [--remake]");
     fleet_applies = streq(argv[0], "apply");
     fleet_read(file);
     fleet_env = envp;
@@ -1803,6 +1827,8 @@ void cmd_fleet(int argc, char **argv, char **envp) {
         print_str(STDOUT, "Plan: no box in the file, and none on its hosts\n");
     if (plan_counts[PLAN_REMAKE])
         print_str(STDOUT, "A box to remake is removed with the files of its own, and created again as the file has it\n");
+    if (!fleet_applies && boxes_that_lose())
+        print_str(STDOUT, "fleet apply does that only with --remake\n");
     if (plan_counts[PLAN_REMOVE])
         print_str(STDOUT, "A box to remove goes with the files of its own\n");
     if (failed) {

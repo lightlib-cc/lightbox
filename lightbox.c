@@ -8800,8 +8800,9 @@ static const struct { const char *name; const char *text; const char *more; } co
     { "fleet",
         "  fleet plan <file>             Say what would make the hosts in <file> have the boxes it names,\n"
         "                                each asked over ssh as you reach it, and change nothing\n"
-        "  fleet apply <file>            Say it and do it, a box at a time, up to the first failure. A box\n"
-        "                                to make again goes with the files of its own\n"
+        "  fleet apply <file>            Say it and do it, a box at a time, up to the first failure\n"
+        "         --remake               Make a box again where the plan says so, without the files written\n"
+        "                                in it; nothing is changed on any host without this\n"
         "         --prune                Remove the boxes of those hosts that <file> does not name\n", NULL },
 };
 #define COMMANDS (sizeof(command_help) / sizeof(command_help[0]))

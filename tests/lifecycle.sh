@@ -1861,12 +1861,16 @@ print(" ".join("%s:%d" % (a["argv"][0], b["status"]) for a, b in zip(lines[::2],
 
     # what the host does not have takes no box down
     file "$(printf 'mem = 96M\nrootfs = %s/nowhere\nread-only = true' "$d")" both > "$d/file"
-    ! fleet apply "$d/file" || { cat "$OUT/fleet"; echo "a box of no rootfs was made"; return 1; }
+    ! fleet apply "$d/file" --remake || { cat "$OUT/fleet"; echo "a box of no rootfs was made"; return 1; }
     said 'Error: one: lightbox --check create fla there failed:' && said '  one: remake fla' || return 1
     [ "$(on one pid_of fla)" = "$pid" ] && [ "$(on one sh_in fla 'cat /root-file')" = 'its own' ] || { echo "the box was touched"; return 1; }
 
+    # nor is one taken down for a line of the file that changed, unless that is asked for
     file "$(printf 'mem = 96M\nread-only = true')" > "$d/file"
-    fleet apply "$d/file" || { cat "$OUT/fleet"; return 1; }
+    ! fleet apply "$d/file" || { cat "$OUT/fleet"; echo "a box was made again without --remake"; return 1; }
+    said 'Nothing was changed on any host. With --remake, fleet apply makes them again' && said '  one: fla' || return 1
+    [ "$(on one pid_of fla)" = "$pid" ] && [ "$(on one sh_in fla 'cat /root-file')" = 'its own' ] || { echo "the box was touched"; return 1; }
+    fleet apply "$d/file" --remake || { cat "$OUT/fleet"; return 1; }
     cat "$OUT/fleet"
     said 'Plan: 1 remake, 1 other' && said 'one: fla stopped' && said 'one: fla removed' && said 'one: fla started' || return 1
     on one settled fla || return 1
@@ -1926,7 +1930,7 @@ t_fleet_image() {
         { cat "$OUT/fleet"; echo "the second apply did something"; return 1; }
 
     file second > "$d/file"
-    fleet apply "$d/file" || { cat "$OUT/fleet"; return 1; }
+    fleet apply "$d/file" --remake || { cat "$OUT/fleet"; return 1; }
     cat "$OUT/fleet"
     said 'Plan: 1 copy, 1 remake' && grep -q "^  remake   flc .* image $id -> second\$" "$OUT/fleet" || return 1
     on one settled flc || return 1
