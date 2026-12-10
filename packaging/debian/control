@@ -12,7 +12,7 @@ Rules-Requires-Root: no
 Package: lightbox
 Architecture: amd64 arm64
 Depends: ${misc:Depends}, iptables | nftables
-Suggests: squid
+Suggests: openssh-client, skopeo, squid
 Description: minimal, secure container runtime in one static binary
  lightbox turns a directory that holds a Linux root filesystem into
  containers: namespaces, cgroup v2 limits, an address on a bridge of the

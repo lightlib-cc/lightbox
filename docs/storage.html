@@ -23,14 +23,16 @@ Three settings name the directories: [`lightbox_dir`](configuration.html#conf-li
 
 ```text
 /var/lib/lightbox/                lightbox_dir
-├── audit.log                     what every exec and run asked of a box
+├── audit.log                     what every exec, run, cp and fleet asked of a box
 ├── bases/
 │   └── 3f3f51180fc8/             a snapshot of a base, by its id
 │       ├── rootfs/               the copy of the base that containers overlay
 │       ├── source                the path of the base it was taken of
 │       ├── taken                 when it was taken
 │       ├── layer                 its digest as a layer, once an export wrote it
-│       └── image                 the layers of an image it was unpacked from
+│       ├── image                 the layers of an image it was unpacked from
+│       ├── from                  the names of that image in registries
+│       └── fleet                 brought by fleet apply
 ├── rootfs/                       the base of the rootfs setting, yours to fill
 └── containers/                   container_dir
     └── web/                      a container
@@ -72,6 +74,8 @@ The three directories and each container's directory are mode 0700, and lightbox
 | `<lightbox_dir>/bases/<id>/` | Mode 0700, made by `create`, `base add`, `import` and `base import`. A snapshot: `rootfs/` with the copy of the base, `source` with the base's path, and `taken` with the time as seconds and nanoseconds since 1970. It is made as `.<id>.new` and renamed when it is whole |
 | `…/bases/<id>/layer` | Mode 0600, written by `export`: `sha256:<digest> <size>` of the snapshot written as a layer, by which `import` and the next `export` know it ([Images](#images)) |
 | `…/bases/<id>/image` | Written by `import` and `base import` into a snapshot they unpacked: a line `sha256:<digest>` for each layer, as it is unpacked, by which a later import finds it. Its `source` is the first layer's digest, and no `create` from a base directory takes it |
+| `…/bases/<id>/from` | Mode 0600, written by `base import --from`: a line `docker://<registry>/<name>@sha256:<digest>` for each name the image was imported under |
+| `…/bases/<id>/fleet` | An empty mark of a snapshot that `fleet apply` brought, by which `--prune-images` knows it. A `base import` of the same image by hand takes it away |
 | `<lightbox_dir>/rootfs/` | The default of the `rootfs` setting, which `make install` and the packages make, empty. Nothing of lightbox's writes to a base |
 | `<container_dir>` | Mode 0700, made by `setup`, by `make install` and by the packages. `create` does not make it |
 | `<container_dir>/<name>/` | Mode 0700, made by `create`. `rm` removes it whole |
@@ -115,7 +119,7 @@ A *base* is a directory that holds a root filesystem: what a container is made f
 Three commands look after the snapshots. They take the lock of the store, as `create` does.
 
 ```text{.synopsis}
-lightbox base ls
+lightbox base ls [--json]
 lightbox base add <dir>
 lightbox base rm <id>...
 ```
@@ -144,6 +148,8 @@ Base 23591fc51ab8 taken of /var/lib/lightbox/rootfs; new containers of it use th
 Base 23591fc51ab8 removed
 Error: base 3f3f51180fc8 is used by: api, db
 ```
+
+Nothing is removed either while the configuration of a container cannot be read, as nobody can say then which snapshot it is on; the container is named. Put its `.conf` right, or remove it with `lightbox rm`.
 
 A container stays on the snapshot it was made on: `reset` takes it back to that one, not to the newest. To move a container to a newer snapshot, remove it and create it again. Should a snapshot be gone all the same, taken away by hand, its containers are not started: `Error: the base snapshot that the container overlays is not there: 3f3f51180fc8`.
 
@@ -269,6 +275,14 @@ A container of it: lightbox create <name> --base 82c36559d2d2
 
 `create` finds the newest snapshot of a base directory by itself, and never takes a snapshot of an image for one; such a snapshot is named by its id, with `--base`. An image's command, environment, user and ports are not read: a container starts its `/init.sh`, so an image made for Docker gets a hook that runs what its `CMD` runs ([the init hook](guide.html#init)).
 
+Since 0.13 the image may come as a tar archive on standard input, so that it goes to another machine over SSH and leaves no file there. `--digest` holds it to the manifest you mean, and `--from` keeps the name it has in its registry:
+
+```sh
+tar -C /srv/images/alpine -c . | ssh web1 sudo lightbox base import -
+```
+
+[`lightbox fleet`](fleet.html#images) does that for the boxes of several machines.
+
 ### Generations {#generations}
 
 A container that goes back and forth between two machines is two copies, and an import over the wrong one would lose work. The first export of a container begins a *line*, 16 hex digits drawn then, at generation 1, and every generation has a token of 8 hex digits of its own. An export of a container that was started or reset since the one before is the next generation; one with no start between is the same, and gives the same image. The image carries the line, the number and the tokens of the last 32 generations, and `import` keeps them in `.generation`.
@@ -382,7 +396,7 @@ To free it:
 
 - `lightbox rm <name>` removes a container with all its own files and its log. Its volumes' sources stay, and so do its lines in the audit log.
 - `lightbox reset <name>` throws away what an overlay container wrote in its root.
-- `lightbox base ls` shows the snapshots that no container is on, with `-`, and `lightbox base rm <id>` removes them; a snapshot that `base import` made is one of them until a container is made of it.
+- `lightbox base ls` shows the snapshots that no container is on, with `-`, and `lightbox base rm <id>` removes them; a snapshot that `base import` made is one of them until a container is made of it. Those that `fleet apply` brought go with [`fleet apply --prune-images`](fleet.html#prune-images).
 - `console.log` is written by appending, so it can be emptied while the container runs, `truncate -s 0 /var/lib/lightbox/containers/web/console.log`, and `console.log.1` removed. `update` does not change a cap: `log_size`, read at each start, is the cap of every container that `create` gave no `--log-size`.
 - `audit.log` is opened anew for every line, so it can be moved aside. `logs --audit` then shows what is in the file that is there.
 - A directory in `bases/` whose name begins with a dot and ends in `.new` is a snapshot that a killed command did not finish. Nothing uses it, and the next command that takes a snapshot removes it, since 0.11.

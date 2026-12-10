@@ -940,6 +940,15 @@ Error: not started: db, cache
 `start`, `stop`, `restart`, `reset` and `rm` take several names and do one container after the other. One that could not be done ends nothing for the others; each has said why, the last line names them all, with `not stopped`, `not restarted`, `not reset` or `not removed` for the other commands, and the exit status is the first that was not 0.
 :::
 
+:::member
+```text
+Error: the container's configuration cannot be used: /var/lib/lightbox/containers/web/.conf: line 9: a key lightbox does not know. Which base the container 'web' overlays is not known, and no base is removed
+```
+`base rm` removes nothing while it cannot read what every container is on, since 0.13. After a return to an older lightbox, the line can be one that the newer one wrote: use the newer one again, or remove the container with `lightbox rm`, which does not read the file.
+:::
+
+What `lightbox fleet` says of other machines is [on its own page](fleet.html#errors).
+
 ## What was left behind {#leftovers}
 
 lightbox clears up after itself, also after a container that ended without a stop. A few things it leaves alone on purpose, and a few it gets to only at the next command.

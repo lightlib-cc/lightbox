@@ -29,6 +29,7 @@
     ['networking.html', 'Networking'],
     ['security.html', 'Security'],
     ['agents.html', 'Agent boxes'],
+    ['fleet.html', 'Other machines'],
     ['internals.html', 'How it works'],
     ['troubleshooting.html', 'Troubleshooting'],
   ];

@@ -18,7 +18,7 @@ A minimal, secure container runtime for Linux: one static binary with no libc an
 ::toc
 
 :::div{.facts cols="1 1 1 1"}
-**520 KB**
+**580 KB**
 one static binary, no libc
 +++
 **0**
@@ -33,13 +33,13 @@ to start a container[^start]
 
 ## Overview {#overview}
 
-lightbox turns a directory that holds a Linux root filesystem into containers. `create` makes a container from that base, `start` gives it namespaces, a cgroup with limits, an address on a bridge and a sandbox, `exec` runs commands in it, and `stop` and `rm` take it away again. There is no daemon: a container is a directory and a few processes, and every command is one run of the same binary. A container that is not running goes to another machine as an image in the OCI layout, which `export` writes and `import` reads, and a tool such as `skopeo` carries to a registry and back; an image of a registry's is a base.
+lightbox turns a directory that holds a Linux root filesystem into containers. `create` makes a container from that base, `start` gives it namespaces, a cgroup with limits, an address on a bridge and a sandbox, `exec` runs commands in it, and `stop` and `rm` take it away again. There is no daemon: a container is a directory and a few processes, and every command is one run of the same binary. A container that is not running goes to another machine as an image in the OCI layout, which `export` writes and `import` reads, and a tool such as `skopeo` carries to a registry and back; an image of a registry's is a base. The containers of several machines can be named in one file, which `fleet` goes by over SSH.
 
 Three things hold throughout:
 
 - **The sandbox is the default.** A new container has 11 capabilities, a seccomp filter that allows a list of system calls and answers the rest with `ENOSYS`, `no_new_privs`, a filter on the devices it may open, and a network that reaches the internet and nothing of the host. Each of these is turned off by an option that names it, and `inspect` shows what a container has. [Security](security.html) says what the sandbox keeps out, and what it does not.
 - **Nothing happens in the background.** lightbox has no daemon. A container's PID 1 is lightbox itself, which reaps what the container leaves, keeps its lifetime and shuts it down. What is known about a container is in files: its configuration under `container_dir`, and its state under `run_dir` while it runs. [How it works](internals.html) follows a container from `create` to `rm`.
-- **The kernel is the only library.** lightbox is linked against lightc and nothing else, and it sets up namespaces, mounts, cgroups and the network with system calls of its own. On the host it runs a few tools and no others: `iptables` with `iptables-restore`, and for IPv6 `ip6tables`, or `nft`, for the firewall, and `cp` and `rm` for a container's files. Nothing from an image runs before its `/init.sh`.
+- **The kernel is the only library.** lightbox is linked against lightc and nothing else, and it sets up namespaces, mounts, cgroups and the network with system calls of its own. On the host it runs a few tools and no others: `iptables` with `iptables-restore`, and for IPv6 `ip6tables`, or `nft`, for the firewall, and `cp` and `rm` for a container's files; and `fleet` runs your `ssh`. Nothing from an image runs before its `/init.sh`.
 
 lightbox runs on Linux. On macOS it runs in a Linux virtual machine, and on Windows in WSL2. A [release](https://github.com/lightlib-cc/lightbox/releases) holds it as a package for Debian and Ubuntu and for Void Linux, and as source that builds with `make`; it is under the MIT licence.
 
@@ -81,6 +81,9 @@ The sandbox piece by piece, user namespaces, what the threat model covers, and w
 +++
 ### [Agent boxes](agents.html)
 The agent profile, a workspace, time limits, `run` and `reset`, the audit log, and the two places a harness can run.
++++
+### [Other machines](fleet.html)
+The boxes of several hosts in one file, planned and applied over SSH, with their images.
 +++
 ### [How it works](internals.html)
 The processes behind `start`, `exec` and `stop`, a container's states, locks, and the source tree with its test suites.

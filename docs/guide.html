@@ -418,6 +418,7 @@ What happens afterwards:
 ## Where to go next {#next}
 
 - **Taking a container to another machine:** `lightbox export web <dir>` there, `skopeo copy` to a registry or `rsync -a` of the directory, and `lightbox import <dir> web` on the other machine ([Commands](commands.html#images), [Storage](storage.html#images)).
+- **Running containers on several machines,** named in one file here and made over SSH: [Other machines](fleet.html).
 - **Running an AI agent, or any code you do not trust,** in a container: [Agent boxes](agents.html) has the profile that turns on everything lightbox has for it, and says where a container stops being enough.
 - **What the sandbox is made of,** and what it does not keep out: [Security](security.html).
 - **A firewall of the host's own,** Docker beside lightbox, or nftables: [Networking](networking.html#firewall).
