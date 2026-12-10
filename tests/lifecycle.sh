@@ -1512,6 +1512,21 @@ t_start_after_init_died() {
     [ "$(sh_in crash 'echo back')" = back ]
 }
 
+# Init is killed, and its monitor ends once it has cleared away what the
+# container left, within a second. The clock stops at the monitor's end: what
+# looks at all that can be left runs a dozen programs, for longer than that on
+# a slow machine. The kernel may take the interface away a moment later.
+cleared_in_a_second() { # name, its init, its monitor
+    local began ms
+    began=$(date +%s%N)
+    kill -KILL "$2"
+    wait_until 5 gone "$3" || { echo "the monitor did not end"; return 1; }
+    ms=$(( ($(date +%s%N) - began) / 1000000 ))
+    wait_until 3 quietly_cleared "$1" failed || { nothing_left "$1"; echo "state: $(state_of "$1")"; return 1; }
+    echo "the monitor ended $ms ms after init was killed, with no command run, and nothing is left"
+    [ "$ms" -lt 1000 ] || { echo "not within a second"; return 1; }
+}
+
 # A container's monitor clears away what its container leaves, with no
 # command run (ROADMAP M.1). Init is its child, and it holds nothing of the
 # command's but the container's log and /dev/null, with the two pipes of the
@@ -1521,7 +1536,7 @@ t_start_after_init_died() {
 # from inside: exited. At the end of its --ttl: expired. A stop after any of
 # them finds nothing to stop.
 t_monitor_clears_away() {
-    local pid mon fds began ms said
+    local pid mon fds said
     quietly_cleared() { nothing_left "$1" >/dev/null 2>&1 && [ "$(state_of "$1")" = "$2" ]; }    # name, state
     up mon1 || return 1
     pid=$(pid_of mon1)
@@ -1529,15 +1544,9 @@ t_monitor_clears_away() {
     [ "$(cat "/proc/$mon/comm")" = lightbox-mon ] || { echo "the parent of init is $(cat "/proc/$mon/comm")"; return 1; }
     wait_until 2 monitor_holds "$mon" "$C/mon1/console.log" /dev/null /dev/null /dev/null 'anon_inode:[pidfd]' pipe pipe ||
         { echo "the monitor's descriptors: $(monitor_fds "$mon")"; echo "the monitor holds more"; return 1; }
-    began=$(date +%s%N)
-    kill -KILL "$pid"
-    wait_until 3 quietly_cleared mon1 failed || { nothing_left mon1; echo "state: $(state_of mon1)"; return 1; }
-    ms=$(( ($(date +%s%N) - began) / 1000000 ))
-    echo "cleared away $ms ms after init was killed, with no command run"
-    [ "$ms" -lt 1000 ] || { echo "not within a second"; return 1; }
+    cleared_in_a_second mon1 "$pid" "$mon" || return 1
     grep -q 'init was killed by signal 9; its monitor clears away what it left' "$C/mon1/console.log" ||
         { echo "the log does not say what ended init"; return 1; }
-    wait_until 5 gone "$mon" || { echo "the monitor did not end"; return 1; }
     said=$(lb stop mon1 2>&1)
     printf '%s\n' "$said"
     case $said in *"had ended without a stop"*) echo "stop found something to clear away"; return 1 ;; esac
@@ -1559,7 +1568,7 @@ t_monitor_clears_away() {
 # whole and taken away: the monitor and init go on, and the monitor still
 # clears the box away within a second of init's kill -9, with no command run.
 t_monitor_outlives_its_caller() {
-    local caller=$CG/the-caller pid mon was began ms
+    local caller=$CG/the-caller pid mon was
     quietly_cleared() { nothing_left "$1" >/dev/null 2>&1 && [ "$(state_of "$1")" = "$2" ]; }    # name, state
     box monc && mkdir "$caller" || return 1
     ( echo "$BASHPID" > "$caller/cgroup.procs" && exec timeout -k 5 60 "$LB" start monc ) >"$OUT/monc.start" 2>&1 </dev/null ||
@@ -1574,13 +1583,7 @@ t_monitor_outlives_its_caller() {
     # the caller's cgroup, killed whole and taken away, as logind ends a session
     kill_cgroup "$caller" || { echo "the cgroup of what ran start could not be taken away"; return 1; }
     alive "$mon" && alive "$pid" || { echo "the monitor or init ended with the cgroup of what ran start"; return 1; }
-    began=$(date +%s%N)
-    kill -KILL "$pid"
-    wait_until 3 quietly_cleared monc failed || { nothing_left monc; echo "state: $(state_of monc)"; return 1; }
-    ms=$(( ($(date +%s%N) - began) / 1000000 ))
-    echo "cleared away $ms ms after init was killed, with the cgroup of what ran start gone"
-    [ "$ms" -lt 1000 ] || { echo "not within a second"; return 1; }
-    wait_until 5 gone "$mon" || { echo "the monitor did not end"; return 1; }
+    cleared_in_a_second monc "$pid" "$mon"
 }
 
 # A --ttl is kept from the host too (ROADMAP M.1): an init that something
@@ -1781,10 +1784,11 @@ t_boot() {
 # The hosts of a fleet's file, in $d: this machine under a configuration of
 # its own each, behind an ssh that runs the command in a shell and a sudo that
 # is asked for no password; with what asks them of a fleet and reads what it said.
-fleet_here() { # host...
+fleet_here() { # the case's own directory below $T, host...
     local h
-    d=$T/fleet
-    mkdir -p "$d/bin" || return 1
+    d=$T/$1
+    shift
+    mkdir "$d" "$d/bin" || return 1
     cat > "$d/bin/ssh" <<'EOF'
 #!/bin/sh
 while [ "$1" != -- ]; do shift || exit 9; done
@@ -1813,7 +1817,7 @@ EOF
 # had on the host; and each change is in its host's audit log.
 t_fleet_apply() {
     local d ip1 ip2 pid
-    fleet_here one two || return 1
+    fleet_here fleet one two || return 1
     ip1=$(next_ip) && ip2=$(next_ip) || return 1
     changes() { # host: what was done there, by the words of the log, each with its status
         python3 -I -c '
@@ -1895,7 +1899,7 @@ print(" ".join("%s:%d" % (a["argv"][0], b["status"]) for a, b in zip(lines[::2],
 t_fleet_image() {
     local d ip pid id other
     OVERLAY=1
-    fleet_here one || return 1
+    fleet_here fleet-image one || return 1
     up flsrc || return 1
     sh_in flsrc 'echo first > /made-here' && lb stop flsrc >/dev/null && lb export flsrc "$d/first" >/dev/null </dev/null &&
         start flsrc && sh_in flsrc 'echo second > /made-here' && lb stop flsrc >/dev/null && lb export flsrc "$d/second" >/dev/null </dev/null ||
