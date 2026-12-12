@@ -885,7 +885,7 @@ static const char *box_read(json_value v, struct box_there *b) {
     if (!parse_oom_score(text, &c->oom_score)) return "oom_score";
     int seccomp = member_text(v, "/seccomp", text, sizeof(text));
     if (seccomp < 0 || (seccomp && !parse_seccomp_profile(text, &c->seccomp_allow))) return "seccomp";
-    if (member_text(v, "/net", text, sizeof(text)) != 1 || !parse_net_mode(text, &c->net, &c->proxy_port)) return "net";
+    if (member_text(v, "/net", text, sizeof(text)) != 1 || config_set_net(c, text)) return "net";
     int ttl = member_text(v, "/ttl", c->ttl, sizeof(c->ttl));
     if (ttl < 0 || (ttl && !parse_duration_ms(c->ttl, &c->ttl_ms))) return "ttl";
     if (member_text(v, "/restart", text, sizeof(text)) != 1 ||
@@ -1191,10 +1191,11 @@ static void box_compare(const struct box_there *there, create_request *wanted, s
     flag_differs(d, "ipv6", h->ipv6, w->ipv6);
     if (!h->privileged && !w->privileged && h->seccomp_allow != w->seccomp_allow)
         differs(d, "seccomp", h->seccomp_allow ? "allow" : "deny", w->seccomp_allow ? "allow" : "deny", false);
-    if (h->net != w->net || (h->net == NET_PROXY && h->proxy_port != w->proxy_port)) {
+    if (h->net != w->net ||
+        (h->net == NET_PROXY && (h->proxy_port != w->proxy_port || !streq(h->proxy_addr, w->proxy_addr)))) {
         char had[NET_MODE_TEXT_MAX], asked[NET_MODE_TEXT_MAX];
-        net_mode_text(had, h->net, h->proxy_port);
-        net_mode_text(asked, w->net, w->proxy_port);
+        config_net_text(had, h);
+        config_net_text(asked, w);
         differs(d, "net", had, asked, false);
     }
     if (wanted->address && !streq(there->ip, wanted->address))

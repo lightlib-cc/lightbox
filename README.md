@@ -461,7 +461,8 @@ Commands:
          --net <mode>           What it may reach: outside, the internet and its name servers
                                 only (the default); nat, the network as before 0.8; none,
                                 nothing; proxy:<port>, that port of the gateway, where a
-                                proxy listens, and nothing else
+                                proxy listens, and nothing else; proxy:<address>:<port>, of a
+                                proxy on another machine, reached as the host
          --ipv6                 IPv6 too, with --net outside or nat: an address of subnet6 of
                                 lightbox.conf, under the same rules; needs ipv6 = true there
          --oom-score <n>        OOM score adjustment (default: 500)

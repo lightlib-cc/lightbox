@@ -9,6 +9,7 @@ Not tagged yet: what is written of the next release so far.
 ### Added
 
 - **`create --env KEY=VALUE` gives a box variables of its own,** for its init hook and every `exec`, kept in its `.conf` and through a `reset`. They replace lightbox's own that they name, `HOME` or the proxy's `HTTPS_PROXY`, and an `exec`'s own `--env` replaces them; up to 32, each with its name up to 1023 bytes. A proxy's URL with a login is `--env HTTPS_PROXY=http://name:password@10.0.0.1:3128`, and needs no launcher in the box any more. `inspect` names each and never shows its value; `inspect --json` gives the SHA-256 of each `KEY=VALUE` in its place, by which `fleet plan` holds a fleet's `env =` to the host's, and the audit log has a `create --env` of `fleet apply` by its names alone. Every program in the box can read them. `run`'s `--env` is still the command's.
+- **`--net proxy:<address>:<port>` keeps a box to a proxy on another machine,** one that serves a fleet's hosts, with no relay on each host: that TCP port of that address and nothing else, through the host and as the host, under both firewall backends; the variables name it. An address of the boxes' subnet is refused, the gateway's too, which stays `proxy:<port>`, and so is one of `0.0.0.0/8`, loopback, link-local or `224.0.0.0/3`. `fleet plan` compares the address with the port.
 
 ## 0.13.0
 

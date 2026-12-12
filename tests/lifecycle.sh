@@ -4066,6 +4066,47 @@ t_net_proxy() {
     net_proxy x "$links" start
 }
 
+# --net proxy:<address>:<port> (ROADMAP N.7): its proxy on another machine,
+# here at a private address of the namespace that stands for the internet.
+# The box reaches that port of it, through the host, and not another port of
+# it, another address, the gateway, the host or a name server; its variables
+# name it. That namespace knows no way back to the subnet, so an answer from
+# it shows that what the box sent went as the host's. starter: what starts a
+# container.
+net_proxy_far() { # prefix, starter...
+    local p=$1 rc=0 there here tcp53 try v url
+    shift
+    need_nc || return 77
+    need_listeners || return 77
+    private_addresses || return 1
+    box "${p}far" --net "proxy:$PRIVATE:$PROXY_PORT" || return 1
+    [ "$(conf_value "${p}far" net)" = "proxy:$PRIVATE:$PROXY_PORT" ] || { echo "net=$(conf_value "${p}far" net)"; return 1; }
+    there=$(tcp_listener "$PRIVATE" "$PROXY_PORT" 'the proxy there' "$(cat "$T/outside")") &&
+        here=$(tcp_listener 0.0.0.0 "$PROXY_PORT" 'the proxy here') &&
+        tcp53=$(tcp_listener 0.0.0.0 53 'a name server on TCP' "$(cat "$T/outside")") || return 1
+    if "$@" "${p}far"; then
+        for try in 1 2 3 4 5; do
+            answers "${p}far" "$PRIVATE" "$PROXY_PORT" 'the proxy there' && break
+            [ "$try" = 5 ] && { echo "the container did not reach its proxy"; rc=1; }
+            sleep 0.3
+        done
+        [ "$rc" = 0 ] && { rejected "${p}far" "$PRIVATE" && rejected "${p}far" "$OUTSIDE" &&
+            rejected "${p}far" "$GW" "$PROXY_PORT" && rejected "${p}far" 192.0.2.2 "$PROXY_PORT" &&
+            rejected "${p}far" "$PRIVATE_DNS" 53 || { echo "it was not refused within a second"; rc=1; }; }
+        url="http://$PRIVATE:$PROXY_PORT"
+        for v in "HTTP_PROXY=$url" "HTTPS_PROXY=$url" "http_proxy=$url" "https_proxy=$url"; do
+            sh_in "${p}far" env | grep -qxF "$v" || { echo "exec has no $v"; rc=1; }
+        done
+    else
+        rc=1
+    fi
+    kill "$there" "$here" "$tcp53" 2>/dev/null
+    port_free() { ! ss -ltn | grep -q ":$PROXY_PORT "; }
+    wait_until 5 port_free || { echo "the listener on port $PROXY_PORT is still there"; rc=1; }
+    [ "$rc" = 0 ] && lb stop "${p}far" >/dev/null && nothing_left "${p}far"
+}
+t_net_proxy_far() { net_proxy_far x start; }
+
 # contrib/proxy/squid.conf (ROADMAP 8.6), as it is but for where it listens,
 # the subnet it serves and where its list of domains is: from a container of
 # --net proxy, through the variables exec gives it, a name on the list is
@@ -5424,6 +5465,12 @@ t_nft_net_proxy() {
     nft_setup nftprx || return $?
     net_proxy g yes with_alt_start
 }
+
+# --net proxy:<address>:<port> with firewall_backend = nftables (ROADMAP N.7)
+t_nft_net_proxy_far() {
+    nft_setup nftfar || return $?
+    net_proxy_far h with_alt_start
+}
 with_alt_start() { LIGHTBOX_CONFIG="$ALT_CONF" start "$1"; }
 
 # The stand-in for the internet over IPv6 too (ROADMAP N.3): $OUTSIDE6 on
@@ -6273,6 +6320,7 @@ if [ "$MODE" = inside ]; then
     check 'a container of --net outside reaches the outside and its name server, and nothing else' t_net_outside
     check 'a container of --net none has loopback and nothing else'      t_net_none
     check 'a container of --net proxy reaches its proxy and nothing else, and has its variables' t_net_proxy
+    check 'a container of --net proxy:<address>:<port> reaches that proxy, through the host, and nothing else' t_net_proxy_far
     check 'contrib/proxy: Squid lets on the names of its list and looks up no other' t_proxy_example
     check 'a container of --net nat reaches the bridge address'          t_reaches_gateway
     check 'a container reaches an outside address through address translation' t_reaches_outside
@@ -6299,6 +6347,7 @@ if [ "$MODE" = inside ]; then
     check 'nftables: linked containers reach each other without br_netfilter, a third neither' t_nft_links_without_brnf
     check 'nftables: a container of --net outside reaches the outside and its name server, and nothing else' t_nft_net_outside
     check 'nftables: a container of --net proxy reaches its proxy and nothing else' t_nft_net_proxy
+    check 'nftables: a container of --net proxy:<address>:<port> reaches that proxy and nothing else' t_nft_net_proxy_far
     check 'iptables: a box of --ipv6 has IPv6 under the rules of its --net and its links, and others none' t_ipv6
     check 'iptables: what the host routes back into the bridge from a box'"'"'s IPv6 address is dropped' t_ipv6_routed_back
     check 'nftables: a box of --ipv6 has IPv6 under the rules of its --net, and others none' t_nft_ipv6

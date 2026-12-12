@@ -1625,8 +1625,11 @@ void create_request_take(create_request *r, int argc, char **argv, int *i) {
             die2("Error: --seccomp takes allow or deny, not: ", value);
     } else if (streq(opt, "--net")) {
         const char *value = option_value(argc, argv, i);
-        if (!parse_net_mode(value, &cfg->net, &cfg->proxy_port))
-            die2("Error: --net takes nat, outside, none or proxy:<port>, not: ", value);
+        const char *wrong = config_set_net(cfg, value);
+        if (wrong && streq(wrong, NET_MODE_WRONG))
+            die2("Error: --net takes nat, outside, none, proxy:<port> or proxy:<address>:<port>, not: ", value);
+        if (wrong)
+            die_about("Error: --net ", wrong, value);
         r->net_given = true;
     } else if (streq(opt, "--profile")) {
         const char *value = option_value(argc, argv, i);
@@ -1852,6 +1855,17 @@ static void cmd_create(int argc, char **argv) {
             "firewall = false; create the container with --net nat or --net none");
     if (cfg->net == NET_PROXY && !cfg_global.firewall)
         die("Error: --net proxy needs lightbox's firewall rules, and lightbox.conf has firewall = false");
+    /* proxy:<address>:<port> (ROADMAP N.7): a proxy beyond the boxes' subnet,
+     * where the bridge takes nothing of a box of --net proxy; the one at the
+     * gateway is proxy:<port> */
+    if (cfg->net == NET_PROXY && cfg->proxy_addr[0]) {
+        container_network boxes;
+        uint32_t address;
+        container_network_load_or_die(&boxes);
+        if (!parse_ipv4(cfg->proxy_addr, &address) || (address >= boxes.network && address <= boxes.broadcast))
+            die2("Error: --net proxy:<address>:<port> is for a proxy beyond the boxes' subnet, and one at its\n"
+                 "gateway is proxy:<port>: ", cfg->proxy_addr);
+    }
     /* --ipv6 (ROADMAP N.3): on a host that opted in */
     if (cfg->ipv6) {
         const char *wrong = ipv6_unusable();
@@ -2463,6 +2477,8 @@ static int proxy_environment(const container_config *config, uint32_t gateway,
     char url[32] = "http://", address[IPV4_TEXT_MAX], port[8];
     bool cut = false;
     format_ipv4(address, gateway);
+    if (config->proxy_addr[0])          /* proxy:<address>:<port> (ROADMAP N.7) */
+        cut = !str_copy(address, config->proxy_addr, sizeof(address));
     fmt_int(port, config->proxy_port);
     size_t pos = str_append(url, 7, address, sizeof(url), &cut);
     pos = str_append(url, pos, ":", sizeof(url), &cut);
@@ -6260,7 +6276,7 @@ static void start_one(const char *name, int hook_wait) {
      * started without */
     if (net_has_rules(config.net) && !cfg_global.firewall) {
         char mode[NET_MODE_TEXT_MAX];
-        net_mode_text(mode, config.net, config.proxy_port);
+        config_net_text(mode, &config);
         print_str(STDERR, "Error: container '");
         print_str(STDERR, name);
         print_str(STDERR, "' has --net ");
@@ -8729,7 +8745,8 @@ static const struct { const char *name; const char *text; const char *more; } co
         "         --net <mode>           What it may reach: outside, the internet and its name servers\n"
         "                                only (the default); nat, the network as before 0.8; none,\n"
         "                                nothing; proxy:<port>, that port of the gateway, where a\n"
-        "                                proxy listens, and nothing else\n"
+        "                                proxy listens, and nothing else; proxy:<address>:<port>, of a\n"
+        "                                proxy on another machine, reached as the host\n"
         "         --ipv6                 IPv6 too, with --net outside or nat: an address of subnet6 of\n"
         "                                lightbox.conf, under the same rules; needs ipv6 = true there\n"
         "         --oom-score <n>        OOM score adjustment (default: 500)\n",

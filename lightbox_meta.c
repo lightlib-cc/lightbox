@@ -666,7 +666,7 @@ void cmd_inspect(int argc, char **argv) {
         report_flag(&r, "gpu", config.gpu, "1", "0");
         report_text(&r, "seccomp", config.privileged ? NULL : config.seccomp_allow ? "allow" : "deny");
         char mode[NET_MODE_TEXT_MAX];
-        net_mode_text(mode, config.net, config.proxy_port);
+        config_net_text(mode, &config);
         report_text(&r, "net", mode);
         /* its IPv6 address, made of its IPv4 one where this host has
          * subnet6 (ROADMAP N.3) */

@@ -850,9 +850,28 @@ t_net_option() {
     expect_refused 'Error: --link names a container of --net proxy, which reaches its proxy and nothing else: p' \
         --link p || return 1
     for value in Outside internet '' nat,none proxy proxy: proxy:0 proxy:65536 proxy:03128 proxy:+3128 'proxy:3128 ' \
-                 proxy:3128,3129 Proxy:3128; do
-        expect_refused "Error: --net takes nat, outside, none or proxy:<port>, not: $value" --net "$value" || return 1
+                 proxy:3128,3129 Proxy:3128 proxy::3128 proxy:192.168.1.010:3128 proxy:192.168.1.10: \
+                 proxy:192.168.1.10:3128:1; do
+        expect_refused "Error: --net takes nat, outside, none, proxy:<port> or proxy:<address>:<port>, not: $value" \
+            --net "$value" || return 1
     done
+    # proxy:<address>:<port> (ROADMAP N.7): a proxy on another machine, and
+    # none where no machine's proxy is, or in the boxes' subnet
+    for value in 127.0.0.1 169.254.169.254 224.0.0.1 255.255.255.255 0.0.0.0; do
+        expect_refused "Error: --net proxy:$value:3128: a proxy is at no address of 0.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16 or 224.0.0.0/3" \
+            --net "proxy:$value:3128" || return 1
+    done
+    for value in 10.0.0.1 10.0.0.0 10.0.0.77 10.0.0.255; do
+        expect_refused "Error: --net proxy:<address>:<port> is for a proxy beyond the boxes' subnet, and one at its
+gateway is proxy:<port>: $value" --net "proxy:$value:3128" || return 1
+    done
+    lb create far --net proxy:192.168.1.10:3128 >/dev/null || return 1
+    conf_has far 'net=proxy:192.168.1.10:3128' && lb inspect far | grep -qx 'net: proxy:192.168.1.10:3128' ||
+        { cat "$C/far/.conf"; echo "proxy:<address>:<port> is not kept, or not shown"; return 1; }
+    ! grep -q nameserver "$C/far/rootfs/etc/resolv.conf" || { echo "a container of --net proxy has a name server"; return 1; }
+    expect_refused 'Error: a container with --net proxy reaches its proxy and nothing else: no --link' \
+        --net proxy:192.168.1.10:3128 --link a || return 1
+    lb rm far >/dev/null || return 1
     cp "$CONF" "$W/conf.good"
     echo 'firewall = false' >> "$CONF"
     expect_refused 'Error: --net outside, the default, needs lightbox'"'"'s firewall rules, and lightbox.conf has
@@ -863,7 +882,7 @@ firewall = false; create the container with --net nat or --net none' || { cp "$W
     cp "$W/conf.good" "$CONF"
     echo 'net=internet' >> "$C/b/.conf"
     msg=$(lb inspect b 2>&1) && { echo "a .conf of net=internet was used"; return 1; }
-    case $msg in *'net is not nat, outside, none or proxy:<port>'*) ;; *) echo "$msg"; return 1 ;; esac
+    case $msg in *'net is not nat, outside, none, proxy:<port> or proxy:<address>:<port>'*) ;; *) echo "$msg"; return 1 ;; esac
 }
 
 # create --ipv6 (ROADMAP N.3): refused where IPv6 cannot be given, each time
@@ -2838,7 +2857,7 @@ check 'an address with a zero in front of a number is refused' t_address_with_le
 check 'two creates at once get two addresses'                 t_creates_at_once_get_two_addresses
 check '--swap takes what --mem does and 0, and is none unless given' t_swap_option
 check '--seccomp takes allow or deny, allow is the default, and it is stored and shown' t_seccomp_option
-check '--net takes nat, outside, none or proxy:<port>, outside is the default, and it is stored and shown' t_net_option
+check '--net takes nat, outside, none, proxy:<port> or proxy:<address>:<port>, outside is the default, and it is stored and shown' t_net_option
 check 'create --ipv6: refused with its reason where IPv6 cannot be given, and inspect shows it' t_ipv6_option
 check '--ttl takes a duration, which is stored as given and shown'  t_ttl_option
 check '--restart takes no, always or on-failure[:<n>], stored and shown' t_restart_option
@@ -4298,6 +4317,24 @@ t_fleet_env() {
     return $bad
 }
 
+# A box of --net proxy:<address>:<port> in a fleet's file (ROADMAP N.7): the
+# plan holds its proxy's address to the host's, as it holds its port.
+t_fleet_proxy_address() {
+    local bad=0
+    fleet_hosts up
+    on up create a --copy --restart always --net proxy:192.168.1.10:3128 >/dev/null || return 1
+    printf '[host up]\n[box a]\nhost = up\ncopy = true\nnet = proxy:192.168.1.10:3128\n' > "$F/file"
+    plan > "$F/out" 2>&1; planned up start a 'it is stopped' || { cat "$F/out"; bad=1; }
+    printf '[host up]\n[box a]\nhost = up\ncopy = true\nnet = proxy:192.168.1.11:3128\n' > "$F/file"
+    plan > "$F/out" 2>&1; planned up remake a 'net proxy:192.168.1.10:3128 -> proxy:192.168.1.11:3128' || { cat "$F/out"; bad=1; }
+    printf '[host up]\n[box a]\nhost = up\ncopy = true\nnet = proxy:3128\n' > "$F/file"
+    plan > "$F/out" 2>&1; planned up remake a 'net proxy:192.168.1.10:3128 -> proxy:3128' || { cat "$F/out"; bad=1; }
+    printf '[host up]\n[box a]\nhost = up\ncopy = true\nnet = proxy:127.0.0.1:3128\n' > "$F/file"
+    if plan > "$F/out" 2>&1; then echo "a proxy's address that create refuses was taken"; bad=1; fi
+    grep -q 'a proxy is at no address of' "$F/out" || { cat "$F/out"; echo "not refused as create refuses it"; bad=1; }
+    return $bad
+}
+
 # Under sudo, ssh is root's, with root's keys and known_hosts: a host that is
 # not reached says so, once however many are not, with whoever ran sudo, and
 # nothing of that name that a terminal would obey (ROADMAP H.5). Not for a
@@ -5075,6 +5112,7 @@ check 'what a host says of its bases is believed only as far as base ls says it'
 check 'what is no fleet is refused before a host is asked, with its line' t_fleet_refusals
 check "a host's answer is not trusted, and one that fails does not stop the others" t_fleet_answers
 check "a box's variables are held to the file by their hashes, and logged by their names" t_fleet_env
+check "a box's proxy on another machine is held to the file by its address and its port" t_fleet_proxy_address
 check 'a host not reached under sudo says that ssh was root'"'"'s, once and with whoever ran sudo' t_fleet_sudo
 check 'inspect says the base and the name servers of a box, which fleet plan compares' t_fleet_base_and_dns
 check 'fleet apply does what the plan says, in an order that takes no box down early, and it is in the audit log' t_fleet_apply

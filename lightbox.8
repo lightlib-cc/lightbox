@@ -319,7 +319,10 @@ the host and its networks too;
 .B none
 loopback alone;
 .BI proxy: port
-that TCP port of the gateway, where a proxy listens, and nothing else.
+that TCP port of the gateway, where a proxy listens, and nothing else;
+.BI proxy: address : port
+that port of a proxy on another machine, reached through the host as the
+host, and nothing else.
 .TP
 .BI \-\-link " name"
 Allow traffic between this container and another.

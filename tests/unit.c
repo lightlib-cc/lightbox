@@ -535,7 +535,7 @@ static void put_config(const container_config *config) {
     put_number("readonly", config->read_only);
     put_line("seccomp ", config->seccomp_allow ? "allow" : "deny");
     char mode[NET_MODE_TEXT_MAX];
-    net_mode_text(mode, config->net, config->proxy_port);
+    config_net_text(mode, config);
     put_line("net ", mode);
     put(config->ndns ? "dns " : "dns -");
     for (int i = 0; i < config->ndns; i++) {

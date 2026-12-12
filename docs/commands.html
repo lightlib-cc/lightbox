@@ -63,7 +63,7 @@ An IPv4 address is four numbers and three dots, with no zero in front of a numbe
 | `--oom-score <n>` | A whole number from -1000 to 1000 |
 | `--io-max <limit>` | One argument, as the kernel's `io.max` takes a line: a whole disk by its device numbers, `<major>:<minor>`, and one to four of `rbps`, `wbps`, `riops` and `wiops`, each once and each a number or `max`: `"8:0 wbps=10485760 riops=1000"` |
 | `--vol <src>:<dst>[:ro]` | Two absolute paths, and `:ro` for a read-only volume ([Storage](storage.html#volume-rules)) |
-| `--net <mode>` | `outside`, `nat`, `none` or `proxy:<port>` ([Networking](networking.html#net)) |
+| `--net <mode>` | `outside`, `nat`, `none`, `proxy:<port>` or `proxy:<address>:<port>` ([Networking](networking.html#net)) |
 | `--restart <policy>` | `no`, `always`, `on-failure`, or `on-failure:<n>` with n from 1 to 1000 ([restarts](#create-restart)) |
 | `--log-size <size>` | A [size](#sizes) of `1M` or more, or `max` |
 
@@ -131,7 +131,7 @@ A container with `--net none` has no address, and `create` says `created (no net
 | `--userns` | off | A user namespace of its own: the container's root is an unprivileged uid of the host's. As root ([Security](security.html#userns)) |
 | `--seccomp allow|deny` | `allow` | The seccomp profile: the allow-list, or the deny-list ([Security](security.html#seccomp)) |
 | `--privileged` | off | No sandbox: all capabilities, no seccomp filter and no device filter ([Security](security.html#privileged)) |
-| `--net <mode>` | `outside` | What it may reach: `outside`, the internet and its name servers only; `nat`, the host and its networks too, as every container before 0.8; `none`, loopback alone; `proxy:<port>`, that TCP port of the gateway and nothing else ([Networking](networking.html#net)) |
+| `--net <mode>` | `outside` | What it may reach: `outside`, the internet and its name servers only; `nat`, the host and its networks too, as every container before 0.8; `none`, loopback alone; `proxy:<port>`, that TCP port of the gateway and nothing else; `proxy:<address>:<port>`, since 0.14, that port of a proxy on another machine, reached as the host ([Networking](networking.html#net-proxy-far)) |
 | `--ipv6` | off | IPv6 too, with `--net outside` or `nat`: an address of `subnet6`, under the same rules as its IPv4. Needs `ipv6 = true` in `lightbox.conf` ([Networking](networking.html#ipv6)) |
 | `--link <name>` | | Allow traffic between this container and another. Repeatable, up to 8 ([Networking](networking.html#links)) |
 | `--dns <address>` | the host's | A name server for the container. Repeatable, up to 3 ([Networking](networking.html#dns)) |
@@ -496,7 +496,7 @@ The command is found as a shell finds it: a name without a slash is looked for i
 | `HOME` | The home directory of the user the command runs as, from the container's `/etc/passwd`; `/root` for uid 0 and `/` for any other uid that has no account there |
 | `USER`, `LOGNAME` | The name of that user; neither is set for a uid that has no account |
 | `TERM` | The `TERM` that `exec` was run with, when it is a plain name of up to 64 letters, digits, `-`, `_`, `.` and `+`; `xterm` otherwise |
-| `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, and the same in lower case | In a container with `--net proxy:<port>`: where its proxy is ([Networking](networking.html#net-proxy)) |
+| `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, and the same in lower case | In a container with `--net proxy:<port>` or `proxy:<address>:<port>`: where its proxy is ([Networking](networking.html#net-proxy)) |
 | Whatever the box's `create --env` set | As given, since 0.14 |
 | Whatever `--env` sets | As given |
 
