@@ -382,7 +382,7 @@ sudo lightbox reset agent
 
 ## The harness inside the box {#inside}
 
-A harness can also run in the box, as one long `exec`, and reach the model through a proxy on the host. The box is created with `--net proxy:<port>`: it reaches that TCP port of the gateway, the bridge's address, and nothing else, and its `resolv.conf` names no name server, so names are the proxy's to look up.
+A harness can also run in the box, as one long `exec`, and reach the model through a proxy on the host. The box is created with `--net proxy:<port>`: it reaches that TCP port of the gateway, the bridge's address, and nothing else, and its `resolv.conf` names no name server, so names are the proxy's to look up. A proxy on another machine, one for every host of a fleet, is `--net proxy:<address>:<port>` ([A proxy on another machine](networking.html#net-proxy-far)).
 
 lightbox ships no proxy. `contrib/proxy` in the source tree has a configuration for Squid 6 that listens on port 3128 of the gateway and lets through the names on its list and no other; add the model's API and the package registries the agent needs to the list. From a clone, on Debian or Ubuntu, with the default `subnet` and `gw`:
 

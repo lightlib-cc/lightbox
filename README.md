@@ -461,7 +461,8 @@ Commands:
          --net <mode>           What it may reach: outside, the internet and its name servers
                                 only (the default); nat, the network as before 0.8; none,
                                 nothing; proxy:<port>, that port of the gateway, where a
-                                proxy listens, and nothing else
+                                proxy listens, and nothing else; proxy:<address>:<port>, of a
+                                proxy on another machine, reached as the host
          --ipv6                 IPv6 too, with --net outside or nat: an address of subnet6 of
                                 lightbox.conf, under the same rules; needs ipv6 = true there
          --oom-score <n>        OOM score adjustment (default: 500)
@@ -484,6 +485,8 @@ Commands:
                                 root; it refuses --privileged, --link, --net nat, --seccomp deny,
                                 -p, --ipv6 and --copy
          --workspace <dir>      The directory at /workspace, where every exec runs
+         --env <KEY=VALUE>      A variable for its hook and every exec, whose own --env wins
+                                (repeatable, up to 32; run's --env is its command's)
   start  <name>... [-t <seconds>]  Start stopped containers, one after the other
          -t <seconds>            How long to wait for /init.sh (default: 30, 0: do not wait)
   stop   <name>... [-t <seconds>]  Stop running containers, one after the other
@@ -560,6 +563,14 @@ Commands:
   fleet plan <file>             Say what would make the hosts in <file> have the boxes it names,
                                 each asked over ssh as you reach it, and change nothing
   fleet apply <file>            Say it and do it, a box at a time, up to the first failure
+  fleet ls <file> [--json]      List the boxes of each host in <file>: whether each runs, its
+                                address, what it is of, and what the file says of it
+  fleet exec <file> <box> [--host <name>] [exec options] [--] <cmd> [args...]
+                                Run the command in the box on each host <file> puts it on, one
+                                after the other, each line of its output after the host's name;
+                                no terminal, and its standard input empty
+  fleet logs <file> <box> [--host <name>] [--since <time>] [--timestamps] [-f]
+                                Print the box's log from each of those hosts; -f with --host
          --remake               Make a box again where the plan says so, without the files written
                                 in it; nothing is changed on any host without this
          --prune                Remove the boxes of those hosts that <file> does not name
@@ -751,6 +762,9 @@ vol = /srv/app:/data
 ```sh
 lightbox fleet plan fleet.conf        # what would change on each host; changes nothing
 lightbox fleet apply fleet.conf       # the same, and does it
+lightbox fleet ls fleet.conf          # each host's boxes, whether they run, and what the file says of each
+lightbox fleet exec fleet.conf app -- cat /etc/hostname   # in the box on each of its hosts, a line each with the host
+lightbox fleet logs fleet.conf app --host web1 -f         # its log, followed, from one host
 ```
 
 - **What a host needs:** lightbox 0.13.0 or later (0.12.0 for `plan` alone), and an account with a line of sudoers, `deploy ALL=(root) NOPASSWD: /usr/bin/lightbox`. That account is root on the host, as a container can have any directory of the host as a volume: give it a key of its own, and keep that as you would root's. `ssh` is run so that it asks nothing and refuses a host whose key is not in your `known_hosts`, so connect once by hand first.

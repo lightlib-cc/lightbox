@@ -26,7 +26,7 @@
 
 /* What --version says: the release, set when it is tagged, and "-dev" after
  * it on the way to the next one. */
-#define LIGHTBOX_VERSION "0.13.0"
+#define LIGHTBOX_VERSION "0.14.0-dev"
 
 #define MAX_PATH         512
 #define NAME_MAX_LEN     30
@@ -36,13 +36,16 @@
 #define MAX_DNS          3       /* as many as a resolver reads from resolv.conf */
 #define MAX_PORTS        16      /* -p of create (ROADMAP N.1) */
 #define PORT_TEXT_MAX    24      /* "255.255.255.255:65535:65535" and its NUL */
+#define MAX_BOX_ENV      32      /* --env of create (ROADMAP N.6) */
+#define BOX_ENV_MAX      1024    /* one KEY=VALUE of it, and its NUL */
 
 /* What a container may reach (ROADMAP 8.5, 8.6): today's network, the
  * internet and its name servers only, nothing at all, or one port of the
- * gateway, where a proxy listens. A .conf without the line is of a container
- * made before 0.8, which has today's. */
+ * gateway, or since 0.14 of another machine (ROADMAP N.7), where a proxy
+ * listens. A .conf without the line is of a container made before 0.8,
+ * which has today's. */
 enum { NET_NAT = 0, NET_OUTSIDE = 1, NET_NONE = 2, NET_PROXY = 3 };
-#define NET_MODE_TEXT_MAX 12    /* "proxy:65535" and its NUL */
+#define NET_MODE_TEXT_MAX 28    /* "proxy:255.255.255.255:65535" and its NUL */
 
 /* What a box's monitor does when the box ends by itself (ROADMAP M.2): no
  * restart; one after an end that was a failure, at most a number of times in
@@ -213,7 +216,9 @@ typedef struct {
     bool read_only;
     bool seccomp_allow;         /* the allow-list profile; false: the deny-list */
     int  net;                   /* NET_NAT, NET_OUTSIDE, NET_NONE or NET_PROXY */
-    int  proxy_port;            /* NET_PROXY: the port of the gateway its proxy listens on */
+    int  proxy_port;            /* NET_PROXY: the port its proxy listens on */
+    char proxy_addr[16];        /* NET_PROXY: its proxy's address, as format_ipv4 writes it, or "" for
+                                 * the gateway's (ROADMAP N.7) */
     int  ndns;                  /* the name servers create gave it, which outside lets it ask */
     char dns[MAX_DNS][16];
     char base[13];              /* the snapshot it overlays; empty: a copy of its base */
@@ -239,6 +244,8 @@ typedef struct {
     port_spec ports[MAX_PORTS];
     int  nlinks;
     char links[MAX_LINKS][NAME_MAX_LEN + 1];
+    int  nenv;                  /* --env of create: KEY=VALUE for the hook and every exec (ROADMAP N.6) */
+    char env[MAX_BOX_ENV][BOX_ENV_MAX];
 } container_config;
 
 #define CONTAINER_CONFIG_VERSION 1
@@ -258,10 +265,13 @@ typedef struct {
 [[nodiscard]] bool parse_oom_score(const char *text, int *out);
 /* "allow" or "deny", the seccomp profile, as an option and the file give it */
 [[nodiscard]] bool parse_seccomp_profile(const char *text, bool *allow);
-/* "nat", "outside", "none" or "proxy:<port>", as --net and the file give it,
- * and the text of one */
-[[nodiscard]] bool parse_net_mode(const char *text, int *mode, int *proxy_port);
-void net_mode_text(char out[NET_MODE_TEXT_MAX], int mode, int proxy_port);
+/* "nat", "outside", "none", "proxy:<port>" or "proxy:<address>:<port>", as
+ * --net and the file give it, into the config's net, proxy_port and
+ * proxy_addr: NULL, or what is wrong with it, NET_MODE_WRONG where it is none
+ * of them; and the text of a config's */
+#define NET_MODE_WRONG "net is not nat, outside, none, proxy:<port> or proxy:<address>:<port>"
+[[nodiscard]] const char *config_set_net(container_config *config, const char *text);
+void config_net_text(char out[NET_MODE_TEXT_MAX], const container_config *config);
 /* "no", "always", "on-failure" or "on-failure:<n>", n from 1 to
  * RESTART_TRIES_MAX, as --restart and the file give it, and the text of one,
  * which always names n */
@@ -295,6 +305,8 @@ void restart_policy_text(char out[RESTART_TEXT_MAX], int policy, int tries);
 [[nodiscard]] const char *parse_port_spec(const char *spec, port_spec *port);
 void port_spec_text(char out[PORT_TEXT_MAX], const port_spec *port);
 [[nodiscard]] const char *config_add_port(container_config *config, const port_spec *port);
+/* A KEY=VALUE of create's --env, held to what a .conf line can be (ROADMAP N.6). */
+[[nodiscard]] const char *config_add_env(container_config *config, const char *text);
 
 /* nobody's uid and gid, which a host tool and the relay of a box's ports run as */
 #define NOBODY_ID 65534u

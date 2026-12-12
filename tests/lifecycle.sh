@@ -1816,7 +1816,7 @@ EOF
 # a box the file no longer names stays, and goes with --prune with all it
 # had on the host; and each change is in its host's audit log.
 t_fleet_apply() {
-    local d ip1 ip2 pid
+    local d ip1 ip2 pid rc
     fleet_here fleet one two || return 1
     ip1=$(next_ip) && ip2=$(next_ip) || return 1
     changes() { # host: what was done there, by the words of the log, each with its status
@@ -1851,6 +1851,12 @@ print(" ".join("%s:%d" % (a["argv"][0], b["status"]) for a, b in zip(lines[::2],
     pid=$(on one pid_of fla)
     fleet apply "$d/file" || { cat "$OUT/fleet"; return 1; }
     said 'Plan: 2 same' && said 'Nothing to change: the hosts have the boxes of the file' || return 1
+    # fleet ls (ROADMAP H.6): each running, at its address, as the file has
+    # it; and nothing of it in the audit log, which the line below reads
+    fleet ls "$d/file" || { cat "$OUT/fleet"; return 1; }
+    cat "$OUT/fleet"
+    grep -Eq "^  fla +running +${ip1//./\\.} +[^ ]+ +same\$" "$OUT/fleet" &&
+        grep -Eq "^  flb +running +${ip2//./\\.} +[^ ]+ +same\$" "$OUT/fleet" || { echo "fleet ls does not list them as the file has them"; return 1; }
     [ "$(on one pid_of fla)" = "$pid" ] && [ "$(changes one)" = 'create:0 start:0' ] || { changes one; echo "the second apply did something"; return 1; }
 
     file 'mem = 96M' both > "$d/file"
@@ -1880,6 +1886,21 @@ print(" ".join("%s:%d" % (a["argv"][0], b["status"]) for a, b in zip(lines[::2],
     [ "$(changes one)" = 'create:0 start:0 update:0 stop:0 rm:0 create:0 start:0' ] || { changes one; echo "the log has something else"; return 1; }
     on one lb logs --audit fla | grep -q '"via":"fleet"' || { echo "logs --audit does not show them"; return 1; }
     [ "$(on two state_of flb)" = running ] || { echo "a box the file does not name was touched"; return 1; }
+
+    # fleet exec and logs (ROADMAP H.7): in fla, on its host, with the
+    # command's status, and in that host's audit log with fleet as its via
+    rc=0
+    fleet exec "$d/file" fla -- /bin/sh -c 'echo in fla; exit 3' || rc=$?
+    cat "$OUT/fleet"
+    [ "$rc" = 3 ] && said 'one: in fla' || { echo "fleet exec: $rc"; return 1; }
+    on one lb logs --audit fla | python3 -I -c 'import json, sys
+lines = [json.loads(l) for l in sys.stdin]
+start = [l for l in lines if l.get("via") == "fleet" and l.get("argv") == ["/bin/sh", "-c", "echo in fla; exit 3"]]
+assert len(start) == 1, lines
+assert any(l.get("event") == "end" and l["exec_id"] == start[0]["exec_id"] and l["status"] == 3 for l in lines), lines' ||
+        { on one lb logs --audit fla; echo "not in the audit log with fleet as its via"; return 1; }
+    fleet logs "$d/file" fla || { cat "$OUT/fleet"; echo "fleet logs"; return 1; }
+    ! grep -v '^one: ' "$OUT/fleet" | grep -q . || { cat "$OUT/fleet"; echo "a line of fleet logs without its host"; return 1; }
 
     pid=$(on two pid_of flb)
     on two port_of flb >/dev/null
@@ -4066,6 +4087,47 @@ t_net_proxy() {
     net_proxy x "$links" start
 }
 
+# --net proxy:<address>:<port> (ROADMAP N.7): its proxy on another machine,
+# here at a private address of the namespace that stands for the internet.
+# The box reaches that port of it, through the host, and not another port of
+# it, another address, the gateway, the host or a name server; its variables
+# name it. That namespace knows no way back to the subnet, so an answer from
+# it shows that what the box sent went as the host's. starter: what starts a
+# container.
+net_proxy_far() { # prefix, starter...
+    local p=$1 rc=0 there here tcp53 try v url
+    shift
+    need_nc || return 77
+    need_listeners || return 77
+    private_addresses || return 1
+    box "${p}far" --net "proxy:$PRIVATE:$PROXY_PORT" || return 1
+    [ "$(conf_value "${p}far" net)" = "proxy:$PRIVATE:$PROXY_PORT" ] || { echo "net=$(conf_value "${p}far" net)"; return 1; }
+    there=$(tcp_listener "$PRIVATE" "$PROXY_PORT" 'the proxy there' "$(cat "$T/outside")") &&
+        here=$(tcp_listener 0.0.0.0 "$PROXY_PORT" 'the proxy here') &&
+        tcp53=$(tcp_listener 0.0.0.0 53 'a name server on TCP' "$(cat "$T/outside")") || return 1
+    if "$@" "${p}far"; then
+        for try in 1 2 3 4 5; do
+            answers "${p}far" "$PRIVATE" "$PROXY_PORT" 'the proxy there' && break
+            [ "$try" = 5 ] && { echo "the container did not reach its proxy"; rc=1; }
+            sleep 0.3
+        done
+        [ "$rc" = 0 ] && { rejected "${p}far" "$PRIVATE" && rejected "${p}far" "$OUTSIDE" &&
+            rejected "${p}far" "$GW" "$PROXY_PORT" && rejected "${p}far" 192.0.2.2 "$PROXY_PORT" &&
+            rejected "${p}far" "$PRIVATE_DNS" 53 || { echo "it was not refused within a second"; rc=1; }; }
+        url="http://$PRIVATE:$PROXY_PORT"
+        for v in "HTTP_PROXY=$url" "HTTPS_PROXY=$url" "http_proxy=$url" "https_proxy=$url"; do
+            sh_in "${p}far" env | grep -qxF "$v" || { echo "exec has no $v"; rc=1; }
+        done
+    else
+        rc=1
+    fi
+    kill "$there" "$here" "$tcp53" 2>/dev/null
+    port_free() { ! ss -ltn | grep -q ":$PROXY_PORT "; }
+    wait_until 5 port_free || { echo "the listener on port $PROXY_PORT is still there"; rc=1; }
+    [ "$rc" = 0 ] && lb stop "${p}far" >/dev/null && nothing_left "${p}far"
+}
+t_net_proxy_far() { net_proxy_far x start; }
+
 # contrib/proxy/squid.conf (ROADMAP 8.6), as it is but for where it listens,
 # the subnet it serves and where its list of domains is: from a container of
 # --net proxy, through the variables exec gives it, a name on the list is
@@ -4600,6 +4662,31 @@ t_overlay_root() {
 # create made it, and its volume as the container left it. A container
 # marked as half made, as a reset cut short leaves it, is not started, and
 # reset makes it whole. A copy of its base is refused, and runs on.
+# create --env (ROADMAP N.6): the hook and every exec have the box's own
+# variables, which replace lightbox's own, as HOME here; exec's --env replaces
+# them in turn; and a reset keeps them, as they are the box's and not of its
+# files. An overlay, as a copy has nothing to be reset to.
+t_box_env() {
+    local said
+    OVERLAY=1
+    box benv --env A=box --env 'B=two words' --env HOME=/srv || return 1
+    hook benv <<'EOF'
+env > /hook.env
+EOF
+    start benv || return 1
+    said=$(sh_in benv 'cat /hook.env')
+    printf '%s\n' "$said" | grep -qx 'A=box' && printf '%s\n' "$said" | grep -qx 'B=two words' &&
+        printf '%s\n' "$said" | grep -qx 'HOME=/srv' || { echo "the hook had: $said"; return 1; }
+    said=$(sh_in benv env)
+    printf '%s\n' "$said" | grep -qx 'A=box' && printf '%s\n' "$said" | grep -qx 'B=two words' &&
+        [ "$(printf '%s\n' "$said" | grep '^HOME=')" = HOME=/srv ] || { echo "exec had: $said"; return 1; }
+    said=$(lb exec benv --env A=command -- env </dev/null | grep '^A=')
+    [ "$said" = A=command ] || { echo "--env did not replace it: $said"; return 1; }
+    lb stop benv >/dev/null && lb reset benv >/dev/null && start benv || return 1
+    sh_in benv env | grep -qx 'A=box' || { echo "a reset took it"; return 1; }
+    lb stop benv >/dev/null && nothing_left benv
+}
+
 t_reset() {
     local said etc own owner
     OVERLAY=1
@@ -5398,6 +5485,12 @@ t_nft_net_outside() {
 t_nft_net_proxy() {
     nft_setup nftprx || return $?
     net_proxy g yes with_alt_start
+}
+
+# --net proxy:<address>:<port> with firewall_backend = nftables (ROADMAP N.7)
+t_nft_net_proxy_far() {
+    nft_setup nftfar || return $?
+    net_proxy_far h with_alt_start
 }
 with_alt_start() { LIGHTBOX_CONFIG="$ALT_CONF" start "$1"; }
 
@@ -6248,6 +6341,7 @@ if [ "$MODE" = inside ]; then
     check 'a container of --net outside reaches the outside and its name server, and nothing else' t_net_outside
     check 'a container of --net none has loopback and nothing else'      t_net_none
     check 'a container of --net proxy reaches its proxy and nothing else, and has its variables' t_net_proxy
+    check 'a container of --net proxy:<address>:<port> reaches that proxy, through the host, and nothing else' t_net_proxy_far
     check 'contrib/proxy: Squid lets on the names of its list and looks up no other' t_proxy_example
     check 'a container of --net nat reaches the bridge address'          t_reaches_gateway
     check 'a container reaches an outside address through address translation' t_reaches_outside
@@ -6274,6 +6368,7 @@ if [ "$MODE" = inside ]; then
     check 'nftables: linked containers reach each other without br_netfilter, a third neither' t_nft_links_without_brnf
     check 'nftables: a container of --net outside reaches the outside and its name server, and nothing else' t_nft_net_outside
     check 'nftables: a container of --net proxy reaches its proxy and nothing else' t_nft_net_proxy
+    check 'nftables: a container of --net proxy:<address>:<port> reaches that proxy and nothing else' t_nft_net_proxy_far
     check 'iptables: a box of --ipv6 has IPv6 under the rules of its --net and its links, and others none' t_ipv6
     check 'iptables: what the host routes back into the bridge from a box'"'"'s IPv6 address is dropped' t_ipv6_routed_back
     check 'nftables: a box of --ipv6 has IPv6 under the rules of its --net, and others none' t_nft_ipv6
@@ -6299,6 +6394,7 @@ if [ "$MODE" = inside ]; then
     check 'a container overlays a snapshot of its base, and keeps its own files apart' t_overlay_root
     check '--copy makes a container a copy of its base'                   t_copy_root
     check "reset makes a container's root its base's again, and keeps its volume" t_reset
+    check "a box's create --env is its hook's and every exec's, under exec's own, and a reset keeps it" t_box_env
     check 'base ls, base rm and base add manage the snapshots'            t_base_commands
     check 'export writes a container that ran as an image: its snapshot, and its own files and marks' t_export
     check 'import makes a container of an image that shows what the exported one showed' t_import

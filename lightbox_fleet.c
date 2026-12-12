@@ -256,7 +256,8 @@ static void host_setting(struct fleet_host *host, const char *key, const char *v
 
 /* Several of these go in one section, one a line */
 static bool key_repeats(const char *key) {
-    return streq(key, "vol") || streq(key, "device") || streq(key, "link") || streq(key, "dns") || streq(key, "publish");
+    return streq(key, "vol") || streq(key, "device") || streq(key, "link") || streq(key, "dns") || streq(key, "publish") ||
+           streq(key, "env");
 }
 
 /* What the file gives a box for a key, or NULL */
@@ -607,8 +608,8 @@ static void say_sudo(void) {
  * archive of that image, which a process of its own writes. False when there
  * is no answer, once said.
  */
-static bool host_ask(const struct fleet_host *host, const char *command, const image *sends, struct answer *a) {
-    const char *argv[40];
+#define SSH_WORDS_MAX 40
+static void ssh_words(const struct fleet_host *host, const char *command, bool input, const char *argv[SSH_WORDS_MAX]) {
     int n = 0;
     static const char *const fixed[] = {
         "-T", "-a", "-x",
@@ -617,7 +618,7 @@ static bool host_ask(const struct fleet_host *host, const char *command, const i
         "-o", "ControlMaster=no", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
     };
     argv[n++] = "ssh";
-    if (!sends)
+    if (!input)
         argv[n++] = "-n";
     for (size_t i = 0; i < sizeof(fixed) / sizeof(fixed[0]); i++)
         argv[n++] = fixed[i];
@@ -629,6 +630,16 @@ static bool host_ask(const struct fleet_host *host, const char *command, const i
     argv[n++] = host->target;
     argv[n++] = command;
     argv[n] = NULL;
+}
+
+/* A host that ssh did not reach, as ssh's status of its own says: said */
+static void say_not_reached(const struct fleet_host *host) {
+    (void)LC_PRINT_LINE(STDERR, "Error: ", host->name, " was not reached over ssh, as ", host->target, ":");
+}
+
+static bool host_ask(const struct fleet_host *host, const char *command, const image *sends, struct answer *a) {
+    const char *argv[SSH_WORDS_MAX];
+    ssh_words(host, command, sends != NULL, argv);
 
     a->out_len = a->said_len = 0;
     a->status = -1;
@@ -722,7 +733,7 @@ static bool host_ask(const struct fleet_host *host, const char *command, const i
         return false;
     }
     if (a->status == 255) {
-        (void)LC_PRINT_LINE(STDERR, "Error: ", host->name, " was not reached over ssh, as ", host->target, ":");
+        say_not_reached(host);
         print_said(host, a);
         say_sudo();
         return false;
@@ -884,7 +895,7 @@ static const char *box_read(json_value v, struct box_there *b) {
     if (!parse_oom_score(text, &c->oom_score)) return "oom_score";
     int seccomp = member_text(v, "/seccomp", text, sizeof(text));
     if (seccomp < 0 || (seccomp && !parse_seccomp_profile(text, &c->seccomp_allow))) return "seccomp";
-    if (member_text(v, "/net", text, sizeof(text)) != 1 || !parse_net_mode(text, &c->net, &c->proxy_port)) return "net";
+    if (member_text(v, "/net", text, sizeof(text)) != 1 || config_set_net(c, text)) return "net";
     int ttl = member_text(v, "/ttl", c->ttl, sizeof(c->ttl));
     if (ttl < 0 || (ttl && !parse_duration_ms(c->ttl, &c->ttl_ms))) return "ttl";
     if (member_text(v, "/restart", text, sizeof(text)) != 1 ||
@@ -942,6 +953,22 @@ static const char *box_read(json_value v, struct box_there *b) {
             c->ndns++;
         }
     }
+    /* since 0.14: each variable of its create --env by its name and the
+     * SHA-256 of its KEY=VALUE, kept here as KEY=<hex> (ROADMAP N.6) */
+    if (json_at(v, "/env", &list) == 1) {
+        if (json_kind_of(list) != JSON_ARRAY) return "env";
+        for (bool more = json_first(list, &item); more; more = json_next(&item)) {
+            char key[BOX_ENV_MAX], hex[LC_SHA256_HEX + 2];
+            if (member_text(item.value, "/key", key, sizeof(key)) != 1 ||
+                member_text(item.value, "/sha256", hex, sizeof(hex)) != 1 ||
+                !lc_sha256_hex_valid(hex, lc_string_length(hex))) return "env";
+            bool cut = false;
+            size_t at = str_append(text, 0, key, sizeof(text), &cut);
+            at = str_append(text, at, "=", sizeof(text), &cut);
+            (void)str_append(text, at, hex, sizeof(text), &cut);
+            if (cut || config_add_env(c, text)) return "env";
+        }
+    }
     return NULL;
 }
 
@@ -995,6 +1022,61 @@ static void size_differs(struct difference *d, const char *what, const char *had
  * and "-" for the other way round. ordered: the same items in another order
  * are another list, as volumes are mounted in theirs. */
 typedef void (*item_text)(char *out, size_t max, const container_config *c, int i);
+
+/* The length of a variable's name, up to its = */
+static size_t env_key_length(const char *text) {
+    size_t key = 0;
+    while (text[key] && text[key] != '=') key++;
+    return key;
+}
+
+/*
+ * The variables of create --env (ROADMAP N.6): the host says each as KEY=<the
+ * SHA-256 of KEY=VALUE in hex>, and never its value, so the file's are held
+ * to it by that. A variable is "+" where the file has it and the box has not,
+ * "-" the other way round, and "~" where its value is another; by its name
+ * alone, in any order, as their order means nothing.
+ */
+static void env_differs(struct difference *d, const container_config *had, const container_config *wanted) {
+    bool said = false;
+    for (int side = 0; side < 2; side++) {
+        const container_config *these = side ? had : wanted, *those = side ? wanted : had;
+        for (int i = 0; i < these->nenv; i++) {
+            const char *a = these->env[i];
+            size_t key = env_key_length(a);
+            int j = 0;
+            for (; j < those->nenv; j++) {
+                if (env_key_length(those->env[j]) == key && lc_bytes_compare(those->env[j], a, key) == 0)
+                    break;
+            }
+            char sign = j < those->nenv ? '~' : side ? '-' : '+';
+            if (sign == '~') {
+                if (side)
+                    continue;       /* said from the file's side */
+                lc_sha256_context context;
+                uint8_t digest[LC_SHA256_BYTES];
+                char hex[LC_SHA256_HEX + 1];
+                lc_sha256_start(&context);
+                lc_sha256_add(&context, a, lc_string_length(a));
+                lc_sha256_finish(&context, digest);
+                lc_sha256_hex(digest, hex);
+                if (streq(those->env[j] + key + 1, hex))
+                    continue;
+            }
+            d->remake = true;
+            if (d->at)
+                why_add(d, said ? ", " : "; ");
+            if (!said)
+                why_add(d, "env ");
+            said = true;
+            char name[BOX_ENV_MAX + 1];
+            name[0] = sign;
+            lc_bytes_copy(name + 1, a, key);
+            name[key + 1] = '\0';
+            why_add(d, name);
+        }
+    }
+}
 
 static void list_differs(struct difference *d, const char *what, const container_config *had, int nhad,
                          const container_config *wanted, int nwanted, item_text text_of, bool ordered) {
@@ -1119,10 +1201,11 @@ static void box_compare(const struct box_there *there, create_request *wanted, s
     flag_differs(d, "ipv6", h->ipv6, w->ipv6);
     if (!h->privileged && !w->privileged && h->seccomp_allow != w->seccomp_allow)
         differs(d, "seccomp", h->seccomp_allow ? "allow" : "deny", w->seccomp_allow ? "allow" : "deny", false);
-    if (h->net != w->net || (h->net == NET_PROXY && h->proxy_port != w->proxy_port)) {
+    if (h->net != w->net ||
+        (h->net == NET_PROXY && (h->proxy_port != w->proxy_port || !streq(h->proxy_addr, w->proxy_addr)))) {
         char had[NET_MODE_TEXT_MAX], asked[NET_MODE_TEXT_MAX];
-        net_mode_text(had, h->net, h->proxy_port);
-        net_mode_text(asked, w->net, w->proxy_port);
+        config_net_text(had, h);
+        config_net_text(asked, w);
         differs(d, "net", had, asked, false);
     }
     if (wanted->address && !streq(there->ip, wanted->address))
@@ -1149,6 +1232,7 @@ static void box_compare(const struct box_there *there, create_request *wanted, s
         lc_bytes_copy(asked.dns, wanted->dns, sizeof(asked.dns));
         list_differs(d, "dns", h, h->ndns, &asked, asked.ndns, dns_text, true);
     }
+    env_differs(d, h, w);
     if (d->cut)
         (void)str_append(d->why, d->at, "...", sizeof(d->why), &(bool){ false });
 }
@@ -1159,6 +1243,7 @@ static void box_compare(const struct box_there *there, create_request *wanted, s
 struct listed {
     char        name[NAME_MAX_LEN + 1];
     char        state[16];
+    char        ip[IPV4_TEXT_MAX];  /* as ls says it: an address, or "-" for none */
     bool        of_fleet;
     bool        leaves;         /* the plan removes it, or makes it again */
     int         base;           /* of bases_there, the one it is of; -1: none, or not said */
@@ -1180,6 +1265,22 @@ static int plan_counts[PLAN_KINDS];
 static bool fleet_prunes;       /* --prune: a box the file does not name is removed */
 static bool fleet_prunes_images;    /* --prune-images: an image fleet apply brought and no box is of is removed */
 static bool fleet_remakes;      /* --remake: a box may be made again, without the files it has */
+
+/*
+ * fleet ls (ROADMAP H.6): what the plan would say of a box, kept for the
+ * box's line and not printed, nor counted; what it is of, as far as the
+ * host says it; and nothing of an image to copy, which is no box.
+ */
+static bool fleet_lists;
+static struct {
+    int  kind;
+    char why[sizeof(((struct difference *)0)->why) + 64];
+    char of[1024];
+} verdict;
+static void verdict_of(const char *of) {
+    if (fleet_lists && !str_copy(verdict.of, of && of[0] ? of : "-", sizeof(verdict.of)))
+        (void)str_copy(verdict.of, "-", sizeof(verdict.of));
+}
 
 /*
  * What apply has to do, in the order it does it on a host: the images it has
@@ -1223,6 +1324,15 @@ static struct step *step_add(int host, int todo, const struct fleet_box *box, co
 }
 
 static void plan_line(int kind, const char *name, const char *why, const char *more) {
+    if (fleet_lists) {
+        if (kind != PLAN_COPY) {
+            bool cut = false;
+            verdict.kind = kind;
+            (void)str_append(verdict.why, str_append(verdict.why, 0, why, sizeof(verdict.why), &cut), more,
+                             sizeof(verdict.why), &cut);
+        }
+        return;
+    }
     plan_counts[kind]++;
     print_str(STDOUT, "  ");
     print_str(STDOUT, plan_words[kind]);
@@ -1278,6 +1388,11 @@ static bool host_list(const struct fleet_host *host, struct command *c, struct a
         l->of_fleet = l->leaves = false;
         l->base = -1;
         l->inspected = NULL;
+        l->ip[0] = '\0';
+        uint32_t address;
+        if (fleet_lists && (member_text(item.value, "/ip", l->ip, sizeof(l->ip)) != 1 ||
+                            (!streq(l->ip, "-") && !parse_ipv4(l->ip, &address))))
+            return answer_refused(host, "ls --json", "does not answer with its list of boxes", a);
         nlisted++;
     }
     /* as many as ls lists: there may be more, and one of the file's among
@@ -1552,6 +1667,8 @@ static bool state_is_up(const char *state) {
 static void plan_box(int h, const struct fleet_box *box, struct listed *l) {
     const struct fleet_host *host = &fleet_hosts[h];
     if (!l) {
+        const char *rootfs = box_given(box, "rootfs");
+        verdict_of(box->image >= 0 ? fleet_images[box->image].given : rootfs ? rootfs : box_given(box, "base"));
         plan_image(h, box);
         plan_line(PLAN_CREATE, box->name, "", "");
         step_add(h, DO_CREATE | DO_START, box, box->name, false, "");
@@ -1586,6 +1703,7 @@ static void plan_box(int h, const struct fleet_box *box, struct listed *l) {
     box_compare(&there, &wanted, &d);
     const char *of = base_of(&there.config);
     int is = box->image < 0 ? 1 : of[0] ? base_is(of, box->image) : -1;
+    verdict_of(box->image >= 0 && is == 1 ? fleet_images[box->image].given : there.source[0] == '/' ? there.source : of);
     bool image_alone = false;
     if (is == 0) {
         image_alone = !d.remake && !d.update;
@@ -1710,6 +1828,151 @@ static bool plan_host(int h, struct command *c, struct answer *a) {
     if (unknown != plan_counts[PLAN_UNKNOWN])
         print_said(host, a);
     return unknown == plan_counts[PLAN_UNKNOWN];
+}
+
+/* ─── fleet ls ──────────────────────────────────────────────────────────── */
+
+/* A column of a line of ls, padded to its width, and a space at least */
+static void ls_column(const char *text, size_t width) {
+    size_t len = lc_string_length(text);
+    print_safe(STDOUT, text, len);
+    do lc_print_char(STDOUT, ' '); while (++len < width);
+}
+
+/* What the file says of a box, as a word */
+static const char *ls_word(int kind) {
+    return kind == PLAN_CREATE ? "missing" : plan_words[kind];
+}
+
+/* A box's line, or its object in the JSON; "-" is none */
+static void ls_box(bool json, const char *name, const char *state, const char *ip, int kind) {
+    if (!json) {
+        print_str(STDOUT, "  ");
+        ls_column(name, 22);
+        ls_column(state, 12);
+        ls_column(ip, 17);
+        ls_column(verdict.of, 24);
+        print_str(STDOUT, ls_word(kind));
+        if (verdict.why[0] && kind != PLAN_OTHER) {
+            print_str(STDOUT, ": ");
+            print_safe(STDOUT, verdict.why, lc_string_length(verdict.why));
+        }
+        lc_print_char(STDOUT, '\n');
+        return;
+    }
+    const char *const keys[] = { "name", "status", "ip", "of" };
+    const char *const values[] = { name, state, ip, verdict.of };
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        json_key(keys[i], i == 0);
+        if (streq(values[i], "-"))
+            print_str(STDOUT, "null");
+        else
+            json_string(values[i]);
+    }
+    json_key("file", false);
+    json_string(ls_word(kind));
+    json_key("why", false);
+    json_string(kind == PLAN_OTHER ? "" : verdict.why);
+}
+
+/*
+ * Each box of a host, the file's and the others, with what the file says of
+ * it, as plan says it: the same questions, and nothing changed or written in
+ * the host's audit log. False when the host does not answer, once said.
+ */
+static bool list_host(int h, bool json, struct command *c, struct answer *a) {
+    const struct fleet_host *host = &fleet_hosts[h];
+    at_host = h;
+    if (json) {
+        print_str(STDOUT, h ? ",{" : "{");
+        json_key("host", true);
+        json_string(host->name);
+        json_key("target", false);
+        json_string(host->target);
+    } else {
+        print_str(STDOUT, host->name);
+        if (!streq(host->name, host->target)) {
+            print_str(STDOUT, " (");
+            print_str(STDOUT, host->target);
+            print_str(STDOUT, ")");
+        }
+        lc_print_char(STDOUT, '\n');
+    }
+    bool listed_whole = host_list(host, c, a);
+    nbases_there = 0;
+    for (int b = 0; listed_whole && b < fleet_nboxes; b++) {
+        struct listed *l = fleet_boxes[b].hosts & ((uint64_t)1 << h) ? listed_of(fleet_boxes[b].name) : NULL;
+        if (l)
+            l->of_fleet = true;
+    }
+    listed_whole = listed_whole && host_inspect(h, c, a);
+    if (json) {
+        json_key("listed", false);
+        print_str(STDOUT, listed_whole ? "true" : "false");
+        json_key("boxes", false);
+        print_str(STDOUT, "[");
+    } else if (!listed_whole) {
+        print_str(STDOUT, "  not listed, as said above\n");
+    } else {
+        print_str(STDOUT, "  ");
+        static const struct { const char *head; size_t width; } heads[] = {
+            { "NAME", 22 }, { "STATUS", 12 }, { "IP", 17 }, { "OF", 24 },
+        };
+        for (size_t i = 0; i < sizeof(heads) / sizeof(heads[0]); i++)
+            ls_column(heads[i].head, heads[i].width);
+        print_str(STDOUT, "FILE\n");
+    }
+    int n = 0;
+    for (int b = 0; listed_whole && b < fleet_nboxes; b++) {
+        const struct fleet_box *box = &fleet_boxes[b];
+        if (!(box->hosts & ((uint64_t)1 << h)))
+            continue;
+        struct listed *l = listed_of(box->name);
+        verdict.kind = PLAN_UNKNOWN;
+        verdict.why[0] = '\0';
+        (void)str_copy(verdict.of, "-", sizeof(verdict.of));
+        plan_box(h, box, l);
+        if (json)
+            print_str(STDOUT, n++ ? ",{" : "{");
+        ls_box(json, box->name, l ? l->state : "-", l ? l->ip : "-", verdict.kind);
+        if (json)
+            print_str(STDOUT, "}");
+    }
+    for (int i = 0; listed_whole && i < nlisted; i++) {
+        if (listed[i].of_fleet)
+            continue;
+        static char from[1024];
+        int at = listed[i].base;
+        verdict.why[0] = '\0';
+        if (at < 0 || !bases_there[at].from.text || json_text(bases_there[at].from, from, sizeof(from)) < 0)
+            (void)str_copy(from, at < 0 ? "-" : bases_there[at].id, sizeof(from));
+        (void)str_copy(verdict.of, from, sizeof(verdict.of));
+        if (json)
+            print_str(STDOUT, n++ ? ",{" : "{");
+        ls_box(json, listed[i].name, listed[i].state, listed[i].ip, PLAN_OTHER);
+        if (json)
+            print_str(STDOUT, "}");
+    }
+    if (json)
+        print_str(STDOUT, "]}");
+    return listed_whole;
+}
+
+static void fleet_ls(bool json, struct command *c, struct answer *a) {
+    fleet_lists = true;
+    int failed = 0;
+    if (json)
+        print_str(STDOUT, "[");
+    for (int h = 0; h < fleet_nhosts; h++)
+        if (!list_host(h, json, c, a))
+            failed++;
+    if (json)
+        print_str(STDOUT, "]\n");
+    if (failed) {
+        (void)LC_PRINT_LINE(STDERR, "Error: ", failed, " of ", fleet_nhosts, fleet_nhosts == 1 ? " host" : " hosts",
+                            " could not be listed");
+        lc_kernel_exit(failure_status);
+    }
 }
 
 /* ─── fleet apply ───────────────────────────────────────────────────────── */
@@ -1945,11 +2208,290 @@ static void fleet_apply(struct command *c, struct answer *a) {
     lc_kernel_exit(failure_status);
 }
 
+/* ─── fleet exec and fleet logs ─────────────────────────────────────────── */
+
+/*
+ * What a box writes, on a line with its host's name in front (ROADMAP H.7).
+ * A container wrote it, so nothing of it reaches the caller's terminal as a
+ * control: printable ASCII, a tab and UTF-8 of a character from U+00A0 on
+ * are as they are, and every other byte is \xNN, C1's controls among them,
+ * which some terminals obey as ESC's. A line is held to STREAM_LINE_MAX
+ * bytes; one longer is cut there, and said to be.
+ */
+#define STREAM_LINE_MAX 8192
+
+struct stream {
+    const char *host;
+    int32_t     fd;             /* where its lines go */
+    char        line[STREAM_LINE_MAX];
+    size_t      len;
+    bool        cut;            /* the rest of the line is passed over */
+};
+
+/* How many bytes of UTF-8 a character of U+00A0 and later is, at text: 0
+ * for anything else, an overlong form and a surrogate among it */
+static size_t text_character(const unsigned char *t, size_t left) {
+    unsigned char c = t[0];
+    size_t n = c >= 0xc2 && c <= 0xdf ? 2 : c >= 0xe0 && c <= 0xef ? 3 : c >= 0xf0 && c <= 0xf4 ? 4 : 0;
+    if (n == 0 || n > left)
+        return 0;
+    for (size_t i = 1; i < n; i++)
+        if (t[i] < 0x80 || t[i] > 0xbf)
+            return 0;
+    if ((c == 0xc2 && t[1] < 0xa0) || (c == 0xe0 && t[1] < 0xa0) || (c == 0xed && t[1] > 0x9f) ||
+        (c == 0xf0 && t[1] < 0x90) || (c == 0xf4 && t[1] > 0x8f))
+        return 0;
+    return n;
+}
+
+static void stream_print(const struct stream *s, const char *more) {
+    static const char hex[] = "0123456789abcdef";
+    char out[512];
+    size_t n = 0;
+    print_str(s->fd, s->host);
+    print_str(s->fd, ": ");
+    const unsigned char *t = (const unsigned char *)s->line;
+    for (size_t i = 0; i < s->len; ) {
+        size_t k = t[i] == '\t' || (t[i] >= 0x20 && t[i] <= 0x7e) ? 1 : text_character(t + i, s->len - i);
+        if (n + 4 > sizeof(out)) {
+            lc_print_string(s->fd, out, n);
+            n = 0;
+        }
+        if (k) {
+            lc_bytes_copy(out + n, t + i, k);
+            n += k;
+            i += k;
+        } else {
+            out[n++] = '\\';
+            out[n++] = 'x';
+            out[n++] = hex[t[i] >> 4];
+            out[n++] = hex[t[i] & 0xf];
+            i++;
+        }
+    }
+    lc_print_string(s->fd, out, n);
+    print_str(s->fd, more);
+    lc_print_char(s->fd, '\n');
+}
+
+static void stream_add(struct stream *s, const char *chunk, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        if (chunk[i] == '\n') {
+            if (!s->cut)
+                stream_print(s, "");
+            s->len = 0;
+            s->cut = false;
+        } else if (s->cut) {
+            continue;
+        } else if (s->len == sizeof(s->line)) {
+            stream_print(s, " [cut: the line is longer than " STRINGIFY(STREAM_LINE_MAX) " bytes]");
+            s->cut = true;
+        } else {
+            s->line[s->len++] = chunk[i];
+        }
+    }
+}
+
+/*
+ * A command on a host, whose standard output and error come here a line at
+ * a time, as they come, each with the host's name, and are not held whole as
+ * an answer of host_ask's is. Its standard input is empty and it has no
+ * terminal, as every command of fleet's. ssh's status: the command's there,
+ * or 255 for ssh's own failure, which is said.
+ */
+static int host_stream(const struct fleet_host *host, const char *command) {
+    const char *argv[SSH_WORDS_MAX];
+    ssh_words(host, command, false, argv);
+    int32_t out[2], said[2];
+    if (lc_kernel_create_pipe(out, O_CLOEXEC) < 0 || lc_kernel_create_pipe(said, O_CLOEXEC) < 0)
+        die("Error: cannot make a pipe for ssh");
+    lc_sysret pid = lc_kernel_fork();
+    if (pid < 0)
+        die("Error: cannot start ssh: no process can be made");
+    if (pid == 0) {
+        uint64_t no_signals = 0;
+        lc_kernel_set_signal_mask(LC_SIG_SETMASK, &no_signals, NULL);
+        lc_sysret in = lc_kernel_open_file("/dev/null", O_RDONLY | O_CLOEXEC, 0);
+        if (in < 0 || lc_kernel_duplicate_fd((int32_t)in, STDIN, 0) < 0 ||
+            lc_kernel_duplicate_fd(out[1], STDOUT, 0) < 0 || lc_kernel_duplicate_fd(said[1], STDERR, 0) < 0)
+            lc_kernel_exit(255);
+        (void)exec_program(fleet_ssh, argv, (const char *const *)(uintptr_t)fleet_env);
+        print_str(STDERR, "ssh cannot be executed\n");
+        lc_kernel_exit(255);
+    }
+    lc_kernel_close_file(out[1]);
+    lc_kernel_close_file(said[1]);
+    static struct stream streams[2];
+    streams[0] = (struct stream){ .host = host->name, .fd = STDOUT };
+    streams[1] = (struct stream){ .host = host->name, .fd = STDERR };
+    int32_t from[2] = { out[0], said[0] };
+    while (from[0] >= 0 || from[1] >= 0) {
+        lc_pollfd fds[2] = { { .fd = from[0], .events = POLLIN, .revents = 0 },
+                             { .fd = from[1], .events = POLLIN, .revents = 0 } };
+        lc_sysret ready = lc_kernel_ppoll(fds, 2, NULL, NULL, 0);
+        if (ready == -LC_ERR_INTR)
+            continue;
+        if (ready < 0)
+            die("Error: cannot wait for ssh");
+        for (int i = 0; i < 2; i++) {
+            if (!fds[i].revents)
+                continue;
+            char chunk[4096];
+            lc_sysret got = lc_kernel_read_retry(from[i], chunk, sizeof(chunk));
+            if (got <= 0) {
+                lc_kernel_close_file(from[i]);
+                from[i] = -1;
+                if (streams[i].len && !streams[i].cut)
+                    stream_print(&streams[i], "");
+                continue;
+            }
+            stream_add(&streams[i], chunk, (size_t)got);
+        }
+    }
+    lc_wait_status status;
+    if (wait_child((int32_t)pid, &status) < 0)
+        die("Error: lost track of ssh");
+    int code = lc_wait_status_exit_code(&status);
+    if (code == 255) {
+        say_not_reached(host);
+        say_sudo();
+    }
+    return code;
+}
+
+/* The box of the file of that name: its index, or the end */
+static int box_named(const char *name) {
+    for (int b = 0; b < fleet_nboxes; b++)
+        if (streq(fleet_boxes[b].name, name))
+            return b;
+    die2("Error: the file has no box of this name: ", name);
+}
+
+/*
+ * fleet exec <file> <box> [--host <name>] [exec's options] [--] <cmd> [args...]
+ * fleet logs <file> <box> [--host <name>] [--since <time>] [--timestamps] [-f]
+ * On each host that the file puts the box on, one after the other, or on the
+ * one of --host. exec is put in the host's audit log with fleet as its via.
+ * The status: on one host, that of the command, or of logs, there; on more,
+ * 0 where it was 0 on each, and the first that was not otherwise, said with
+ * the hosts it was not 0 on. A host not reached is said and the others go on.
+ */
+static void fleet_run(bool execs, int argc, char **argv) {
+    const char *usage = execs
+        ? "Usage: lightbox fleet exec <file> <box> [--host <name>] [--user <name|uid[:gid]>] [--env KEY=VALUE]... "
+          "[--workdir <dir>] [--timeout <duration>] [--] <cmd> [args...]"
+        : "Usage: lightbox fleet logs <file> <box> [--host <name>] [--since <time>] [--timestamps] [-f]";
+    if (argc < 3 || argv[1][0] == '-' || argv[2][0] == '-')
+        die(usage);
+    const char *file = argv[1], *box_name = argv[2], *only = NULL;
+    const char *words[64];
+    int nwords = 0, at = 3;
+    bool follow = false;
+    for (; at < argc; at++) {
+        const char *opt = argv[at];
+        bool value = execs ? streq(opt, "--user") || streq(opt, "-u") || streq(opt, "--env") || streq(opt, "-e") ||
+                             streq(opt, "--workdir") || streq(opt, "-w") || streq(opt, "--timeout")
+                           : streq(opt, "--since");
+        if (streq(opt, "--host") && !only && at + 1 < argc) {
+            only = argv[++at];
+        } else if (value && at + 1 < argc && nwords + 2 < (int)(sizeof(words) / sizeof(words[0]))) {
+            words[nwords++] = opt;
+            words[nwords++] = argv[++at];
+        } else if (!execs && (streq(opt, "--timestamps") || ((streq(opt, "-f") || streq(opt, "--follow")) && !follow))) {
+            follow = follow || opt[1] == 'f' || streq(opt, "--follow");
+            if (streq(opt, "--timestamps"))
+                words[nwords++] = opt;
+        } else if (execs && streq(opt, "--")) {
+            at++;
+            break;
+        } else if (opt[0] == '-' || !execs) {
+            die(usage);
+        } else {
+            break;
+        }
+    }
+    if (execs && at >= argc)
+        die(usage);
+    if (follow && !only)
+        die("Error: fleet logs -f follows the log of one host, which --host names");
+    fleet_read(file);
+    const struct fleet_box *box = &fleet_boxes[box_named(box_name)];
+    int only_host = -1;
+    if (only) {
+        for (int h = 0; h < fleet_nhosts; h++)
+            if (streq(fleet_hosts[h].name, only))
+                only_host = h;
+        if (only_host < 0 || !(box->hosts & ((uint64_t)1 << only_host)))
+            die2("Error: the file puts the box on no host of this name: ", only);
+    }
+    ssh_find();
+
+    static char command_text[FLEET_COMMAND_MAX];
+    struct command c = { .text = command_text };
+    int first_failed = 0, nhosts = 0;
+    static char failed_on[1024];
+    size_t failed_at = 0;
+    bool cut = false;
+    for (int h = 0; h < fleet_nhosts; h++) {
+        if (!(box->hosts & ((uint64_t)1 << h)) || (only_host >= 0 && h != only_host))
+            continue;
+        const struct fleet_host *host = &fleet_hosts[h];
+        c.at = 0;
+        c.cut = false;
+        lightbox_words(&c, host);
+        if (execs) {
+            command_word(&c, "--via");
+            command_word(&c, "fleet");
+        }
+        command_word(&c, execs ? "exec" : "logs");
+        command_word(&c, box->name);
+        for (int i = 0; i < nwords; i++)
+            command_word(&c, words[i]);
+        if (follow)
+            command_word(&c, "-f");
+        if (execs) {
+            command_word(&c, "--");
+            for (int i = at; i < argc; i++)
+                command_word(&c, argv[i]);
+        }
+        if (c.cut)
+            die("Error: the command does not fit in what lightbox sends a host");
+        nhosts++;
+        int code = host_stream(host, c.text);
+        if (code == 0)
+            continue;
+        if (!first_failed)
+            first_failed = code;
+        char status[16];
+        fmt_int(status, code);
+        failed_at = str_append(failed_on, failed_at, failed_at ? ", " : "", sizeof(failed_on), &cut);
+        failed_at = str_append(failed_on, failed_at, host->name, sizeof(failed_on), &cut);
+        failed_at = str_append(failed_on, failed_at, code == 255 ? " (not reached)" : " (", sizeof(failed_on), &cut);
+        if (code != 255) {
+            failed_at = str_append(failed_on, failed_at, status, sizeof(failed_on), &cut);
+            failed_at = str_append(failed_on, failed_at, ")", sizeof(failed_on), &cut);
+        }
+    }
+    if (first_failed && nhosts > 1)
+        (void)LC_PRINT_LINE(STDERR, "Error: ", execs ? "the command" : "logs", " did not end with 0 on ", failed_on,
+                            cut ? "..." : "");
+    lc_kernel_exit(first_failed);
+}
+
 void cmd_fleet(int argc, char **argv, char **envp) {
     const char *file = NULL;
-    bool known = argc >= 1 && (streq(argv[0], "plan") || streq(argv[0], "apply"));
+    if (argc >= 1 && (streq(argv[0], "exec") || streq(argv[0], "logs"))) {
+        fleet_env = envp;
+        fleet_run(streq(argv[0], "exec"), argc, argv);
+    }
+    bool lists = argc >= 1 && streq(argv[0], "ls"), json = false;
+    bool known = argc >= 1 && (streq(argv[0], "plan") || streq(argv[0], "apply") || lists);
     for (int i = 1; i < argc && known; i++) {
-        if (streq(argv[i], "--prune"))
+        if (lists && streq(argv[i], "--json"))
+            json = true;
+        else if (lists && argv[i][0] == '-')
+            known = false;
+        else if (streq(argv[i], "--prune"))
             fleet_prunes = true;
         else if (streq(argv[i], "--prune-images"))
             fleet_prunes_images = true;
@@ -1961,7 +2503,9 @@ void cmd_fleet(int argc, char **argv, char **envp) {
             file = argv[i];
     }
     if (!known || !file)
-        die("Usage: lightbox fleet plan <file> [--prune] [--prune-images] | fleet apply <file> [--prune] [--prune-images] [--remake]");
+        die("Usage: lightbox fleet plan <file> [--prune] [--prune-images] | fleet apply <file> [--prune] [--prune-images] [--remake]"
+            " | fleet ls <file> [--json]"
+            " | fleet exec <file> <box> ... | fleet logs <file> <box> ...");
     fleet_applies = streq(argv[0], "apply");
     fleet_read(file);
     fleet_env = envp;
@@ -1971,6 +2515,10 @@ void cmd_fleet(int argc, char **argv, char **envp) {
     static char answer_text[FLEET_ANSWER_MAX];
     static struct answer answer = { .out = answer_text, .out_max = sizeof(answer_text) };
     struct command command = { .text = command_text };
+    if (lists) {
+        fleet_ls(json, &command, &answer);
+        return;
+    }
     int failed = 0;
     for (int h = 0; h < fleet_nhosts; h++)
         if (!plan_host(h, &command, &answer))

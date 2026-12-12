@@ -133,6 +133,38 @@ t_create_stores_options() {
     lb inspect web | grep -x 'privileged: 0' && lb inspect web | grep -x 'readonly: 0'
 }
 
+# create --env (ROADMAP N.6): each KEY=VALUE is a line of the box's .conf, in
+# its order; inspect says their names and never a value, and in JSON the
+# SHA-256 of each. What is no variable a shell can have, does not fit a line,
+# is given twice or once too often is refused, by its name and never with its
+# value, and makes nothing.
+t_create_env() {
+    local bad=0 msg sum v i words=()
+    lb create e 10.0.0.2 --env A=1 -e 'B=two words' --env C=x=y || return 1
+    [ "$(grep '^env=' "$C/e/.conf")" = "$(printf 'env=A=1\nenv=B=two words\nenv=C=x=y')" ] ||
+        { cat "$C/e/.conf"; echo "not kept, or not in its order"; bad=1; }
+    [ "$(lb inspect e | grep '^env:')" = "$(printf 'env: A\nenv: B\nenv: C')" ] || { lb inspect e; echo "inspect does not say the names"; bad=1; }
+    ! lb inspect e | grep -q 'two words' || { echo "inspect says a value"; bad=1; }
+    sum=$(printf 'B=two words' | sha256sum | cut -d' ' -f1)
+    lb inspect e --json | python3 -I -c 'import json, sys
+c = json.load(sys.stdin)[0]
+assert [v["key"] for v in c["env"]] == ["A", "B", "C"] and c["env"][1]["sha256"] == sys.argv[1], c["env"]' "$sum" ||
+        { echo "inspect --json does not say each name with its SHA-256"; bad=1; }
+    lb create none 10.0.0.3 >/dev/null && lb inspect none | grep -qx 'env: -' || { echo "no variable is not said"; bad=1; }
+    for v in A =secret 1A=secret A-B=secret "A=se$(printf '\t')cret" "A=$(head -c 1030 /dev/zero | tr '\0' s)"; do
+        msg=$(lb create r 10.0.0.4 --env "$v" 2>&1) && { echo "taken: $v"; bad=1; }
+        case $msg in 'Error: --env: '*) ;; *) echo "${v%%=*}: $msg"; bad=1 ;; esac
+        ! printf '%s' "$msg" | grep -q 'secret\|sss' || { echo "a value is said: $msg"; bad=1; }
+    done
+    msg=$(lb create r 10.0.0.4 --env A=1 --env A=2 2>&1)
+    [ "$msg" = 'Error: --env: A: a variable is given twice' ] || { echo "twice: $msg"; bad=1; }
+    for i in $(seq 1 33); do words+=(--env "V$i=1"); done
+    msg=$(lb create r 10.0.0.4 "${words[@]}" 2>&1)
+    [ "$msg" = 'Error: --env: V33: the box already has the maximum of 32 variables' ] || { echo "33: $msg"; bad=1; }
+    [ ! -e "$C/r" ] || { echo "a refused --env made a box"; bad=1; }
+    return $bad
+}
+
 t_create_copies_base() {
     lb create web 10.0.0.2 || return 1
     [ -f "$C/web/rootfs/bin/placeholder" ] && [ -f "$C/web/rootfs/etc/passwd" ]
@@ -301,7 +333,9 @@ t_run_options() {
     root='Error: lightbox run must be run as root'
     while read -r opt kind; do
         count=$((count + 1))
-        if [ "$kind" = value ]; then
+        if [ "$opt" = --env ]; then
+            msg=$(lb run "$opt" A=x -- /bin/true 2>&1)      # exec's, in run
+        elif [ "$kind" = value ]; then
             msg=$(lb run "$opt" x -- /bin/true 2>&1)
         else
             msg=$(lb run "$opt" -- /bin/true 2>&1)
@@ -816,9 +850,28 @@ t_net_option() {
     expect_refused 'Error: --link names a container of --net proxy, which reaches its proxy and nothing else: p' \
         --link p || return 1
     for value in Outside internet '' nat,none proxy proxy: proxy:0 proxy:65536 proxy:03128 proxy:+3128 'proxy:3128 ' \
-                 proxy:3128,3129 Proxy:3128; do
-        expect_refused "Error: --net takes nat, outside, none or proxy:<port>, not: $value" --net "$value" || return 1
+                 proxy:3128,3129 Proxy:3128 proxy::3128 proxy:192.168.1.010:3128 proxy:192.168.1.10: \
+                 proxy:192.168.1.10:3128:1; do
+        expect_refused "Error: --net takes nat, outside, none, proxy:<port> or proxy:<address>:<port>, not: $value" \
+            --net "$value" || return 1
     done
+    # proxy:<address>:<port> (ROADMAP N.7): a proxy on another machine, and
+    # none where no machine's proxy is, or in the boxes' subnet
+    for value in 127.0.0.1 169.254.169.254 224.0.0.1 255.255.255.255 0.0.0.0; do
+        expect_refused "Error: --net proxy:$value:3128: a proxy is at no address of 0.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16 or 224.0.0.0/3" \
+            --net "proxy:$value:3128" || return 1
+    done
+    for value in 10.0.0.1 10.0.0.0 10.0.0.77 10.0.0.255; do
+        expect_refused "Error: --net proxy:<address>:<port> is for a proxy beyond the boxes' subnet, and one at its
+gateway is proxy:<port>: $value" --net "proxy:$value:3128" || return 1
+    done
+    lb create far --net proxy:192.168.1.10:3128 >/dev/null || return 1
+    conf_has far 'net=proxy:192.168.1.10:3128' && lb inspect far | grep -qx 'net: proxy:192.168.1.10:3128' ||
+        { cat "$C/far/.conf"; echo "proxy:<address>:<port> is not kept, or not shown"; return 1; }
+    ! grep -q nameserver "$C/far/rootfs/etc/resolv.conf" || { echo "a container of --net proxy has a name server"; return 1; }
+    expect_refused 'Error: a container with --net proxy reaches its proxy and nothing else: no --link' \
+        --net proxy:192.168.1.10:3128 --link a || return 1
+    lb rm far >/dev/null || return 1
     cp "$CONF" "$W/conf.good"
     echo 'firewall = false' >> "$CONF"
     expect_refused 'Error: --net outside, the default, needs lightbox'"'"'s firewall rules, and lightbox.conf has
@@ -829,7 +882,7 @@ firewall = false; create the container with --net nat or --net none' || { cp "$W
     cp "$W/conf.good" "$CONF"
     echo 'net=internet' >> "$C/b/.conf"
     msg=$(lb inspect b 2>&1) && { echo "a .conf of net=internet was used"; return 1; }
-    case $msg in *'net is not nat, outside, none or proxy:<port>'*) ;; *) echo "$msg"; return 1 ;; esac
+    case $msg in *'net is not nat, outside, none, proxy:<port> or proxy:<address>:<port>'*) ;; *) echo "$msg"; return 1 ;; esac
 }
 
 # create --ipv6 (ROADMAP N.3): refused where IPv6 cannot be given, each time
@@ -2725,6 +2778,7 @@ t_storage_is_private() {
 # ─── The list ───────────────────────────────────────────────────────────────
 
 check 'create stores the options it was given'              t_create_stores_options
+check "create --env keeps a box's variables, which inspect names and never shows" t_create_env
 check 'create copies the base rootfs'                       t_create_copies_base
 check 'create refuses a name that exists'                   t_create_refuses_existing_name
 check 'create refuses malformed names'                      t_create_refuses_bad_names
@@ -2803,7 +2857,7 @@ check 'an address with a zero in front of a number is refused' t_address_with_le
 check 'two creates at once get two addresses'                 t_creates_at_once_get_two_addresses
 check '--swap takes what --mem does and 0, and is none unless given' t_swap_option
 check '--seccomp takes allow or deny, allow is the default, and it is stored and shown' t_seccomp_option
-check '--net takes nat, outside, none or proxy:<port>, outside is the default, and it is stored and shown' t_net_option
+check '--net takes nat, outside, none, proxy:<port> or proxy:<address>:<port>, outside is the default, and it is stored and shown' t_net_option
 check 'create --ipv6: refused with its reason where IPv6 cannot be given, and inspect shows it' t_ipv6_option
 check '--ttl takes a duration, which is stored as given and shown'  t_ttl_option
 check '--restart takes no, always or on-failure[:<n>], stored and shown' t_restart_option
@@ -3848,7 +3902,8 @@ check 'export into the directory of the export before writes the new image, and 
 # shell, as a host's sshd does, with the lightbox.conf of the host it is for;
 # and a sudo that is refused a password, as ssh -n and sudo -n have it. A
 # host with a file "answers" says what is in it, with the status of its
-# "status", and what is in its "says" on stderr.
+# "status", and what is in its "says" on stderr. One with a file "exec.sh"
+# runs it in the place of an exec or a logs, which need root and a box.
 fleet_hosts() { # name...
     local h
     F="$W/fleet"
@@ -3875,6 +3930,7 @@ case $3 in
         fi ;;
     *' base ls --json') said bases && exit ;;
     *' ls --json') said ls && exit ;;
+    *' exec '*|*' logs '*) [ -e "$F/$host/exec.sh" ] && exec sh "$F/$host/exec.sh" ;;
 esac
 exec sh -c "$3"
 SSH
@@ -3898,6 +3954,8 @@ SUDO
 on()    { local h=$1; shift; HOME="$W/home" LIGHTBOX_CONFIG="$F/$h/lightbox.conf" "$LB" "$@"; }    # host, command...
 # fleet plan of $F/file, as whoever runs the suite, with no lightbox.conf here
 plan()  { HOME="$W/nobody" PATH="$F/bin:$PATH" env -u LIGHTBOX_CONFIG "$LB" fleet plan "$F/file" "$@"; }
+fleet_ls() { HOME="$W/nobody" PATH="$F/bin:$PATH" env -u LIGHTBOX_CONFIG "$LB" fleet ls "$F/file" "$@"; }
+fleet_do() { local what=$1; shift; HOME="$W/nobody" PATH="$F/bin:$PATH" env -u LIGHTBOX_CONFIG "$LB" fleet "$what" "$F/file" "$@"; }
 apply() { HOME="$W/nobody" PATH="$F/bin:$PATH" env -u LIGHTBOX_CONFIG "$LB" fleet apply "$F/file" "$@"; }
 # what each host was asked so far, a line each, without sudo, lightbox and --via
 asked() {
@@ -4076,6 +4134,7 @@ t_fleet_options() {
                 --dns) value=9.9.9.9 ;;
                 --publish) value=8080:80 ;;
                 --profile) value=agent ;;
+                --env) value=A=1 ;;
                 *) echo "$opt: the case has no value for it"; bad=1; continue ;;
             esac
         fi
@@ -4161,10 +4220,11 @@ t_fleet_refusals() {
         PATH="$F/bin:$PATH" "$LB" fleet plan /dev/stdin > "$F/out" 2>&1 && planned web1 create late '' || { cat "$F/out"; bad=1; }
     said=$(lb --config "$CONF" fleet plan "$F/file" 2>&1) && bad=1
     case $said in *'fleet reads no lightbox.conf'*) ;; *) echo "--config: $said"; bad=1 ;; esac
-    for i in '' 'plan' 'plan a b' 'frob a' 'apply' 'plan --prune' 'plan a --frob' '--prune plan a' 'plan a --remake' 'apply --remake'; do
+    for i in '' 'plan' 'plan a b' 'frob a' 'apply' 'plan --prune' 'plan a --frob' '--prune plan a' 'plan a --remake' 'apply --remake' \
+             'ls' 'ls --json' 'ls a b' 'ls a --prune' 'ls a --remake' 'plan a --json'; do
         # shellcheck disable=SC2086  # words of their own
         said=$(lb fleet $i 2>&1) && bad=1
-        [ "$said" = 'Usage: lightbox fleet plan <file> [--prune] [--prune-images] | fleet apply <file> [--prune] [--prune-images] [--remake]' ] || { echo "fleet $i: $said"; bad=1; }
+        [ "$said" = 'Usage: lightbox fleet plan <file> [--prune] [--prune-images] | fleet apply <file> [--prune] [--prune-images] [--remake] | fleet ls <file> [--json] | fleet exec <file> <box> ... | fleet logs <file> <box> ...' ] || { echo "fleet $i: $said"; bad=1; }
     done
     return $bad
 }
@@ -4234,6 +4294,188 @@ t_fleet_answers() {
     # a create that was killed left its directory
     echo '[{"name":"a","ip":"-","status":"creating","pid":null}]' > "$F/down/ls"; : > "$F/down/inspect"
     plan > "$F/out" 2>&1 && planned down remake a 'its create never finished' || { cat "$F/out"; bad=1; }
+    return $bad
+}
+
+# fleet ls (ROADMAP H.6): each host's boxes, the file's and the others, with
+# whether each runs, its address, what it is of and what the file says of
+# it, as plan says it; a host not reached is said in its place, the others
+# are listed, and the status is 1; and nothing is changed on a host, nor
+# written in its audit log. What a host says that no lightbox would is
+# refused, and does not reach the terminal.
+t_fleet_ls() {
+    local bad=0 before
+    fleet_hosts web1 web2
+    on web1 create nginx --copy --mem 256M --restart always >/dev/null &&
+        on web1 create api --copy --restart always >/dev/null &&
+        on web1 create old --copy >/dev/null || return 1
+    printf '[host web1]\n[host web2]\n[box nginx]\nhost = web1\ncopy = true\nmem = 512M\n[box api]\nhost = web1\ncopy = true\n[box cache]\nhost = web1 web2\ncopy = true\n' > "$F/file"
+    before=$(tree_sum "$F/web1")
+    fleet_ls > "$F/out" 2>"$F/err" || { cat "$F/out" "$F/err"; echo "fleet ls failed"; bad=1; }
+    cat "$F/out" "$F/err"
+    [ "$(cat "$F/out")" = "$(printf '%s\n' web1 \
+        '  NAME                  STATUS      IP               OF                      FILE' \
+        "$(printf '  %-22s%-12s%-17s%-24s%s' nginx stopped "$(on web1 inspect nginx | sed -n 's/^ip: //p')" - 'update: mem 256M -> 512M; start, as it is stopped')" \
+        "$(printf '  %-22s%-12s%-17s%-24s%s' api stopped "$(on web1 inspect api | sed -n 's/^ip: //p')" - 'start: it is stopped')" \
+        "$(printf '  %-22s%-12s%-17s%-24s%s' cache - - - missing)" \
+        "$(printf '  %-22s%-12s%-17s%-24s%s' old stopped "$(on web1 inspect old | sed -n 's/^ip: //p')" - other)" \
+        web2 \
+        '  NAME                  STATUS      IP               OF                      FILE' \
+        "$(printf '  %-22s%-12s%-17s%-24s%s' cache - - - missing)")" ] ||
+        { echo "not listed as above"; bad=1; }
+    [ "$before" = "$(tree_sum "$F/web1")" ] && [ ! -e "$F/web1/data/audit.log" ] || { echo "something was changed or logged"; bad=1; }
+    fleet_ls --json | python3 -I -c 'import json, sys
+hosts = json.load(sys.stdin)
+assert [h["host"] for h in hosts] == ["web1", "web2"] and all(h["listed"] for h in hosts), hosts
+boxes = {b["name"]: b for b in hosts[0]["boxes"]}
+assert list(boxes) == ["nginx", "api", "cache", "old"], boxes
+assert boxes["nginx"]["file"] == "update" and boxes["nginx"]["why"] == "mem 256M -> 512M; start, as it is stopped", boxes["nginx"]
+assert boxes["cache"] == {"name": "cache", "status": None, "ip": None, "of": None, "file": "missing", "why": ""}, boxes["cache"]
+assert boxes["old"]["file"] == "other" and boxes["old"]["status"] == "stopped" and boxes["old"]["ip"].startswith("10."), boxes["old"]
+' || { echo "fleet ls --json does not say it"; bad=1; }
+    # a host not reached, in its place
+    echo 255 > "$F/web2/status"
+    echo 'ssh: connect to host web2 port 22: Connection refused' > "$F/web2/says"
+    if fleet_ls > "$F/out" 2>"$F/err"; then echo "a host not reached gave 0"; bad=1; fi
+    tail -n 2 "$F/out" | paste -sd'|' | grep -qx 'web2|  not listed, as said above' && grep -q '^  nginx ' "$F/out" &&
+        grep -qx 'Error: 1 of 2 hosts could not be listed' "$F/err" || { cat "$F/out" "$F/err"; echo "not said in its place"; bad=1; }
+    fleet_ls --json 2>/dev/null | python3 -I -c 'import json, sys
+hosts = json.load(sys.stdin)
+assert hosts[0]["listed"] and len(hosts[0]["boxes"]) == 4 and hosts[1] == {"host": "web2", "target": "web2", "listed": False, "boxes": []}, hosts
+' || { echo "fleet ls --json does not say it"; bad=1; }
+    rm -f "$F/web2/status" "$F/web2/says"
+    # what no lightbox would say
+    printf '%s\n' '[{"name":"x\u001b[31m","ip":"-","status":"running","pid":null}]' > "$F/web2/ls"
+    if fleet_ls > "$F/out" 2>&1; then echo "a name with an escape was taken"; bad=1; fi
+    ! grep -q "$(printf '\033')" "$F/out" || { echo "an escape reached the terminal"; bad=1; }
+    printf '%s\n' '[{"name":"x","ip":"10.0.0.2\u001b[31m","status":"running","pid":null}]' > "$F/web2/ls"
+    if fleet_ls > "$F/out" 2>&1; then echo "an address with an escape was taken"; bad=1; fi
+    printf '%s\n' '[{"name":"x","ip":"here","status":"running","pid":null}]' > "$F/web2/ls"
+    if fleet_ls > "$F/out" 2>&1; then echo "an address that is none was taken"; bad=1; fi
+    grep -q 'web2: lightbox ls --json there does not answer with its list of boxes' "$F/out" || { cat "$F/out"; bad=1; }
+    ! grep -q "$(printf '\033')" "$F/out" || { echo "an escape reached the terminal"; bad=1; }
+    rm -f "$F/web2/ls"
+    # the plan is as it was: ls takes nothing from it
+    plan > "$F/out" 2>&1; planned web1 update nginx 'mem 256M -> 512M; start, as it is stopped' || { cat "$F/out"; bad=1; }
+    return $bad
+}
+
+# fleet exec and fleet logs (ROADMAP H.7): the command, with exec's options
+# and words as they were given, runs in the box on each host the file puts
+# it on, one after the other, or on the one of --host, with --via fleet for
+# the host's audit log; logs without it. Each line has its host's name in
+# front, a box's every byte that is not text is \xNN, a line too long is cut
+# and said to be, and a last line without its end is shown. The status is
+# the command's on one host; on more the first that was not 0, said with
+# the hosts it was not 0 on; a host not reached is said, and the others go
+# on. What cannot be sent, or asked, is refused before a host is asked.
+t_fleet_exec() {
+    local bad=0 rc want
+    fleet_hosts web1 web2 web3
+    printf '[host web1]\n[host web2]\n[host web3]\n[box app]\nhost = web1 web2\n[box solo]\nhost = web3\n' > "$F/file"
+    cat > "$F/web1/exec.sh" <<'RUN'
+printf 'one\n\033[31mred\n'
+printf 'caf\303\251 \342\202\254 \360\237\223\246\n'
+printf '\302\233x \300\257 \355\240\200\n'
+head -c 9000 /dev/zero | tr '\0' a; printf '\nafter\n'
+printf 'no end'
+RUN
+    printf 'echo two\necho "an error" >&2\nexit 3\n' > "$F/web2/exec.sh"
+    printf 'echo three\n' > "$F/web3/exec.sh"
+    rc=0
+    fleet_do exec app --user 1000 -e A=1 --workdir /srv --timeout 5m -- /bin/sh -c 'echo "hi there"' > "$F/out" 2>"$F/err" || rc=$?
+    cat "$F/out" "$F/err"
+    [ "$rc" = 3 ] || { echo "status $rc, not the first that was not 0"; bad=1; }
+    want=$(printf '%s\n' 'web1: one' 'web1: \x1b[31mred' "web1: café € $(printf '\360\237\223\246')" 'web1: \xc2\x9bx \xc0\xaf \xed\xa0\x80' \
+        "web1: $(head -c 8192 /dev/zero | tr '\0' a) [cut: the line is longer than 8192 bytes]" 'web1: after' 'web1: no end' 'web2: two')
+    [ "$(cat "$F/out")" = "$want" ] || { echo "not shown as above"; bad=1; }
+    [ "$(cat "$F/err")" = "$(printf '%s\n' 'web2: an error' 'Error: the command did not end with 0 on web2 (3)')" ] || { echo "stderr is not as above"; bad=1; }
+    [ "$(sed -n '$p' "$F/words.0")" = "sudo -n lightbox --via fleet exec app --user 1000 -e 'A=1' --workdir /srv --timeout 5m -- /bin/sh -c 'echo \"hi there\"'" ] &&
+        [ "$(sed -n '$p' "$F/words.1")" = "$(sed -n '$p' "$F/words.0")" ] && grep -qx -- -n "$F/words.0" && grep -qx -- -T "$F/words.0" ||
+        { cat "$F/words.0"; echo "not the command, or not without a terminal and its input"; bad=1; }
+    rm -f "$F"/words.*
+    # one host: its status, and nothing more said
+    rc=0; fleet_do exec app --host web2 -- true > "$F/out" 2>"$F/err" || rc=$?
+    [ "$rc" = 3 ] && [ "$(cat "$F/out")" = 'web2: two' ] && [ "$(cat "$F/err")" = 'web2: an error' ] ||
+        { cat "$F/out" "$F/err"; echo "--host web2: $rc"; bad=1; }
+    fleet_do exec solo -- true > "$F/out" 2>&1 && [ "$(cat "$F/out")" = 'web3: three' ] || { cat "$F/out"; echo "solo"; bad=1; }
+    # a host not reached: said, and the others go on
+    echo 255 > "$F/web1/status"
+    echo 'ssh: connect to host web1 port 22: Connection refused' > "$F/web1/says"
+    rc=0; fleet_do exec app -- true > "$F/out" 2>"$F/err" || rc=$?
+    [ "$rc" = 255 ] && [ "$(cat "$F/out")" = 'web2: two' ] && grep -qx 'web1: ssh: connect to host web1 port 22: Connection refused' "$F/err" &&
+        grep -qx 'Error: web1 was not reached over ssh, as web1:' "$F/err" &&
+        grep -qx 'Error: the command did not end with 0 on web1 (not reached), web2 (3)' "$F/err" || { cat "$F/out" "$F/err"; echo "not reached: $rc"; bad=1; }
+    rm -f "$F/web1/status" "$F/web1/says" "$F"/words.*
+    # logs, without --via fleet
+    fleet_do logs solo --since 10m --timestamps > "$F/out" 2>&1 && [ "$(cat "$F/out")" = 'web3: three' ] &&
+        [ "$(sed -n '$p' "$F/words.0")" = 'sudo -n lightbox logs solo --since 10m --timestamps' ] || { cat "$F/out" "$F/words.0"; echo "logs"; bad=1; }
+    rm -f "$F"/words.*
+    fleet_do logs app --host web1 -f > "$F/out" 2>&1 && [ "$(sed -n '$p' "$F/words.0")" = 'sudo -n lightbox logs app -f' ] ||
+        { cat "$F/out" "$F/words.0"; echo "logs -f"; bad=1; }
+    rm -f "$F"/words.*
+    # refused before a host is asked
+    no() { # what it says, words...
+        local want=$1 said
+        shift
+        said=$(fleet_do "$@" 2>&1) && { echo "taken: $*"; bad=1; }
+        case $said in "$want"*) ;; *) echo "$*: $said"; bad=1 ;; esac
+    }
+    no 'Usage: lightbox fleet exec' exec app
+    no 'Usage: lightbox fleet exec' exec app --
+    no 'Usage: lightbox fleet exec' exec app --frob -- true
+    no 'Usage: lightbox fleet exec' exec app --user
+    no 'Usage: lightbox fleet logs' logs app --frob
+    no 'Usage: lightbox fleet logs' logs app extra
+    no 'Error: the file has no box of this name: nope' exec nope -- true
+    no 'Error: the file puts the box on no host of this name: web3' exec app --host web3 -- true
+    no 'Error: the file puts the box on no host of this name: web9' logs app --host web9
+    no 'Error: fleet logs -f follows the log of one host, which --host names' logs app -f
+    no "Error: a host's shell cannot be given this word: it's" exec app -- echo "it's"
+    [ -z "$(ls "$F" | grep '^words')" ] || { echo "a host was asked"; bad=1; }
+    return $bad
+}
+
+# A box's create --env in a fleet's file (ROADMAP N.6): the host says each by
+# its name and the SHA-256 of KEY=VALUE, and the plan holds the file's to it,
+# in any order, saying a name and never a value; and a change of --via fleet
+# puts create's --env in the host's audit log by its name alone.
+t_fleet_env() {
+    local bad=0
+    fleet_hosts up
+    on up create a --copy --restart always --env A=1 --env 'B=two words' >/dev/null || return 1
+    envs() { printf '[host up]\n[box a]\nhost = up\ncopy = true\n'; printf 'env = %s\n' "$@"; }
+    envs 'B=two words' A=1 > "$F/file"
+    plan > "$F/out" 2>&1; planned up start a 'it is stopped' || { cat "$F/out"; bad=1; }
+    envs A=1 'B=three words' C=3 > "$F/file"
+    plan > "$F/out" 2>&1; planned up remake a 'env ~B, +C' || { cat "$F/out"; bad=1; }
+    envs A=1 > "$F/file"
+    plan > "$F/out" 2>&1; planned up remake a 'env -B' || { cat "$F/out"; bad=1; }
+    ! grep -q 'words' "$F/out" || { echo "the plan says a value"; bad=1; }
+    printf '[host up]\n[box a]\nhost = up\ncopy = true\nenv = 1A=x\n' > "$F/file"
+    if plan > "$F/out" 2>&1; then echo "a variable create refuses was taken"; bad=1; fi
+    grep -q -- '--env' "$F/out" || { cat "$F/out"; echo "not refused as create refuses it"; bad=1; }
+    on up --via fleet create b --copy --env SECRET=hunter2 -e OTHER=x >/dev/null 2>&1 || { echo "--via fleet create"; bad=1; }
+    grep -q '"--env","SECRET","-e","OTHER"' "$F/up/data/audit.log" || { cat "$F/up/data/audit.log"; echo "not logged by its name"; bad=1; }
+    ! grep -q 'hunter2' "$F/up/data/audit.log" || { echo "a value is in the audit log"; bad=1; }
+    return $bad
+}
+
+# A box of --net proxy:<address>:<port> in a fleet's file (ROADMAP N.7): the
+# plan holds its proxy's address to the host's, as it holds its port.
+t_fleet_proxy_address() {
+    local bad=0
+    fleet_hosts up
+    on up create a --copy --restart always --net proxy:192.168.1.10:3128 >/dev/null || return 1
+    printf '[host up]\n[box a]\nhost = up\ncopy = true\nnet = proxy:192.168.1.10:3128\n' > "$F/file"
+    plan > "$F/out" 2>&1; planned up start a 'it is stopped' || { cat "$F/out"; bad=1; }
+    printf '[host up]\n[box a]\nhost = up\ncopy = true\nnet = proxy:192.168.1.11:3128\n' > "$F/file"
+    plan > "$F/out" 2>&1; planned up remake a 'net proxy:192.168.1.10:3128 -> proxy:192.168.1.11:3128' || { cat "$F/out"; bad=1; }
+    printf '[host up]\n[box a]\nhost = up\ncopy = true\nnet = proxy:3128\n' > "$F/file"
+    plan > "$F/out" 2>&1; planned up remake a 'net proxy:192.168.1.10:3128 -> proxy:3128' || { cat "$F/out"; bad=1; }
+    printf '[host up]\n[box a]\nhost = up\ncopy = true\nnet = proxy:127.0.0.1:3128\n' > "$F/file"
+    if plan > "$F/out" 2>&1; then echo "a proxy's address that create refuses was taken"; bad=1; fi
+    grep -q 'a proxy is at no address of' "$F/out" || { cat "$F/out"; echo "not refused as create refuses it"; bad=1; }
     return $bad
 }
 
@@ -4988,8 +5230,8 @@ t_check_and_via() {
     says 'Error: --check is for create, and not for rm' --check rm here
     says 'Error: --via says what runs the command, which is fleet' --via me ls
     says 'Error: --via says what runs the command, which is fleet' --via
-    says 'Error: --via fleet is for ls, inspect, create, start, stop, update, rm, base ls, base import and base rm, and not for exec' --via fleet exec here true
-    says 'Error: --via fleet is for ls, inspect, create, start, stop, update, rm, base ls, base import and base rm, and not for base' --via fleet base add /
+    says 'Error: --via fleet is for ls, inspect, create, start, stop, update, rm, exec, base ls, base import and base rm, and not for cp' --via fleet cp here:/a /tmp/a
+    says 'Error: --via fleet is for ls, inspect, create, start, stop, update, rm, exec, base ls, base import and base rm, and not for base' --via fleet base add /
     says 'Error: with --via fleet a command is for one base: 0123456789ac' --via fleet base rm 0123456789ab 0123456789ac
     says 'Error: --via fleet is what fleet apply runs' --via fleet fleet plan x
     says 'Error: with --via fleet the name of the box comes right after rm' --via fleet rm -f here
@@ -5013,6 +5255,10 @@ check 'fleet --prune-images removes the images fleet apply brought that no box i
 check 'what a host says of its bases is believed only as far as base ls says it' t_fleet_bases_answers
 check 'what is no fleet is refused before a host is asked, with its line' t_fleet_refusals
 check "a host's answer is not trusted, and one that fails does not stop the others" t_fleet_answers
+check "fleet ls lists each host's boxes with what the file says of each, and changes nothing" t_fleet_ls
+check "fleet exec and logs run in a box on its hosts, each line with its host and nothing of the box's a control" t_fleet_exec
+check "a box's variables are held to the file by their hashes, and logged by their names" t_fleet_env
+check "a box's proxy on another machine is held to the file by its address and its port" t_fleet_proxy_address
 check 'a host not reached under sudo says that ssh was root'"'"'s, once and with whoever ran sudo' t_fleet_sudo
 check 'inspect says the base and the name servers of a box, which fleet plan compares' t_fleet_base_and_dns
 check 'fleet apply does what the plan says, in an order that takes no box down early, and it is in the audit log' t_fleet_apply

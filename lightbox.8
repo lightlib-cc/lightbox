@@ -283,6 +283,16 @@ where every
 .B exec
 then runs.
 .TP
+.BR \-\-env ", " \-e " \fIKEY\fB=\fIVALUE\fR"
+A variable of the box's own, for its init hook and every
+.BR exec ,
+whose own
+.B \-\-env
+replaces it.
+Repeatable, up to 32.
+.B inspect
+names it and never shows its value; every program in the box can read it.
+.TP
 .B \-\-read\-only
 A root filesystem that cannot be written to.
 .TP
@@ -309,7 +319,10 @@ the host and its networks too;
 .B none
 loopback alone;
 .BI proxy: port
-that TCP port of the gateway, where a proxy listens, and nothing else.
+that TCP port of the gateway, where a proxy listens, and nothing else;
+.BI proxy: address : port
+that port of a proxy on another machine, reached through the host as the
+host, and nothing else.
 .TP
 .BI \-\-link " name"
 Allow traffic between this container and another.
@@ -429,7 +442,9 @@ Who the command runs as.
 The default is root.
 .TP
 .BR \-\-env ", " \-e " \fIKEY\fB=\fIVALUE\fR"
-Set a variable in the command's environment.
+Set a variable in the command's environment, in the place of the box's own of
+.B create \-\-env
+that it names.
 Repeatable.
 .TP
 .BR \-\-workdir ", " \-w " \fIdir\fR"
@@ -708,6 +723,44 @@ Remove the images that
 .B fleet apply
 brought to those hosts and that no box there is of any more.
 .RE
+.TP
+.BI "fleet exec" " file box \fR[\fB\-\-host\fI name\fR] [\fIexec options\fR] [\fB\-\-\fR] \fIcmd \fR[\fIargs\fR...]"
+Run the command in the box on each host that
+.I file
+puts it on, one after the other, or on the one of
+.BR \-\-host ,
+as
+.B exec
+runs it there, with no terminal and nothing on its standard input.
+Each line it prints has the host's name in front, and a byte that is not
+text is shown as \fB\exNN\fR.
+The host's audit log has it with
+.B fleet
+as its via.
+The exit status is the command's on one host; on more, the first that was
+not 0.
+.TP
+.BI "fleet logs" " file box \fR[\fB\-\-host\fI name\fR] [\fB\-\-since\fI time\fR] [\fB\-\-timestamps\fR] [\fB\-f\fR]"
+Print the box's log from each of those hosts, each line with the host's
+name in front;
+.B \-f
+follows the log of the one host that
+.B \-\-host
+names.
+.TP
+.BI "fleet ls" " file \fR[\fB\-\-json\fR]"
+List the boxes of each host in
+.IR file ,
+those of the file and the others: whether each runs, its address, what it is
+of, and what
+.B fleet plan
+would say of it, with
+.B missing
+for a box of the file that is not there.
+It asks what
+.B fleet plan
+asks, and changes nothing.
+A host that is not reached is said in its place, and the exit status is then 1.
 .SH EXIT STATUS
 .TP
 .B 0

@@ -352,6 +352,24 @@ lightbox ships no proxy. What a container may reach through one is the proxy's c
 
 **What it does not cover.** The port is the gateway's, whatever listens there, and what that proxy lets through is in the container's reach. A privileged container and a firewall's flush limit `proxy` as they limit `outside`.
 
+#### A proxy on another machine {#net-proxy-far}
+
+`--net proxy:<address>:<port>`, since 0.14, keeps a container to that TCP port of another machine, a proxy that serves the hosts of a fleet among them, with no relay on each host. The container's connections leave through the host as the host's, masqueraded as every box's are, and the variables name that address:
+
+```console
+# lightbox create agent --net proxy:192.168.1.20:3128
+Creating container 'agent'...
+Container 'agent' created (ip=10.0.0.4)
+# lightbox exec agent -- /bin/sh -c 'echo "$HTTPS_PROXY"'
+http://192.168.1.20:3128
+```
+
+- **It is held as `proxy:<port>` is,** to that address and port and nothing else: the gateway, the host, its other ports and name servers are refused at once. It asks no name server and has no links.
+- **An address where no machine's proxy is, is refused:** `0.0.0.0/8`, loopback, link-local `169.254.0.0/16`, where the clouds' metadata services are, multicast and what is above it, broadcast among it. So is an address of the boxes' own subnet, the gateway's too, which the bridge takes nothing of a box of `proxy` to: a proxy at the gateway is `proxy:<port>`.
+- **The proxy sees the host's address,** and cannot tell one box of a host from another; with [`ip_masq = false`](configuration.html#conf-ip_masq) it sees the box's own, where the network routes the subnet back to the host.
+- **The host's own firewall** has to let it through, as it does what `nat` and `outside` send out: a `FORWARD` rule or policy of the host's that drops it is the host's to change.
+- **The proxy's login,** where it wants one, is a URL of the box's own variables, `create --env HTTPS_PROXY=http://<name>:<password>@<address>:<port>` ([Its variables](commands.html#create-env)), which every program in the box can read.
+
 ### From the host, and from other machines {#net-in}
 
 The four modes are about what a container reaches. The other way round:

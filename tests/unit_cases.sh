@@ -3347,22 +3347,33 @@ t_config_seccomp_key() { in_config_dir config_seccomp_key; }
 # net= and dns= (ROADMAP 8.5): nat, outside or none, and without the line nat,
 # as a container from before 0.8 has; up to three name servers, each in the
 # form lightbox writes. Anything else is refused with its line, and so is a
-# second of either.
+# second of either. proxy:<address>:<port> (ROADMAP N.7) with an address as
+# parse_ipv4 takes it, and none where no machine's proxy is.
 config_net_keys() {
     head='version=1\nmem=64M\npids=32\ncpu=1\noom_score=0\n'
     # shellcheck disable=SC2059     # the head is a format of its own
     conf() { printf "$head$1" > "$D/web/.conf"; got=$(config); printf '%s\n' "$got"; }
-    for mode in nat outside none proxy:3128 proxy:1 proxy:65535; do
+    for mode in nat outside none proxy:3128 proxy:1 proxy:65535 proxy:192.168.1.10:3128 proxy:1.0.0.0:1 \
+                proxy:223.255.255.255:65535 proxy:100.64.0.1:8080 proxy:169.253.0.1:3128 proxy:126.255.255.255:80; do
         conf "net=$mode\\n"
         printf '%s\n' "$got" | grep -qx "net $mode" || return 1
     done
     conf ''
     printf '%s\n' "$got" | grep -qx 'net nat' && printf '%s\n' "$got" | grep -qx 'dns -' || return 1
     for wrong in Outside 'nat,' internet '' proxy proxy: proxy:0 proxy:65536 proxy:03128 proxy:+80 proxy:-80 \
-                 'proxy:80 ' proxy:8o proxy:99999999999999999999 Proxy:80 proxy=80; do
+                 'proxy:80 ' proxy:8o proxy:99999999999999999999 Proxy:80 proxy=80 proxy::3128 \
+                 proxy:1.2.3.4: proxy:1.2.3.4:0 proxy:1.2.3.4:3128:1 proxy:1.2.3:3128 proxy:01.2.3.4:3128 \
+                 proxy:1.2.3.256:3128 'proxy: 1.2.3.4:3128' proxy:1.2.3.4.5:3128 proxy:1.2.3.4:+80 \
+                 proxy:host.example:3128 proxy:255.255.255.255255:1; do
         conf "net=$wrong\\n"
-        [ "$got" = "refused: $D/web/.conf: line 6: net is not nat, outside, none or proxy:<port>" ] ||
-            { echo "net=$wrong"; return 1; }
+        [ "$got" = "refused: $D/web/.conf: line 6: net is not nat, outside, none, proxy:<port> or proxy:<address>:<port>" ] ||
+            { echo "net=$wrong: $got"; return 1; }
+    done
+    for wrong in 0.0.0.0 0.255.255.255 127.0.0.1 127.255.255.254 169.254.169.254 169.254.0.1 224.0.0.1 \
+                 239.255.255.250 240.0.0.1 255.255.255.255; do
+        conf "net=proxy:$wrong:3128\\n"
+        [ "$got" = "refused: $D/web/.conf: line 6: a proxy is at no address of 0.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16 or 224.0.0.0/3" ] ||
+            { echo "net=proxy:$wrong:3128: $got"; return 1; }
     done
     conf 'net=outside\nnet=nat\n'
     case $got in "refused: $D/web/.conf: line 7: "*) ;; *) return 1 ;; esac

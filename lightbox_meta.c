@@ -524,6 +524,52 @@ static void report_links(struct report *r, const container_config *config) {
     lc_print_char(STDOUT, ']');
 }
 
+/*
+ * The variables of its create --env (ROADMAP N.6): their names, a line each,
+ * and never their values, which are often passwords and would go wherever
+ * inspect's output goes. JSON gives each with the SHA-256 of its whole
+ * KEY=VALUE, in hex, which fleet plan holds its file's to.
+ */
+static void report_env(struct report *r, const container_config *config) {
+    if (!r->json) {
+        if (config->nenv == 0)
+            print_kv("env", "-");
+        for (int i = 0; i < config->nenv; i++) {
+            const char *text = config->env[i];
+            size_t key = 0;
+            while (text[key] && text[key] != '=') key++;
+            print_str(STDOUT, "env: ");
+            lc_print_string(STDOUT, text, key);
+            lc_print_char(STDOUT, '\n');
+        }
+        return;
+    }
+    json_key("env", r->first);
+    r->first = false;
+    lc_print_char(STDOUT, '[');
+    for (int i = 0; i < config->nenv; i++) {
+        const char *text = config->env[i];
+        size_t key = 0;
+        while (text[key] && text[key] != '=') key++;
+        char name[BOX_ENV_MAX];
+        lc_bytes_copy(name, text, key);
+        name[key] = '\0';
+        lc_sha256_context context;
+        uint8_t digest[LC_SHA256_BYTES];
+        char hex[LC_SHA256_HEX + 1];
+        lc_sha256_start(&context);
+        lc_sha256_add(&context, text, lc_string_length(text));
+        lc_sha256_finish(&context, digest);
+        lc_sha256_hex(digest, hex);
+        print_str(STDOUT, i ? ",{\"key\":" : "{\"key\":");
+        json_string(name);
+        print_str(STDOUT, ",\"sha256\":");
+        json_string(hex);
+        lc_print_char(STDOUT, '}');
+    }
+    lc_print_char(STDOUT, ']');
+}
+
 void cmd_inspect(int argc, char **argv) {
     bool json = false;
     const char *name = NULL;
@@ -620,7 +666,7 @@ void cmd_inspect(int argc, char **argv) {
         report_flag(&r, "gpu", config.gpu, "1", "0");
         report_text(&r, "seccomp", config.privileged ? NULL : config.seccomp_allow ? "allow" : "deny");
         char mode[NET_MODE_TEXT_MAX];
-        net_mode_text(mode, config.net, config.proxy_port);
+        config_net_text(mode, &config);
         report_text(&r, "net", mode);
         /* its IPv6 address, made of its IPv4 one where this host has
          * subnet6 (ROADMAP N.3) */
@@ -641,6 +687,7 @@ void cmd_inspect(int argc, char **argv) {
         report_devices(&r, &config);
         report_ports(&r, &config);
         report_links(&r, &config);
+        report_env(&r, &config);
     }
     if (json)
         print_str(STDOUT, "}]\n");

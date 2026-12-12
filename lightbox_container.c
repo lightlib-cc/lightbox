@@ -25,6 +25,7 @@
  *                           riops or wiops, each at most once
  *   vol=/src:/dst[:ro]      once for each volume, in the order they are mounted
  *   link=name               once for each link
+ *   env=KEY=VALUE           once for each variable of create's --env, in its order
  */
 
 #include "lightbox.h"
@@ -195,33 +196,71 @@ static const char *const NET_MODE_NAMES[] = { [NET_NAT] = "nat", [NET_OUTSIDE] =
 
 #define NET_PROXY_PREFIX "proxy:"
 
-/* proxy:<port>: a port from 1 to 65535 in decimal, as fmt_int writes it */
-bool parse_net_mode(const char *text, int *mode, int *proxy_port) {
+/*
+ * proxy:<port>: its proxy at that port of the gateway, a port from 1 to
+ * 65535 in decimal, as fmt_int writes it. proxy:<address>:<port>, since 0.14
+ * (ROADMAP N.7): at that port of another machine, its address as parse_ipv4
+ * takes it, and not of 0.0.0.0/8, loopback, link-local, where the clouds'
+ * metadata services are, or 224.0.0.0/3, multicast and what is reserved
+ * above it with broadcast, where no machine's proxy is. That it is not of
+ * the boxes' subnet is create's to see, which knows the subnet.
+ */
+const char *config_set_net(container_config *config, const char *text) {
     for (int i = 0; i < (int)(sizeof(NET_MODE_NAMES) / sizeof(NET_MODE_NAMES[0])); i++) {
         if (streq(text, NET_MODE_NAMES[i])) {
-            *mode = i;
-            *proxy_port = 0;
-            return true;
+            config->net = i;
+            config->proxy_port = 0;
+            config->proxy_addr[0] = '\0';
+            return NULL;
         }
     }
     size_t head = sizeof(NET_PROXY_PREFIX) - 1;
+    if (!lc_string_starts_with(text, lc_string_length(text), NET_PROXY_PREFIX, head))
+        return NET_MODE_WRONG;
+    const char *port_text = text + head, *colon = NULL;
+    for (const char *p = port_text; *p; p++) {
+        if (*p == ':') {
+            if (colon)
+                return NET_MODE_WRONG;
+            colon = p;
+        }
+    }
+    char address[IPV4_TEXT_MAX] = "";
+    if (colon) {
+        size_t len = (size_t)(colon - port_text);
+        uint32_t a;
+        if (len == 0 || len >= sizeof(address))
+            return NET_MODE_WRONG;
+        lc_bytes_copy(address, port_text, len);
+        address[len] = '\0';
+        if (!parse_ipv4(address, &a))
+            return NET_MODE_WRONG;
+        if (a >> 24 == 0 || a >> 24 == 127 || a >> 16 == 0xa9feu || a >> 24 >= 224)
+            return "a proxy is at no address of 0.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16 or 224.0.0.0/3";
+        port_text = colon + 1;
+    }
     int port;
-    if (!lc_string_starts_with(text, lc_string_length(text), NET_PROXY_PREFIX, head) ||
-        !parse_int_in(text + head, 1, 65535, &port))
-        return false;
-    *mode = NET_PROXY;
-    *proxy_port = (int)port;
-    return true;
+    if (!parse_int_in(port_text, 1, 65535, &port))
+        return NET_MODE_WRONG;
+    static_assert(sizeof(config->proxy_addr) == IPV4_TEXT_MAX);
+    config->net = NET_PROXY;
+    config->proxy_port = port;
+    lc_bytes_copy(config->proxy_addr, address, sizeof(address));
+    return NULL;
 }
 
-void net_mode_text(char out[NET_MODE_TEXT_MAX], int mode, int proxy_port) {
-    if (mode == NET_PROXY && proxy_port >= 1 && proxy_port <= 65535) {
-        size_t head = sizeof(NET_PROXY_PREFIX) - 1;
-        lc_bytes_copy(out, NET_PROXY_PREFIX, head);
-        fmt_int(out + head, proxy_port);
+void config_net_text(char out[NET_MODE_TEXT_MAX], const container_config *config) {
+    if (config->net == NET_PROXY && config->proxy_port >= 1 && config->proxy_port <= 65535) {
+        size_t pos = sizeof(NET_PROXY_PREFIX) - 1;
+        lc_bytes_copy(out, NET_PROXY_PREFIX, pos);
+        for (size_t i = 0; i < sizeof(config->proxy_addr) - 1 && config->proxy_addr[i]; i++)
+            out[pos++] = config->proxy_addr[i];
+        if (config->proxy_addr[0])
+            out[pos++] = ':';
+        fmt_int(out + pos, config->proxy_port);
         return;
     }
-    const char *name = mode >= NET_NAT && mode <= NET_NONE ? NET_MODE_NAMES[mode] : "?";
+    const char *name = config->net >= NET_NAT && config->net <= NET_NONE ? NET_MODE_NAMES[config->net] : "?";
     lc_bytes_copy(out, name, lc_string_length(name) + 1);
 }
 
@@ -566,6 +605,40 @@ const char *config_add_port(container_config *config, const port_spec *port) {
     if (config->nports >= MAX_PORTS)
         return "the box already has the maximum of " STRINGIFY(MAX_PORTS) " ports";
     config->ports[config->nports++] = *port;
+    return NULL;
+}
+
+/*
+ * A variable of the box's own, as create's --env gives it (ROADMAP N.6): its
+ * hook and every exec have it. KEY is a name that a shell can export, a
+ * letter or an underscore and then letters, digits and underscores; VALUE has
+ * no control character, as it is a line of the .conf, and a NUL ends it in
+ * any case. A key is given once.
+ */
+const char *config_add_env(container_config *config, const char *text) {
+    size_t key = 0;
+    while (text[key] && text[key] != '=')
+        key++;
+    if (text[key] != '=' || key == 0)
+        return "--env takes KEY=VALUE";
+    bool name = (text[0] >= 'A' && text[0] <= 'Z') || (text[0] >= 'a' && text[0] <= 'z') || text[0] == '_';
+    for (size_t i = 1; i < key && name; i++)
+        name = (text[i] >= 'A' && text[i] <= 'Z') || (text[i] >= 'a' && text[i] <= 'z') ||
+               (text[i] >= '0' && text[i] <= '9') || text[i] == '_';
+    if (!name)
+        return "a variable's name is a letter or _, then letters, digits and _";
+    size_t len = lc_string_length(text);
+    if (lc_string_has_control(text, len))
+        return "a variable's value has no control character";
+    if (len >= BOX_ENV_MAX)
+        return "a variable is longer than " STRINGIFY(BOX_ENV_MAX) " bytes with its name";
+    for (int i = 0; i < config->nenv; i++) {
+        if (lc_bytes_compare(config->env[i], text, key + 1) == 0)
+            return "a variable is given twice";
+    }
+    if (config->nenv >= MAX_BOX_ENV)
+        return "the box already has the maximum of " STRINGIFY(MAX_BOX_ENV) " variables";
+    (void)str_copy(config->env[config->nenv++], text, BOX_ENV_MAX);
     return NULL;
 }
 
@@ -919,6 +992,9 @@ static const char *config_line(container_config *config, char *line, unsigned *s
         return wrong ? wrong : config_add_port(config, &port);
     }
 
+    if (streq(key, "env"))
+        return config_add_env(config, value);
+
     if (streq(key, "link")) {
         if (config->nlinks >= MAX_LINKS)
             return "more than " STRINGIFY(MAX_LINKS) " links";
@@ -984,8 +1060,7 @@ static const char *config_line(container_config *config, char *line, unsigned *s
         case KEY_SECCOMP:
             return parse_seccomp_profile(value, &config->seccomp_allow) ? NULL : "seccomp is not allow or deny";
         case KEY_NET:
-            return parse_net_mode(value, &config->net, &config->proxy_port)
-                   ? NULL : "net is not nat, outside, none or proxy:<port>";
+            return config_set_net(config, value);
         case KEY_DNS:
             return parse_dns_list(value, config) ? NULL : "dns is not a list of up to " STRINGIFY(MAX_DNS) " IPv4 addresses";
         case KEY_TTL:
@@ -1128,11 +1203,17 @@ static bool same_config(const container_config *a, const container_config *b) {
         a->privileged != b->privileged || a->read_only != b->read_only || a->userns != b->userns ||
         a->uid_start != b->uid_start || a->gid_start != b->gid_start ||
         a->seccomp_allow != b->seccomp_allow || a->net != b->net || a->proxy_port != b->proxy_port ||
+        !streq(a->proxy_addr, b->proxy_addr) ||
         a->ndns != b->ndns || !streq(a->ttl, b->ttl) || a->ttl_ms != b->ttl_ms || !streq(a->id, b->id) ||
         a->restart != b->restart || a->restart_tries != b->restart_tries || !streq(a->log_size, b->log_size) ||
         a->profile != b->profile || !streq(a->workdir, b->workdir) || a->gpu != b->gpu ||
-        a->nvols != b->nvols || a->ndevs != b->ndevs || a->nports != b->nports || a->nlinks != b->nlinks)
+        a->nvols != b->nvols || a->ndevs != b->ndevs || a->nports != b->nports || a->nlinks != b->nlinks ||
+        a->nenv != b->nenv)
         return false;
+    for (int i = 0; i < a->nenv; i++) {
+        if (!streq(a->env[i], b->env[i]))
+            return false;
+    }
     for (int i = 0; i < a->ndns; i++) {
         if (!streq(a->dns[i], b->dns[i]))
             return false;
@@ -1182,7 +1263,7 @@ const char *container_config_save(const char *name, const container_config *conf
      * container had before 0.8 */
     if (config->net != NET_NAT) {
         char mode[NET_MODE_TEXT_MAX];
-        net_mode_text(mode, config->net, config->proxy_port);
+        config_net_text(mode, config);
         put_line(&out, "net", mode);
     }
     if (config->ndns > 0) {
@@ -1248,6 +1329,8 @@ const char *container_config_save(const char *name, const container_config *conf
     }
     for (int i = 0; i < config->nlinks; i++)
         put_line(&out, "link", config->links[i]);
+    for (int i = 0; i < config->nenv; i++)
+        put_line(&out, "env", config->env[i]);
 
     /* never a file that lost part of itself */
     if (out.cut)
