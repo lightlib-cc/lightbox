@@ -1851,6 +1851,12 @@ print(" ".join("%s:%d" % (a["argv"][0], b["status"]) for a, b in zip(lines[::2],
     pid=$(on one pid_of fla)
     fleet apply "$d/file" || { cat "$OUT/fleet"; return 1; }
     said 'Plan: 2 same' && said 'Nothing to change: the hosts have the boxes of the file' || return 1
+    # fleet ls (ROADMAP H.6): each running, at its address, as the file has
+    # it; and nothing of it in the audit log, which the line below reads
+    fleet ls "$d/file" || { cat "$OUT/fleet"; return 1; }
+    cat "$OUT/fleet"
+    grep -Eq "^  fla +running +${ip1//./\\.} +[^ ]+ +same\$" "$OUT/fleet" &&
+        grep -Eq "^  flb +running +${ip2//./\\.} +[^ ]+ +same\$" "$OUT/fleet" || { echo "fleet ls does not list them as the file has them"; return 1; }
     [ "$(on one pid_of fla)" = "$pid" ] && [ "$(changes one)" = 'create:0 start:0' ] || { changes one; echo "the second apply did something"; return 1; }
 
     file 'mem = 96M' both > "$d/file"

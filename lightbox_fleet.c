@@ -1233,6 +1233,7 @@ static void box_compare(const struct box_there *there, create_request *wanted, s
 struct listed {
     char        name[NAME_MAX_LEN + 1];
     char        state[16];
+    char        ip[IPV4_TEXT_MAX];  /* as ls says it: an address, or "-" for none */
     bool        of_fleet;
     bool        leaves;         /* the plan removes it, or makes it again */
     int         base;           /* of bases_there, the one it is of; -1: none, or not said */
@@ -1254,6 +1255,22 @@ static int plan_counts[PLAN_KINDS];
 static bool fleet_prunes;       /* --prune: a box the file does not name is removed */
 static bool fleet_prunes_images;    /* --prune-images: an image fleet apply brought and no box is of is removed */
 static bool fleet_remakes;      /* --remake: a box may be made again, without the files it has */
+
+/*
+ * fleet ls (ROADMAP H.6): what the plan would say of a box, kept for the
+ * box's line and not printed, nor counted; what it is of, as far as the
+ * host says it; and nothing of an image to copy, which is no box.
+ */
+static bool fleet_lists;
+static struct {
+    int  kind;
+    char why[sizeof(((struct difference *)0)->why) + 64];
+    char of[1024];
+} verdict;
+static void verdict_of(const char *of) {
+    if (fleet_lists && !str_copy(verdict.of, of && of[0] ? of : "-", sizeof(verdict.of)))
+        (void)str_copy(verdict.of, "-", sizeof(verdict.of));
+}
 
 /*
  * What apply has to do, in the order it does it on a host: the images it has
@@ -1297,6 +1314,15 @@ static struct step *step_add(int host, int todo, const struct fleet_box *box, co
 }
 
 static void plan_line(int kind, const char *name, const char *why, const char *more) {
+    if (fleet_lists) {
+        if (kind != PLAN_COPY) {
+            bool cut = false;
+            verdict.kind = kind;
+            (void)str_append(verdict.why, str_append(verdict.why, 0, why, sizeof(verdict.why), &cut), more,
+                             sizeof(verdict.why), &cut);
+        }
+        return;
+    }
     plan_counts[kind]++;
     print_str(STDOUT, "  ");
     print_str(STDOUT, plan_words[kind]);
@@ -1352,6 +1378,11 @@ static bool host_list(const struct fleet_host *host, struct command *c, struct a
         l->of_fleet = l->leaves = false;
         l->base = -1;
         l->inspected = NULL;
+        l->ip[0] = '\0';
+        uint32_t address;
+        if (fleet_lists && (member_text(item.value, "/ip", l->ip, sizeof(l->ip)) != 1 ||
+                            (!streq(l->ip, "-") && !parse_ipv4(l->ip, &address))))
+            return answer_refused(host, "ls --json", "does not answer with its list of boxes", a);
         nlisted++;
     }
     /* as many as ls lists: there may be more, and one of the file's among
@@ -1626,6 +1657,8 @@ static bool state_is_up(const char *state) {
 static void plan_box(int h, const struct fleet_box *box, struct listed *l) {
     const struct fleet_host *host = &fleet_hosts[h];
     if (!l) {
+        const char *rootfs = box_given(box, "rootfs");
+        verdict_of(box->image >= 0 ? fleet_images[box->image].given : rootfs ? rootfs : box_given(box, "base"));
         plan_image(h, box);
         plan_line(PLAN_CREATE, box->name, "", "");
         step_add(h, DO_CREATE | DO_START, box, box->name, false, "");
@@ -1660,6 +1693,7 @@ static void plan_box(int h, const struct fleet_box *box, struct listed *l) {
     box_compare(&there, &wanted, &d);
     const char *of = base_of(&there.config);
     int is = box->image < 0 ? 1 : of[0] ? base_is(of, box->image) : -1;
+    verdict_of(box->image >= 0 && is == 1 ? fleet_images[box->image].given : there.source[0] == '/' ? there.source : of);
     bool image_alone = false;
     if (is == 0) {
         image_alone = !d.remake && !d.update;
@@ -1784,6 +1818,151 @@ static bool plan_host(int h, struct command *c, struct answer *a) {
     if (unknown != plan_counts[PLAN_UNKNOWN])
         print_said(host, a);
     return unknown == plan_counts[PLAN_UNKNOWN];
+}
+
+/* ─── fleet ls ──────────────────────────────────────────────────────────── */
+
+/* A column of a line of ls, padded to its width, and a space at least */
+static void ls_column(const char *text, size_t width) {
+    size_t len = lc_string_length(text);
+    print_safe(STDOUT, text, len);
+    do lc_print_char(STDOUT, ' '); while (++len < width);
+}
+
+/* What the file says of a box, as a word */
+static const char *ls_word(int kind) {
+    return kind == PLAN_CREATE ? "missing" : plan_words[kind];
+}
+
+/* A box's line, or its object in the JSON; "-" is none */
+static void ls_box(bool json, const char *name, const char *state, const char *ip, int kind) {
+    if (!json) {
+        print_str(STDOUT, "  ");
+        ls_column(name, 22);
+        ls_column(state, 12);
+        ls_column(ip, 17);
+        ls_column(verdict.of, 24);
+        print_str(STDOUT, ls_word(kind));
+        if (verdict.why[0] && kind != PLAN_OTHER) {
+            print_str(STDOUT, ": ");
+            print_safe(STDOUT, verdict.why, lc_string_length(verdict.why));
+        }
+        lc_print_char(STDOUT, '\n');
+        return;
+    }
+    const char *const keys[] = { "name", "status", "ip", "of" };
+    const char *const values[] = { name, state, ip, verdict.of };
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        json_key(keys[i], i == 0);
+        if (streq(values[i], "-"))
+            print_str(STDOUT, "null");
+        else
+            json_string(values[i]);
+    }
+    json_key("file", false);
+    json_string(ls_word(kind));
+    json_key("why", false);
+    json_string(kind == PLAN_OTHER ? "" : verdict.why);
+}
+
+/*
+ * Each box of a host, the file's and the others, with what the file says of
+ * it, as plan says it: the same questions, and nothing changed or written in
+ * the host's audit log. False when the host does not answer, once said.
+ */
+static bool list_host(int h, bool json, struct command *c, struct answer *a) {
+    const struct fleet_host *host = &fleet_hosts[h];
+    at_host = h;
+    if (json) {
+        print_str(STDOUT, h ? ",{" : "{");
+        json_key("host", true);
+        json_string(host->name);
+        json_key("target", false);
+        json_string(host->target);
+    } else {
+        print_str(STDOUT, host->name);
+        if (!streq(host->name, host->target)) {
+            print_str(STDOUT, " (");
+            print_str(STDOUT, host->target);
+            print_str(STDOUT, ")");
+        }
+        lc_print_char(STDOUT, '\n');
+    }
+    bool listed_whole = host_list(host, c, a);
+    nbases_there = 0;
+    for (int b = 0; listed_whole && b < fleet_nboxes; b++) {
+        struct listed *l = fleet_boxes[b].hosts & ((uint64_t)1 << h) ? listed_of(fleet_boxes[b].name) : NULL;
+        if (l)
+            l->of_fleet = true;
+    }
+    listed_whole = listed_whole && host_inspect(h, c, a);
+    if (json) {
+        json_key("listed", false);
+        print_str(STDOUT, listed_whole ? "true" : "false");
+        json_key("boxes", false);
+        print_str(STDOUT, "[");
+    } else if (!listed_whole) {
+        print_str(STDOUT, "  not listed, as said above\n");
+    } else {
+        print_str(STDOUT, "  ");
+        static const struct { const char *head; size_t width; } heads[] = {
+            { "NAME", 22 }, { "STATUS", 12 }, { "IP", 17 }, { "OF", 24 },
+        };
+        for (size_t i = 0; i < sizeof(heads) / sizeof(heads[0]); i++)
+            ls_column(heads[i].head, heads[i].width);
+        print_str(STDOUT, "FILE\n");
+    }
+    int n = 0;
+    for (int b = 0; listed_whole && b < fleet_nboxes; b++) {
+        const struct fleet_box *box = &fleet_boxes[b];
+        if (!(box->hosts & ((uint64_t)1 << h)))
+            continue;
+        struct listed *l = listed_of(box->name);
+        verdict.kind = PLAN_UNKNOWN;
+        verdict.why[0] = '\0';
+        (void)str_copy(verdict.of, "-", sizeof(verdict.of));
+        plan_box(h, box, l);
+        if (json)
+            print_str(STDOUT, n++ ? ",{" : "{");
+        ls_box(json, box->name, l ? l->state : "-", l ? l->ip : "-", verdict.kind);
+        if (json)
+            print_str(STDOUT, "}");
+    }
+    for (int i = 0; listed_whole && i < nlisted; i++) {
+        if (listed[i].of_fleet)
+            continue;
+        static char from[1024];
+        int at = listed[i].base;
+        verdict.why[0] = '\0';
+        if (at < 0 || !bases_there[at].from.text || json_text(bases_there[at].from, from, sizeof(from)) < 0)
+            (void)str_copy(from, at < 0 ? "-" : bases_there[at].id, sizeof(from));
+        (void)str_copy(verdict.of, from, sizeof(verdict.of));
+        if (json)
+            print_str(STDOUT, n++ ? ",{" : "{");
+        ls_box(json, listed[i].name, listed[i].state, listed[i].ip, PLAN_OTHER);
+        if (json)
+            print_str(STDOUT, "}");
+    }
+    if (json)
+        print_str(STDOUT, "]}");
+    return listed_whole;
+}
+
+static void fleet_ls(bool json, struct command *c, struct answer *a) {
+    fleet_lists = true;
+    int failed = 0;
+    if (json)
+        print_str(STDOUT, "[");
+    for (int h = 0; h < fleet_nhosts; h++)
+        if (!list_host(h, json, c, a))
+            failed++;
+    if (json)
+        print_str(STDOUT, "]\n");
+    if (failed) {
+        (void)LC_PRINT_LINE(STDERR, "Error: ", failed, " of ", fleet_nhosts, fleet_nhosts == 1 ? " host" : " hosts",
+                            " could not be listed");
+        lc_kernel_exit(failure_status);
+    }
 }
 
 /* ─── fleet apply ───────────────────────────────────────────────────────── */
@@ -2021,9 +2200,14 @@ static void fleet_apply(struct command *c, struct answer *a) {
 
 void cmd_fleet(int argc, char **argv, char **envp) {
     const char *file = NULL;
-    bool known = argc >= 1 && (streq(argv[0], "plan") || streq(argv[0], "apply"));
+    bool lists = argc >= 1 && streq(argv[0], "ls"), json = false;
+    bool known = argc >= 1 && (streq(argv[0], "plan") || streq(argv[0], "apply") || lists);
     for (int i = 1; i < argc && known; i++) {
-        if (streq(argv[i], "--prune"))
+        if (lists && streq(argv[i], "--json"))
+            json = true;
+        else if (lists && argv[i][0] == '-')
+            known = false;
+        else if (streq(argv[i], "--prune"))
             fleet_prunes = true;
         else if (streq(argv[i], "--prune-images"))
             fleet_prunes_images = true;
@@ -2035,7 +2219,8 @@ void cmd_fleet(int argc, char **argv, char **envp) {
             file = argv[i];
     }
     if (!known || !file)
-        die("Usage: lightbox fleet plan <file> [--prune] [--prune-images] | fleet apply <file> [--prune] [--prune-images] [--remake]");
+        die("Usage: lightbox fleet plan <file> [--prune] [--prune-images] | fleet apply <file> [--prune] [--prune-images] [--remake]"
+            " | fleet ls <file> [--json]");
     fleet_applies = streq(argv[0], "apply");
     fleet_read(file);
     fleet_env = envp;
@@ -2045,6 +2230,10 @@ void cmd_fleet(int argc, char **argv, char **envp) {
     static char answer_text[FLEET_ANSWER_MAX];
     static struct answer answer = { .out = answer_text, .out_max = sizeof(answer_text) };
     struct command command = { .text = command_text };
+    if (lists) {
+        fleet_ls(json, &command, &answer);
+        return;
+    }
     int failed = 0;
     for (int h = 0; h < fleet_nhosts; h++)
         if (!plan_host(h, &command, &answer))

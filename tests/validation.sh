@@ -3952,6 +3952,7 @@ SUDO
 on()    { local h=$1; shift; HOME="$W/home" LIGHTBOX_CONFIG="$F/$h/lightbox.conf" "$LB" "$@"; }    # host, command...
 # fleet plan of $F/file, as whoever runs the suite, with no lightbox.conf here
 plan()  { HOME="$W/nobody" PATH="$F/bin:$PATH" env -u LIGHTBOX_CONFIG "$LB" fleet plan "$F/file" "$@"; }
+fleet_ls() { HOME="$W/nobody" PATH="$F/bin:$PATH" env -u LIGHTBOX_CONFIG "$LB" fleet ls "$F/file" "$@"; }
 apply() { HOME="$W/nobody" PATH="$F/bin:$PATH" env -u LIGHTBOX_CONFIG "$LB" fleet apply "$F/file" "$@"; }
 # what each host was asked so far, a line each, without sudo, lightbox and --via
 asked() {
@@ -4216,10 +4217,11 @@ t_fleet_refusals() {
         PATH="$F/bin:$PATH" "$LB" fleet plan /dev/stdin > "$F/out" 2>&1 && planned web1 create late '' || { cat "$F/out"; bad=1; }
     said=$(lb --config "$CONF" fleet plan "$F/file" 2>&1) && bad=1
     case $said in *'fleet reads no lightbox.conf'*) ;; *) echo "--config: $said"; bad=1 ;; esac
-    for i in '' 'plan' 'plan a b' 'frob a' 'apply' 'plan --prune' 'plan a --frob' '--prune plan a' 'plan a --remake' 'apply --remake'; do
+    for i in '' 'plan' 'plan a b' 'frob a' 'apply' 'plan --prune' 'plan a --frob' '--prune plan a' 'plan a --remake' 'apply --remake' \
+             'ls' 'ls --json' 'ls a b' 'ls a --prune' 'ls a --remake' 'plan a --json'; do
         # shellcheck disable=SC2086  # words of their own
         said=$(lb fleet $i 2>&1) && bad=1
-        [ "$said" = 'Usage: lightbox fleet plan <file> [--prune] [--prune-images] | fleet apply <file> [--prune] [--prune-images] [--remake]' ] || { echo "fleet $i: $said"; bad=1; }
+        [ "$said" = 'Usage: lightbox fleet plan <file> [--prune] [--prune-images] | fleet apply <file> [--prune] [--prune-images] [--remake] | fleet ls <file> [--json]' ] || { echo "fleet $i: $said"; bad=1; }
     done
     return $bad
 }
@@ -4289,6 +4291,69 @@ t_fleet_answers() {
     # a create that was killed left its directory
     echo '[{"name":"a","ip":"-","status":"creating","pid":null}]' > "$F/down/ls"; : > "$F/down/inspect"
     plan > "$F/out" 2>&1 && planned down remake a 'its create never finished' || { cat "$F/out"; bad=1; }
+    return $bad
+}
+
+# fleet ls (ROADMAP H.6): each host's boxes, the file's and the others, with
+# whether each runs, its address, what it is of and what the file says of
+# it, as plan says it; a host not reached is said in its place, the others
+# are listed, and the status is 1; and nothing is changed on a host, nor
+# written in its audit log. What a host says that no lightbox would is
+# refused, and does not reach the terminal.
+t_fleet_ls() {
+    local bad=0 before
+    fleet_hosts web1 web2
+    on web1 create nginx --copy --mem 256M --restart always >/dev/null &&
+        on web1 create api --copy --restart always >/dev/null &&
+        on web1 create old --copy >/dev/null || return 1
+    printf '[host web1]\n[host web2]\n[box nginx]\nhost = web1\ncopy = true\nmem = 512M\n[box api]\nhost = web1\ncopy = true\n[box cache]\nhost = web1 web2\ncopy = true\n' > "$F/file"
+    before=$(tree_sum "$F/web1")
+    fleet_ls > "$F/out" 2>"$F/err" || { cat "$F/out" "$F/err"; echo "fleet ls failed"; bad=1; }
+    cat "$F/out" "$F/err"
+    [ "$(cat "$F/out")" = "$(printf '%s\n' web1 \
+        '  NAME                  STATUS      IP               OF                      FILE' \
+        "$(printf '  %-22s%-12s%-17s%-24s%s' nginx stopped "$(on web1 inspect nginx | sed -n 's/^ip: //p')" - 'update: mem 256M -> 512M; start, as it is stopped')" \
+        "$(printf '  %-22s%-12s%-17s%-24s%s' api stopped "$(on web1 inspect api | sed -n 's/^ip: //p')" - 'start: it is stopped')" \
+        "$(printf '  %-22s%-12s%-17s%-24s%s' cache - - - missing)" \
+        "$(printf '  %-22s%-12s%-17s%-24s%s' old stopped "$(on web1 inspect old | sed -n 's/^ip: //p')" - other)" \
+        web2 \
+        '  NAME                  STATUS      IP               OF                      FILE' \
+        "$(printf '  %-22s%-12s%-17s%-24s%s' cache - - - missing)")" ] ||
+        { echo "not listed as above"; bad=1; }
+    [ "$before" = "$(tree_sum "$F/web1")" ] && [ ! -e "$F/web1/data/audit.log" ] || { echo "something was changed or logged"; bad=1; }
+    fleet_ls --json | python3 -I -c 'import json, sys
+hosts = json.load(sys.stdin)
+assert [h["host"] for h in hosts] == ["web1", "web2"] and all(h["listed"] for h in hosts), hosts
+boxes = {b["name"]: b for b in hosts[0]["boxes"]}
+assert list(boxes) == ["nginx", "api", "cache", "old"], boxes
+assert boxes["nginx"]["file"] == "update" and boxes["nginx"]["why"] == "mem 256M -> 512M; start, as it is stopped", boxes["nginx"]
+assert boxes["cache"] == {"name": "cache", "status": None, "ip": None, "of": None, "file": "missing", "why": ""}, boxes["cache"]
+assert boxes["old"]["file"] == "other" and boxes["old"]["status"] == "stopped" and boxes["old"]["ip"].startswith("10."), boxes["old"]
+' || { echo "fleet ls --json does not say it"; bad=1; }
+    # a host not reached, in its place
+    echo 255 > "$F/web2/status"
+    echo 'ssh: connect to host web2 port 22: Connection refused' > "$F/web2/says"
+    if fleet_ls > "$F/out" 2>"$F/err"; then echo "a host not reached gave 0"; bad=1; fi
+    tail -n 2 "$F/out" | paste -sd'|' | grep -qx 'web2|  not listed, as said above' && grep -q '^  nginx ' "$F/out" &&
+        grep -qx 'Error: 1 of 2 hosts could not be listed' "$F/err" || { cat "$F/out" "$F/err"; echo "not said in its place"; bad=1; }
+    fleet_ls --json 2>/dev/null | python3 -I -c 'import json, sys
+hosts = json.load(sys.stdin)
+assert hosts[0]["listed"] and len(hosts[0]["boxes"]) == 4 and hosts[1] == {"host": "web2", "target": "web2", "listed": False, "boxes": []}, hosts
+' || { echo "fleet ls --json does not say it"; bad=1; }
+    rm -f "$F/web2/status" "$F/web2/says"
+    # what no lightbox would say
+    printf '%s\n' '[{"name":"x\u001b[31m","ip":"-","status":"running","pid":null}]' > "$F/web2/ls"
+    if fleet_ls > "$F/out" 2>&1; then echo "a name with an escape was taken"; bad=1; fi
+    ! grep -q "$(printf '\033')" "$F/out" || { echo "an escape reached the terminal"; bad=1; }
+    printf '%s\n' '[{"name":"x","ip":"10.0.0.2\u001b[31m","status":"running","pid":null}]' > "$F/web2/ls"
+    if fleet_ls > "$F/out" 2>&1; then echo "an address with an escape was taken"; bad=1; fi
+    printf '%s\n' '[{"name":"x","ip":"here","status":"running","pid":null}]' > "$F/web2/ls"
+    if fleet_ls > "$F/out" 2>&1; then echo "an address that is none was taken"; bad=1; fi
+    grep -q 'web2: lightbox ls --json there does not answer with its list of boxes' "$F/out" || { cat "$F/out"; bad=1; }
+    ! grep -q "$(printf '\033')" "$F/out" || { echo "an escape reached the terminal"; bad=1; }
+    rm -f "$F/web2/ls"
+    # the plan is as it was: ls takes nothing from it
+    plan > "$F/out" 2>&1; planned web1 update nginx 'mem 256M -> 512M; start, as it is stopped' || { cat "$F/out"; bad=1; }
     return $bad
 }
 
@@ -5111,6 +5176,7 @@ check 'fleet --prune-images removes the images fleet apply brought that no box i
 check 'what a host says of its bases is believed only as far as base ls says it' t_fleet_bases_answers
 check 'what is no fleet is refused before a host is asked, with its line' t_fleet_refusals
 check "a host's answer is not trusted, and one that fails does not stop the others" t_fleet_answers
+check "fleet ls lists each host's boxes with what the file says of each, and changes nothing" t_fleet_ls
 check "a box's variables are held to the file by their hashes, and logged by their names" t_fleet_env
 check "a box's proxy on another machine is held to the file by its address and its port" t_fleet_proxy_address
 check 'a host not reached under sudo says that ssh was root'"'"'s, once and with whoever ran sudo' t_fleet_sudo

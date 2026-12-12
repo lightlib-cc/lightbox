@@ -258,6 +258,33 @@ A box that you take out of the file stays on its hosts, as `other`, and so does 
 
 A host that you take out of the file is not asked any more, and keeps its boxes.
 
+## fleet ls {#ls}
+
+```text{.synopsis}
+lightbox fleet ls <file> [--json]
+```
+
+Lists the boxes of each host of the file, since 0.14: those of the file and the others, with whether each runs, its address, what it is of, and what the file says of it. It asks each host what [`fleet plan`](#plan) asks, and nothing more, and changes nothing: nothing of it is in a host's audit log.
+
+```text
+web1 (admin@192.168.1.21)
+  NAME                  STATUS      IP               OF                      FILE
+  app                   running     10.0.0.2         images/app-1.4          same
+  db                    stopped     10.0.0.3         images/postgres         start: it is stopped
+  cache                 running     10.0.0.4         images/redis            update: mem 256M -> 512M
+  web                   -           -                images/nginx            missing
+  old                   running     10.0.0.9         -                       other
+web2 (admin@192.168.1.22)
+Error: web2: ssh: connect to host 192.168.1.22 port 22: Connection refused
+  not listed, as said above
+```
+
+- **OF** is the image of the file that the box is of, as the file names it; otherwise the base the host says, a directory or a snapshot's id, and `-` where the host says none, as for a copy of its default base.
+- **FILE** is the word that `fleet plan` would say, with why: `same`, `start`, `update`, `remake`, `unknown`, `missing` for a box of the file that is not there, and `other` for one that the file does not name.
+- **A host that is not reached** is said in its place, and the others are listed. The exit status is then 1, and 0 when every host was listed.
+- **`--json`** prints an array with an object for each host: `host`, `target`, `listed`, and `boxes`, each with `name`, `status`, `ip`, `of`, `file` and `why`, and `null` where the text has `-`.
+- **What a host says is not trusted:** a name, a state or an address that is not one lightbox would give is refused with the host's answer, and no control character of a host's reaches the terminal.
+
 ## Images {#images}
 
 `image` names what a box is made of, and `fleet apply` puts it on each host of the box that does not have it. On the host it becomes a base, as [`base import`](commands.html#base) makes one, and the box is made of that.

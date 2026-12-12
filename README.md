@@ -563,6 +563,8 @@ Commands:
   fleet plan <file>             Say what would make the hosts in <file> have the boxes it names,
                                 each asked over ssh as you reach it, and change nothing
   fleet apply <file>            Say it and do it, a box at a time, up to the first failure
+  fleet ls <file> [--json]      List the boxes of each host in <file>: whether each runs, its
+                                address, what it is of, and what the file says of it
          --remake               Make a box again where the plan says so, without the files written
                                 in it; nothing is changed on any host without this
          --prune                Remove the boxes of those hosts that <file> does not name
@@ -754,6 +756,7 @@ vol = /srv/app:/data
 ```sh
 lightbox fleet plan fleet.conf        # what would change on each host; changes nothing
 lightbox fleet apply fleet.conf       # the same, and does it
+lightbox fleet ls fleet.conf          # each host's boxes, whether they run, and what the file says of each
 ```
 
 - **What a host needs:** lightbox 0.13.0 or later (0.12.0 for `plan` alone), and an account with a line of sudoers, `deploy ALL=(root) NOPASSWD: /usr/bin/lightbox`. That account is root on the host, as a container can have any directory of the host as a volume: give it a key of its own, and keep that as you would root's. `ssh` is run so that it asks nothing and refuses a host whose key is not in your `known_hosts`, so connect once by hand first.

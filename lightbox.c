@@ -8870,6 +8870,8 @@ static const struct { const char *name; const char *text; const char *more; } co
         "  fleet plan <file>             Say what would make the hosts in <file> have the boxes it names,\n"
         "                                each asked over ssh as you reach it, and change nothing\n"
         "  fleet apply <file>            Say it and do it, a box at a time, up to the first failure\n"
+        "  fleet ls <file> [--json]      List the boxes of each host in <file>: whether each runs, its\n"
+        "                                address, what it is of, and what the file says of it\n"
         "         --remake               Make a box again where the plan says so, without the files written\n"
         "                                in it; nothing is changed on any host without this\n"
         "         --prune                Remove the boxes of those hosts that <file> does not name\n"
