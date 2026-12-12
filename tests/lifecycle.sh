@@ -4603,9 +4603,10 @@ t_overlay_root() {
 # create --env (ROADMAP N.6): the hook and every exec have the box's own
 # variables, which replace lightbox's own, as HOME here; exec's --env replaces
 # them in turn; and a reset keeps them, as they are the box's and not of its
-# files.
+# files. An overlay, as a copy has nothing to be reset to.
 t_box_env() {
     local said
+    OVERLAY=1
     box benv --env A=box --env 'B=two words' --env HOME=/srv || return 1
     hook benv <<'EOF'
 env > /hook.env
