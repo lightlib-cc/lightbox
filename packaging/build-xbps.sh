@@ -65,7 +65,7 @@ for a in "$arch" "$arch-musl"; do
         --homepage "https://github.com/lightlib-cc/lightbox" \
         --changelog "https://github.com/lightlib-cc/lightbox/blob/main/CHANGELOG.md" \
         --license "MIT" \
-        --maintainer "OzkrAC <OzkrAC@users.noreply.github.com>" \
+        --maintainer "lightlib-cc <info@lightlib.cc>" \
         --dependencies "iptables>=0" \
         --config-files "/etc/lightbox/lightbox.conf" \
         "$stage")

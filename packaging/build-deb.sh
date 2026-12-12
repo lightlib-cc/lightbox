@@ -63,7 +63,7 @@ lightbox ($version-$revision) unstable; urgency=medium
   * lightbox $(sh packaging/version.sh). What changed for someone who uses
     it is in /usr/share/doc/lightbox/changelog.gz.
 
- -- OzkrAC <OzkrAC@users.noreply.github.com>  $date
+ -- lightlib-cc <info@lightlib.cc>  $date
 EOF
 
 (cd "$src" && dpkg-buildpackage --build=binary --no-sign)

@@ -1,7 +1,7 @@
 Source: lightbox
 Section: admin
 Priority: optional
-Maintainer: OzkrAC <OzkrAC@users.noreply.github.com>
+Maintainer: lightlib-cc <info@lightlib.cc>
 Build-Depends: debhelper-compat (= 13), gcc (>= 4:13), ninja-build
 Standards-Version: 4.7.0
 Homepage: https://github.com/lightlib-cc/lightbox
