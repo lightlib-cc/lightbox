@@ -7518,6 +7518,7 @@ static void request_term(struct exec_request *req) {
  * end cannot be says so and exits as it would have.
  */
 static const char *exec_via = "exec";       /* "run" in the exec of a run, "cp", "fleet" */
+static bool fleet_execs;        /* an exec of fleet exec, whose via is "fleet" too, and which changes nothing */
 static struct audit_end exec_audit;
 static int64_t exec_audit_started;
 
@@ -7539,7 +7540,7 @@ static void exec_audit_end(int status, bool timed_out) {
     exec_audit.timed_out = timed_out;
     int rc = audit_record_end(&exec_audit);
     if (rc < 0) {
-        audit_failed(streq(exec_via, "fleet") ? "Warning: the end of this change is not in the audit log "
+        audit_failed(streq(exec_via, "fleet") && !fleet_execs ? "Warning: the end of this change is not in the audit log "
                                               : "Warning: the end of this exec is not in the audit log ", rc);
         lc_print_char(STDERR, '\n');
     }
@@ -7570,7 +7571,7 @@ static bool exec_audit_start(const char *name, const container_config *config, c
     int rc = audit_record_start(&a);
     if (rc < 0) {
         audit_failed("Error: cannot write to the audit log ", rc);
-        print_str(STDERR, streq(exec_via, "fleet") ? ", and a change that it does not record is not made\n"
+        print_str(STDERR, streq(exec_via, "fleet") && !fleet_execs ? ", and a change that it does not record is not made\n"
                                                    : ", and an exec that it does not record is not run\n");
         return false;
     }
@@ -8872,6 +8873,12 @@ static const struct { const char *name; const char *text; const char *more; } co
         "  fleet apply <file>            Say it and do it, a box at a time, up to the first failure\n"
         "  fleet ls <file> [--json]      List the boxes of each host in <file>: whether each runs, its\n"
         "                                address, what it is of, and what the file says of it\n"
+        "  fleet exec <file> <box> [--host <name>] [exec options] [--] <cmd> [args...]\n"
+        "                                Run the command in the box on each host <file> puts it on, one\n"
+        "                                after the other, each line of its output after the host's name;\n"
+        "                                no terminal, and its standard input empty\n"
+        "  fleet logs <file> <box> [--host <name>] [--since <time>] [--timestamps] [-f]\n"
+        "                                Print the box's log from each of those hosts; -f with --host\n"
         "         --remake               Make a box again where the plan says so, without the files written\n"
         "                                in it; nothing is changed on any host without this\n"
         "         --prune                Remove the boxes of those hosts that <file> does not name\n"
@@ -8967,9 +8974,16 @@ static void via_fleet(char **args, int nargs) {
     bool base = streq(args[0], "base") && nargs > 1 && in_list(args[1], bases, sizeof(bases) / sizeof(bases[0]));
     if (in_list(args[0], asks, sizeof(asks) / sizeof(asks[0])) || create_checked || (base && streq(args[1], "ls")))
         return;
+    /* fleet exec (ROADMAP H.7): an exec, which records itself, with fleet
+     * as its via */
+    if (streq(args[0], "exec")) {
+        exec_via = "fleet";
+        fleet_execs = true;
+        return;
+    }
     if (!base && !in_list(args[0], changes, sizeof(changes) / sizeof(changes[0])))
-        die2("Error: --via fleet is for ls, inspect, create, start, stop, update, rm, base ls, base import and base rm, and not for ",
-             args[0]);
+        die2("Error: --via fleet is for ls, inspect, create, start, stop, update, rm, exec, base ls, base import and base rm, "
+             "and not for ", args[0]);
     if (!base && (nargs < 2 || !name_is_valid(args[1]) || args[1][0] == '-'))
         die2("Error: with --via fleet the name of the box comes right after ", args[0]);
     /* one box a command, as a line of the log names one */

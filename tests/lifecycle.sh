@@ -1816,7 +1816,7 @@ EOF
 # a box the file no longer names stays, and goes with --prune with all it
 # had on the host; and each change is in its host's audit log.
 t_fleet_apply() {
-    local d ip1 ip2 pid
+    local d ip1 ip2 pid rc
     fleet_here fleet one two || return 1
     ip1=$(next_ip) && ip2=$(next_ip) || return 1
     changes() { # host: what was done there, by the words of the log, each with its status
@@ -1886,6 +1886,21 @@ print(" ".join("%s:%d" % (a["argv"][0], b["status"]) for a, b in zip(lines[::2],
     [ "$(changes one)" = 'create:0 start:0 update:0 stop:0 rm:0 create:0 start:0' ] || { changes one; echo "the log has something else"; return 1; }
     on one lb logs --audit fla | grep -q '"via":"fleet"' || { echo "logs --audit does not show them"; return 1; }
     [ "$(on two state_of flb)" = running ] || { echo "a box the file does not name was touched"; return 1; }
+
+    # fleet exec and logs (ROADMAP H.7): in fla, on its host, with the
+    # command's status, and in that host's audit log with fleet as its via
+    rc=0
+    fleet exec "$d/file" fla -- /bin/sh -c 'echo in fla; exit 3' || rc=$?
+    cat "$OUT/fleet"
+    [ "$rc" = 3 ] && said 'one: in fla' || { echo "fleet exec: $rc"; return 1; }
+    on one lb logs --audit fla | python3 -I -c 'import json, sys
+lines = [json.loads(l) for l in sys.stdin]
+start = [l for l in lines if l.get("via") == "fleet" and l.get("argv") == ["/bin/sh", "-c", "echo in fla; exit 3"]]
+assert len(start) == 1, lines
+assert any(l.get("event") == "end" and l["exec_id"] == start[0]["exec_id"] and l["status"] == 3 for l in lines), lines' ||
+        { on one lb logs --audit fla; echo "not in the audit log with fleet as its via"; return 1; }
+    fleet logs "$d/file" fla || { cat "$OUT/fleet"; echo "fleet logs"; return 1; }
+    ! grep -v '^one: ' "$OUT/fleet" | grep -q . || { cat "$OUT/fleet"; echo "a line of fleet logs without its host"; return 1; }
 
     pid=$(on two pid_of flb)
     on two port_of flb >/dev/null

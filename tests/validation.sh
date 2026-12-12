@@ -3902,7 +3902,8 @@ check 'export into the directory of the export before writes the new image, and 
 # shell, as a host's sshd does, with the lightbox.conf of the host it is for;
 # and a sudo that is refused a password, as ssh -n and sudo -n have it. A
 # host with a file "answers" says what is in it, with the status of its
-# "status", and what is in its "says" on stderr.
+# "status", and what is in its "says" on stderr. One with a file "exec.sh"
+# runs it in the place of an exec or a logs, which need root and a box.
 fleet_hosts() { # name...
     local h
     F="$W/fleet"
@@ -3929,6 +3930,7 @@ case $3 in
         fi ;;
     *' base ls --json') said bases && exit ;;
     *' ls --json') said ls && exit ;;
+    *' exec '*|*' logs '*) [ -e "$F/$host/exec.sh" ] && exec sh "$F/$host/exec.sh" ;;
 esac
 exec sh -c "$3"
 SSH
@@ -3953,6 +3955,7 @@ on()    { local h=$1; shift; HOME="$W/home" LIGHTBOX_CONFIG="$F/$h/lightbox.conf
 # fleet plan of $F/file, as whoever runs the suite, with no lightbox.conf here
 plan()  { HOME="$W/nobody" PATH="$F/bin:$PATH" env -u LIGHTBOX_CONFIG "$LB" fleet plan "$F/file" "$@"; }
 fleet_ls() { HOME="$W/nobody" PATH="$F/bin:$PATH" env -u LIGHTBOX_CONFIG "$LB" fleet ls "$F/file" "$@"; }
+fleet_do() { local what=$1; shift; HOME="$W/nobody" PATH="$F/bin:$PATH" env -u LIGHTBOX_CONFIG "$LB" fleet "$what" "$F/file" "$@"; }
 apply() { HOME="$W/nobody" PATH="$F/bin:$PATH" env -u LIGHTBOX_CONFIG "$LB" fleet apply "$F/file" "$@"; }
 # what each host was asked so far, a line each, without sudo, lightbox and --via
 asked() {
@@ -4221,7 +4224,7 @@ t_fleet_refusals() {
              'ls' 'ls --json' 'ls a b' 'ls a --prune' 'ls a --remake' 'plan a --json'; do
         # shellcheck disable=SC2086  # words of their own
         said=$(lb fleet $i 2>&1) && bad=1
-        [ "$said" = 'Usage: lightbox fleet plan <file> [--prune] [--prune-images] | fleet apply <file> [--prune] [--prune-images] [--remake] | fleet ls <file> [--json]' ] || { echo "fleet $i: $said"; bad=1; }
+        [ "$said" = 'Usage: lightbox fleet plan <file> [--prune] [--prune-images] | fleet apply <file> [--prune] [--prune-images] [--remake] | fleet ls <file> [--json] | fleet exec <file> <box> ... | fleet logs <file> <box> ...' ] || { echo "fleet $i: $said"; bad=1; }
     done
     return $bad
 }
@@ -4354,6 +4357,82 @@ assert hosts[0]["listed"] and len(hosts[0]["boxes"]) == 4 and hosts[1] == {"host
     rm -f "$F/web2/ls"
     # the plan is as it was: ls takes nothing from it
     plan > "$F/out" 2>&1; planned web1 update nginx 'mem 256M -> 512M; start, as it is stopped' || { cat "$F/out"; bad=1; }
+    return $bad
+}
+
+# fleet exec and fleet logs (ROADMAP H.7): the command, with exec's options
+# and words as they were given, runs in the box on each host the file puts
+# it on, one after the other, or on the one of --host, with --via fleet for
+# the host's audit log; logs without it. Each line has its host's name in
+# front, a box's every byte that is not text is \xNN, a line too long is cut
+# and said to be, and a last line without its end is shown. The status is
+# the command's on one host; on more the first that was not 0, said with
+# the hosts it was not 0 on; a host not reached is said, and the others go
+# on. What cannot be sent, or asked, is refused before a host is asked.
+t_fleet_exec() {
+    local bad=0 rc want
+    fleet_hosts web1 web2 web3
+    printf '[host web1]\n[host web2]\n[host web3]\n[box app]\nhost = web1 web2\n[box solo]\nhost = web3\n' > "$F/file"
+    cat > "$F/web1/exec.sh" <<'RUN'
+printf 'one\n\033[31mred\n'
+printf 'caf\303\251 \342\202\254 \360\237\223\246\n'
+printf '\302\233x \300\257 \355\240\200\n'
+head -c 9000 /dev/zero | tr '\0' a; printf '\nafter\n'
+printf 'no end'
+RUN
+    printf 'echo two\necho "an error" >&2\nexit 3\n' > "$F/web2/exec.sh"
+    printf 'echo three\n' > "$F/web3/exec.sh"
+    rc=0
+    fleet_do exec app --user 1000 -e A=1 --workdir /srv --timeout 5m -- /bin/sh -c 'echo "hi there"' > "$F/out" 2>"$F/err" || rc=$?
+    cat "$F/out" "$F/err"
+    [ "$rc" = 3 ] || { echo "status $rc, not the first that was not 0"; bad=1; }
+    want=$(printf '%s\n' 'web1: one' 'web1: \x1b[31mred' "web1: café € $(printf '\360\237\223\246')" 'web1: \xc2\x9bx \xc0\xaf \xed\xa0\x80' \
+        "web1: $(head -c 8192 /dev/zero | tr '\0' a) [cut: the line is longer than 8192 bytes]" 'web1: after' 'web1: no end' 'web2: two')
+    [ "$(cat "$F/out")" = "$want" ] || { echo "not shown as above"; bad=1; }
+    [ "$(cat "$F/err")" = "$(printf '%s\n' 'web2: an error' 'Error: the command did not end with 0 on web2 (3)')" ] || { echo "stderr is not as above"; bad=1; }
+    [ "$(sed -n '$p' "$F/words.0")" = "sudo -n lightbox --via fleet exec app --user 1000 -e 'A=1' --workdir /srv --timeout 5m -- /bin/sh -c 'echo \"hi there\"'" ] &&
+        [ "$(sed -n '$p' "$F/words.1")" = "$(sed -n '$p' "$F/words.0")" ] && grep -qx -- -n "$F/words.0" && grep -qx -- -T "$F/words.0" ||
+        { cat "$F/words.0"; echo "not the command, or not without a terminal and its input"; bad=1; }
+    rm -f "$F"/words.*
+    # one host: its status, and nothing more said
+    rc=0; fleet_do exec app --host web2 -- true > "$F/out" 2>"$F/err" || rc=$?
+    [ "$rc" = 3 ] && [ "$(cat "$F/out")" = 'web2: two' ] && [ "$(cat "$F/err")" = 'web2: an error' ] ||
+        { cat "$F/out" "$F/err"; echo "--host web2: $rc"; bad=1; }
+    fleet_do exec solo -- true > "$F/out" 2>&1 && [ "$(cat "$F/out")" = 'web3: three' ] || { cat "$F/out"; echo "solo"; bad=1; }
+    # a host not reached: said, and the others go on
+    echo 255 > "$F/web1/status"
+    echo 'ssh: connect to host web1 port 22: Connection refused' > "$F/web1/says"
+    rc=0; fleet_do exec app -- true > "$F/out" 2>"$F/err" || rc=$?
+    [ "$rc" = 255 ] && [ "$(cat "$F/out")" = 'web2: two' ] && grep -qx 'web1: ssh: connect to host web1 port 22: Connection refused' "$F/err" &&
+        grep -qx 'Error: web1 was not reached over ssh, as web1:' "$F/err" &&
+        grep -qx 'Error: the command did not end with 0 on web1 (not reached), web2 (3)' "$F/err" || { cat "$F/out" "$F/err"; echo "not reached: $rc"; bad=1; }
+    rm -f "$F/web1/status" "$F/web1/says" "$F"/words.*
+    # logs, without --via fleet
+    fleet_do logs solo --since 10m --timestamps > "$F/out" 2>&1 && [ "$(cat "$F/out")" = 'web3: three' ] &&
+        [ "$(sed -n '$p' "$F/words.0")" = 'sudo -n lightbox logs solo --since 10m --timestamps' ] || { cat "$F/out" "$F/words.0"; echo "logs"; bad=1; }
+    rm -f "$F"/words.*
+    fleet_do logs app --host web1 -f > "$F/out" 2>&1 && [ "$(sed -n '$p' "$F/words.0")" = 'sudo -n lightbox logs app -f' ] ||
+        { cat "$F/out" "$F/words.0"; echo "logs -f"; bad=1; }
+    rm -f "$F"/words.*
+    # refused before a host is asked
+    no() { # what it says, words...
+        local want=$1 said
+        shift
+        said=$(fleet_do "$@" 2>&1) && { echo "taken: $*"; bad=1; }
+        case $said in "$want"*) ;; *) echo "$*: $said"; bad=1 ;; esac
+    }
+    no 'Usage: lightbox fleet exec' exec app
+    no 'Usage: lightbox fleet exec' exec app --
+    no 'Usage: lightbox fleet exec' exec app --frob -- true
+    no 'Usage: lightbox fleet exec' exec app --user
+    no 'Usage: lightbox fleet logs' logs app --frob
+    no 'Usage: lightbox fleet logs' logs app extra
+    no 'Error: the file has no box of this name: nope' exec nope -- true
+    no 'Error: the file puts the box on no host of this name: web3' exec app --host web3 -- true
+    no 'Error: the file puts the box on no host of this name: web9' logs app --host web9
+    no 'Error: fleet logs -f follows the log of one host, which --host names' logs app -f
+    no "Error: a host's shell cannot be given this word: it's" exec app -- echo "it's"
+    [ -z "$(ls "$F" | grep '^words')" ] || { echo "a host was asked"; bad=1; }
     return $bad
 }
 
@@ -5151,8 +5230,8 @@ t_check_and_via() {
     says 'Error: --check is for create, and not for rm' --check rm here
     says 'Error: --via says what runs the command, which is fleet' --via me ls
     says 'Error: --via says what runs the command, which is fleet' --via
-    says 'Error: --via fleet is for ls, inspect, create, start, stop, update, rm, base ls, base import and base rm, and not for exec' --via fleet exec here true
-    says 'Error: --via fleet is for ls, inspect, create, start, stop, update, rm, base ls, base import and base rm, and not for base' --via fleet base add /
+    says 'Error: --via fleet is for ls, inspect, create, start, stop, update, rm, exec, base ls, base import and base rm, and not for cp' --via fleet cp here:/a /tmp/a
+    says 'Error: --via fleet is for ls, inspect, create, start, stop, update, rm, exec, base ls, base import and base rm, and not for base' --via fleet base add /
     says 'Error: with --via fleet a command is for one base: 0123456789ac' --via fleet base rm 0123456789ab 0123456789ac
     says 'Error: --via fleet is what fleet apply runs' --via fleet fleet plan x
     says 'Error: with --via fleet the name of the box comes right after rm' --via fleet rm -f here
@@ -5177,6 +5256,7 @@ check 'what a host says of its bases is believed only as far as base ls says it'
 check 'what is no fleet is refused before a host is asked, with its line' t_fleet_refusals
 check "a host's answer is not trusted, and one that fails does not stop the others" t_fleet_answers
 check "fleet ls lists each host's boxes with what the file says of each, and changes nothing" t_fleet_ls
+check "fleet exec and logs run in a box on its hosts, each line with its host and nothing of the box's a control" t_fleet_exec
 check "a box's variables are held to the file by their hashes, and logged by their names" t_fleet_env
 check "a box's proxy on another machine is held to the file by its address and its port" t_fleet_proxy_address
 check 'a host not reached under sudo says that ssh was root'"'"'s, once and with whoever ran sudo' t_fleet_sudo

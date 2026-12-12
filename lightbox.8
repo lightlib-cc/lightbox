@@ -724,6 +724,30 @@ Remove the images that
 brought to those hosts and that no box there is of any more.
 .RE
 .TP
+.BI "fleet exec" " file box \fR[\fB\-\-host\fI name\fR] [\fIexec options\fR] [\fB\-\-\fR] \fIcmd \fR[\fIargs\fR...]"
+Run the command in the box on each host that
+.I file
+puts it on, one after the other, or on the one of
+.BR \-\-host ,
+as
+.B exec
+runs it there, with no terminal and nothing on its standard input.
+Each line it prints has the host's name in front, and a byte that is not
+text is shown as \fB\exNN\fR.
+The host's audit log has it with
+.B fleet
+as its via.
+The exit status is the command's on one host; on more, the first that was
+not 0.
+.TP
+.BI "fleet logs" " file box \fR[\fB\-\-host\fI name\fR] [\fB\-\-since\fI time\fR] [\fB\-\-timestamps\fR] [\fB\-f\fR]"
+Print the box's log from each of those hosts, each line with the host's
+name in front;
+.B \-f
+follows the log of the one host that
+.B \-\-host
+names.
+.TP
 .BI "fleet ls" " file \fR[\fB\-\-json\fR]"
 List the boxes of each host in
 .IR file ,

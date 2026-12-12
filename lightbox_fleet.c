@@ -608,8 +608,8 @@ static void say_sudo(void) {
  * archive of that image, which a process of its own writes. False when there
  * is no answer, once said.
  */
-static bool host_ask(const struct fleet_host *host, const char *command, const image *sends, struct answer *a) {
-    const char *argv[40];
+#define SSH_WORDS_MAX 40
+static void ssh_words(const struct fleet_host *host, const char *command, bool input, const char *argv[SSH_WORDS_MAX]) {
     int n = 0;
     static const char *const fixed[] = {
         "-T", "-a", "-x",
@@ -618,7 +618,7 @@ static bool host_ask(const struct fleet_host *host, const char *command, const i
         "-o", "ControlMaster=no", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
     };
     argv[n++] = "ssh";
-    if (!sends)
+    if (!input)
         argv[n++] = "-n";
     for (size_t i = 0; i < sizeof(fixed) / sizeof(fixed[0]); i++)
         argv[n++] = fixed[i];
@@ -630,6 +630,16 @@ static bool host_ask(const struct fleet_host *host, const char *command, const i
     argv[n++] = host->target;
     argv[n++] = command;
     argv[n] = NULL;
+}
+
+/* A host that ssh did not reach, as ssh's status of its own says: said */
+static void say_not_reached(const struct fleet_host *host) {
+    (void)LC_PRINT_LINE(STDERR, "Error: ", host->name, " was not reached over ssh, as ", host->target, ":");
+}
+
+static bool host_ask(const struct fleet_host *host, const char *command, const image *sends, struct answer *a) {
+    const char *argv[SSH_WORDS_MAX];
+    ssh_words(host, command, sends != NULL, argv);
 
     a->out_len = a->said_len = 0;
     a->status = -1;
@@ -723,7 +733,7 @@ static bool host_ask(const struct fleet_host *host, const char *command, const i
         return false;
     }
     if (a->status == 255) {
-        (void)LC_PRINT_LINE(STDERR, "Error: ", host->name, " was not reached over ssh, as ", host->target, ":");
+        say_not_reached(host);
         print_said(host, a);
         say_sudo();
         return false;
@@ -2198,8 +2208,282 @@ static void fleet_apply(struct command *c, struct answer *a) {
     lc_kernel_exit(failure_status);
 }
 
+/* ─── fleet exec and fleet logs ─────────────────────────────────────────── */
+
+/*
+ * What a box writes, on a line with its host's name in front (ROADMAP H.7).
+ * A container wrote it, so nothing of it reaches the caller's terminal as a
+ * control: printable ASCII, a tab and UTF-8 of a character from U+00A0 on
+ * are as they are, and every other byte is \xNN, C1's controls among them,
+ * which some terminals obey as ESC's. A line is held to STREAM_LINE_MAX
+ * bytes; one longer is cut there, and said to be.
+ */
+#define STREAM_LINE_MAX 8192
+
+struct stream {
+    const char *host;
+    int32_t     fd;             /* where its lines go */
+    char        line[STREAM_LINE_MAX];
+    size_t      len;
+    bool        cut;            /* the rest of the line is passed over */
+};
+
+/* How many bytes of UTF-8 a character of U+00A0 and later is, at text: 0
+ * for anything else, an overlong form and a surrogate among it */
+static size_t text_character(const unsigned char *t, size_t left) {
+    unsigned char c = t[0];
+    size_t n = c >= 0xc2 && c <= 0xdf ? 2 : c >= 0xe0 && c <= 0xef ? 3 : c >= 0xf0 && c <= 0xf4 ? 4 : 0;
+    if (n == 0 || n > left)
+        return 0;
+    for (size_t i = 1; i < n; i++)
+        if (t[i] < 0x80 || t[i] > 0xbf)
+            return 0;
+    if ((c == 0xc2 && t[1] < 0xa0) || (c == 0xe0 && t[1] < 0xa0) || (c == 0xed && t[1] > 0x9f) ||
+        (c == 0xf0 && t[1] < 0x90) || (c == 0xf4 && t[1] > 0x8f))
+        return 0;
+    return n;
+}
+
+static void stream_print(const struct stream *s, const char *more) {
+    static const char hex[] = "0123456789abcdef";
+    char out[512];
+    size_t n = 0;
+    print_str(s->fd, s->host);
+    print_str(s->fd, ": ");
+    const unsigned char *t = (const unsigned char *)s->line;
+    for (size_t i = 0; i < s->len; ) {
+        size_t k = t[i] == '\t' || (t[i] >= 0x20 && t[i] <= 0x7e) ? 1 : text_character(t + i, s->len - i);
+        if (n + 4 > sizeof(out)) {
+            lc_print_string(s->fd, out, n);
+            n = 0;
+        }
+        if (k) {
+            lc_bytes_copy(out + n, t + i, k);
+            n += k;
+            i += k;
+        } else {
+            out[n++] = '\\';
+            out[n++] = 'x';
+            out[n++] = hex[t[i] >> 4];
+            out[n++] = hex[t[i] & 0xf];
+            i++;
+        }
+    }
+    lc_print_string(s->fd, out, n);
+    print_str(s->fd, more);
+    lc_print_char(s->fd, '\n');
+}
+
+static void stream_add(struct stream *s, const char *chunk, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        if (chunk[i] == '\n') {
+            if (!s->cut)
+                stream_print(s, "");
+            s->len = 0;
+            s->cut = false;
+        } else if (s->cut) {
+            continue;
+        } else if (s->len == sizeof(s->line)) {
+            stream_print(s, " [cut: the line is longer than " STRINGIFY(STREAM_LINE_MAX) " bytes]");
+            s->cut = true;
+        } else {
+            s->line[s->len++] = chunk[i];
+        }
+    }
+}
+
+/*
+ * A command on a host, whose standard output and error come here a line at
+ * a time, as they come, each with the host's name, and are not held whole as
+ * an answer of host_ask's is. Its standard input is empty and it has no
+ * terminal, as every command of fleet's. ssh's status: the command's there,
+ * or 255 for ssh's own failure, which is said.
+ */
+static int host_stream(const struct fleet_host *host, const char *command) {
+    const char *argv[SSH_WORDS_MAX];
+    ssh_words(host, command, false, argv);
+    int32_t out[2], said[2];
+    if (lc_kernel_create_pipe(out, O_CLOEXEC) < 0 || lc_kernel_create_pipe(said, O_CLOEXEC) < 0)
+        die("Error: cannot make a pipe for ssh");
+    lc_sysret pid = lc_kernel_fork();
+    if (pid < 0)
+        die("Error: cannot start ssh: no process can be made");
+    if (pid == 0) {
+        uint64_t no_signals = 0;
+        lc_kernel_set_signal_mask(LC_SIG_SETMASK, &no_signals, NULL);
+        lc_sysret in = lc_kernel_open_file("/dev/null", O_RDONLY | O_CLOEXEC, 0);
+        if (in < 0 || lc_kernel_duplicate_fd((int32_t)in, STDIN, 0) < 0 ||
+            lc_kernel_duplicate_fd(out[1], STDOUT, 0) < 0 || lc_kernel_duplicate_fd(said[1], STDERR, 0) < 0)
+            lc_kernel_exit(255);
+        (void)exec_program(fleet_ssh, argv, (const char *const *)(uintptr_t)fleet_env);
+        print_str(STDERR, "ssh cannot be executed\n");
+        lc_kernel_exit(255);
+    }
+    lc_kernel_close_file(out[1]);
+    lc_kernel_close_file(said[1]);
+    static struct stream streams[2];
+    streams[0] = (struct stream){ .host = host->name, .fd = STDOUT };
+    streams[1] = (struct stream){ .host = host->name, .fd = STDERR };
+    int32_t from[2] = { out[0], said[0] };
+    while (from[0] >= 0 || from[1] >= 0) {
+        lc_pollfd fds[2] = { { .fd = from[0], .events = POLLIN, .revents = 0 },
+                             { .fd = from[1], .events = POLLIN, .revents = 0 } };
+        lc_sysret ready = lc_kernel_ppoll(fds, 2, NULL, NULL, 0);
+        if (ready == -LC_ERR_INTR)
+            continue;
+        if (ready < 0)
+            die("Error: cannot wait for ssh");
+        for (int i = 0; i < 2; i++) {
+            if (!fds[i].revents)
+                continue;
+            char chunk[4096];
+            lc_sysret got = lc_kernel_read_retry(from[i], chunk, sizeof(chunk));
+            if (got <= 0) {
+                lc_kernel_close_file(from[i]);
+                from[i] = -1;
+                if (streams[i].len && !streams[i].cut)
+                    stream_print(&streams[i], "");
+                continue;
+            }
+            stream_add(&streams[i], chunk, (size_t)got);
+        }
+    }
+    lc_wait_status status;
+    if (wait_child((int32_t)pid, &status) < 0)
+        die("Error: lost track of ssh");
+    int code = lc_wait_status_exit_code(&status);
+    if (code == 255) {
+        say_not_reached(host);
+        say_sudo();
+    }
+    return code;
+}
+
+/* The box of the file of that name: its index, or the end */
+static int box_named(const char *name) {
+    for (int b = 0; b < fleet_nboxes; b++)
+        if (streq(fleet_boxes[b].name, name))
+            return b;
+    die2("Error: the file has no box of this name: ", name);
+}
+
+/*
+ * fleet exec <file> <box> [--host <name>] [exec's options] [--] <cmd> [args...]
+ * fleet logs <file> <box> [--host <name>] [--since <time>] [--timestamps] [-f]
+ * On each host that the file puts the box on, one after the other, or on the
+ * one of --host. exec is put in the host's audit log with fleet as its via.
+ * The status: on one host, that of the command, or of logs, there; on more,
+ * 0 where it was 0 on each, and the first that was not otherwise, said with
+ * the hosts it was not 0 on. A host not reached is said and the others go on.
+ */
+static void fleet_run(bool execs, int argc, char **argv) {
+    const char *usage = execs
+        ? "Usage: lightbox fleet exec <file> <box> [--host <name>] [--user <name|uid[:gid]>] [--env KEY=VALUE]... "
+          "[--workdir <dir>] [--timeout <duration>] [--] <cmd> [args...]"
+        : "Usage: lightbox fleet logs <file> <box> [--host <name>] [--since <time>] [--timestamps] [-f]";
+    if (argc < 3 || argv[1][0] == '-' || argv[2][0] == '-')
+        die(usage);
+    const char *file = argv[1], *box_name = argv[2], *only = NULL;
+    const char *words[64];
+    int nwords = 0, at = 3;
+    bool follow = false;
+    for (; at < argc; at++) {
+        const char *opt = argv[at];
+        bool value = execs ? streq(opt, "--user") || streq(opt, "-u") || streq(opt, "--env") || streq(opt, "-e") ||
+                             streq(opt, "--workdir") || streq(opt, "-w") || streq(opt, "--timeout")
+                           : streq(opt, "--since");
+        if (streq(opt, "--host") && !only && at + 1 < argc) {
+            only = argv[++at];
+        } else if (value && at + 1 < argc && nwords + 2 < (int)(sizeof(words) / sizeof(words[0]))) {
+            words[nwords++] = opt;
+            words[nwords++] = argv[++at];
+        } else if (!execs && (streq(opt, "--timestamps") || ((streq(opt, "-f") || streq(opt, "--follow")) && !follow))) {
+            follow = follow || opt[1] == 'f' || streq(opt, "--follow");
+            if (streq(opt, "--timestamps"))
+                words[nwords++] = opt;
+        } else if (execs && streq(opt, "--")) {
+            at++;
+            break;
+        } else if (opt[0] == '-' || !execs) {
+            die(usage);
+        } else {
+            break;
+        }
+    }
+    if (execs && at >= argc)
+        die(usage);
+    if (follow && !only)
+        die("Error: fleet logs -f follows the log of one host, which --host names");
+    fleet_read(file);
+    const struct fleet_box *box = &fleet_boxes[box_named(box_name)];
+    int only_host = -1;
+    if (only) {
+        for (int h = 0; h < fleet_nhosts; h++)
+            if (streq(fleet_hosts[h].name, only))
+                only_host = h;
+        if (only_host < 0 || !(box->hosts & ((uint64_t)1 << only_host)))
+            die2("Error: the file puts the box on no host of this name: ", only);
+    }
+    ssh_find();
+
+    static char command_text[FLEET_COMMAND_MAX];
+    struct command c = { .text = command_text };
+    int first_failed = 0, nhosts = 0;
+    static char failed_on[1024];
+    size_t failed_at = 0;
+    bool cut = false;
+    for (int h = 0; h < fleet_nhosts; h++) {
+        if (!(box->hosts & ((uint64_t)1 << h)) || (only_host >= 0 && h != only_host))
+            continue;
+        const struct fleet_host *host = &fleet_hosts[h];
+        c.at = 0;
+        c.cut = false;
+        lightbox_words(&c, host);
+        if (execs) {
+            command_word(&c, "--via");
+            command_word(&c, "fleet");
+        }
+        command_word(&c, execs ? "exec" : "logs");
+        command_word(&c, box->name);
+        for (int i = 0; i < nwords; i++)
+            command_word(&c, words[i]);
+        if (follow)
+            command_word(&c, "-f");
+        if (execs) {
+            command_word(&c, "--");
+            for (int i = at; i < argc; i++)
+                command_word(&c, argv[i]);
+        }
+        if (c.cut)
+            die("Error: the command does not fit in what lightbox sends a host");
+        nhosts++;
+        int code = host_stream(host, c.text);
+        if (code == 0)
+            continue;
+        if (!first_failed)
+            first_failed = code;
+        char status[16];
+        fmt_int(status, code);
+        failed_at = str_append(failed_on, failed_at, failed_at ? ", " : "", sizeof(failed_on), &cut);
+        failed_at = str_append(failed_on, failed_at, host->name, sizeof(failed_on), &cut);
+        failed_at = str_append(failed_on, failed_at, code == 255 ? " (not reached)" : " (", sizeof(failed_on), &cut);
+        if (code != 255) {
+            failed_at = str_append(failed_on, failed_at, status, sizeof(failed_on), &cut);
+            failed_at = str_append(failed_on, failed_at, ")", sizeof(failed_on), &cut);
+        }
+    }
+    if (first_failed && nhosts > 1)
+        (void)LC_PRINT_LINE(STDERR, "Error: ", execs ? "the command" : "logs", " did not end with 0 on ", failed_on,
+                            cut ? "..." : "");
+    lc_kernel_exit(first_failed);
+}
+
 void cmd_fleet(int argc, char **argv, char **envp) {
     const char *file = NULL;
+    if (argc >= 1 && (streq(argv[0], "exec") || streq(argv[0], "logs"))) {
+        fleet_env = envp;
+        fleet_run(streq(argv[0], "exec"), argc, argv);
+    }
     bool lists = argc >= 1 && streq(argv[0], "ls"), json = false;
     bool known = argc >= 1 && (streq(argv[0], "plan") || streq(argv[0], "apply") || lists);
     for (int i = 1; i < argc && known; i++) {
@@ -2220,7 +2504,8 @@ void cmd_fleet(int argc, char **argv, char **envp) {
     }
     if (!known || !file)
         die("Usage: lightbox fleet plan <file> [--prune] [--prune-images] | fleet apply <file> [--prune] [--prune-images] [--remake]"
-            " | fleet ls <file> [--json]");
+            " | fleet ls <file> [--json]"
+            " | fleet exec <file> <box> ... | fleet logs <file> <box> ...");
     fleet_applies = streq(argv[0], "apply");
     fleet_read(file);
     fleet_env = envp;

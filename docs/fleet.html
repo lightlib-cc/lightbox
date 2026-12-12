@@ -285,6 +285,31 @@ Error: web2: ssh: connect to host 192.168.1.22 port 22: Connection refused
 - **`--json`** prints an array with an object for each host: `host`, `target`, `listed`, and `boxes`, each with `name`, `status`, `ip`, `of`, `file` and `why`, and `null` where the text has `-`.
 - **What a host says is not trusted:** a name, a state or an address that is not one lightbox would give is refused with the host's answer, and no control character of a host's reaches the terminal.
 
+## fleet exec and fleet logs {#exec}
+
+```text{.synopsis}
+lightbox fleet exec <file> <box> [--host <name>] [--user <name|uid[:gid]>] [--env KEY=VALUE]... [--workdir <dir>] [--timeout <duration>] [--] <cmd> [args...]
+lightbox fleet logs <file> <box> [--host <name>] [--since <time>] [--timestamps] [-f]
+```
+
+Since 0.14, `exec` runs a command in a box on each host that the file puts it on, one host after the other, or on the one that `--host` names, as [`exec`](commands.html#exec) runs it there; `logs` prints the box's [log](commands.html#logs) from each. Each line of what they print has the host's name in front:
+
+```console
+$ lightbox fleet exec fleet.conf app -- cat /etc/hostname
+web1: app
+web2: app
+$ lightbox fleet logs fleet.conf app --host web2 --since 10m
+web2: listening on :8080
+```
+
+- **No terminal, and nothing on standard input.** A command that asks something gets an end of file. For a shell in a box, use `ssh` and the host's lightbox by hand: `ssh -t deploy@web1.lan sudo lightbox exec app`.
+- **What a box prints is not trusted.** Printable ASCII, tabs and UTF-8 text are shown as they are; any other byte is `\xNN`, so nothing that a box writes reaches your terminal as a control sequence. A line longer than 8192 bytes is cut there, and says so. Output that is not text, an archive for one, does not come through as it was: use `ssh` by hand for it.
+- **Each `exec` is in the host's audit log,** as every `exec` is, with `fleet` for its `via` ([The audit log](commands.html#audit-log)). The host needs lightbox 0.14 or later for `fleet exec`, and any version for `fleet logs`.
+- **The exit status** is the command's, or that of `logs`, where there is one host. With more, it is 0 when it was 0 on each, and otherwise the first that was not, with a line that names each host where it was not. A host that is not reached is said, and the others go on; ssh's own failure is 255, so a command's own 255 reads as one.
+- **`logs -f`** follows one host's log, which `--host` names.
+- **Its words go through the host's shell,** as every word of `fleet` does: one with a quote, a backslash, `!` or a character that is not ASCII is refused. Put more than that in a script in the box.
+- **Interrupting it** ends `ssh`, and not the command on the host: with no terminal there, the command runs on until it writes again or ends. Give a long command `--timeout`.
+
 ## Images {#images}
 
 `image` names what a box is made of, and `fleet apply` puts it on each host of the box that does not have it. On the host it becomes a base, as [`base import`](commands.html#base) makes one, and the box is made of that.
