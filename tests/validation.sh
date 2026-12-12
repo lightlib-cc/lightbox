@@ -165,6 +165,52 @@ assert [v["key"] for v in c["env"]] == ["A", "B", "C"] and c["env"][1]["sha256"]
     return $bad
 }
 
+# create --proxy-login (ROADMAP N.8): the login of a file that is its
+# owner's alone, read once and kept in base64 in the box's .proxy-login, which
+# is root's alone too; the .conf says proxy_login=1 and no more, and inspect
+# no more than that. Refused before anything is made, with no word of what
+# the file holds: without --net proxy, a path that is not absolute, a file
+# that others may read, one that is not there, and one that holds no login.
+t_create_proxy_login() {
+    local bad=0 msg
+    printf 'alice:s3cret word\n' > "$W/login" && chmod 600 "$W/login" || return 1
+    lb create p 10.0.0.2 --net proxy:3128 --proxy-login "$W/login" || return 1
+    [ "$(cat "$C/p/.proxy-login")" = "$(printf 'alice:s3cret word' | base64 -w 0)" ] || { echo "the login is not kept"; bad=1; }
+    [ "$(stat -c %a "$C/p/.proxy-login")" = 600 ] || { echo ".proxy-login has the mode $(stat -c %a "$C/p/.proxy-login")"; bad=1; }
+    grep -qx 'proxy_login=1' "$C/p/.conf" || { cat "$C/p/.conf"; echo "the .conf does not say it"; bad=1; }
+    ! grep -rqa 's3cret\|YWxpY2U6' "$C/p/.conf" "$C/p/rootfs" || { echo "the login is in the .conf or in the box's files"; bad=1; }
+    lb inspect p | grep -qx 'proxy_login: 1' || { lb inspect p; echo "inspect does not say it"; bad=1; }
+    ! { lb inspect p; lb inspect p --json; } | grep -q 's3cret\|YWxpY2U6' || { echo "inspect says the login"; bad=1; }
+    lb inspect p --json | python3 -I -c 'import json, sys; assert json.load(sys.stdin)[0]["proxy_login"] is True' ||
+        { echo "inspect --json does not say it"; bad=1; }
+    lb create q 10.0.0.3 --net proxy:3128 >/dev/null && lb inspect q | grep -qx 'proxy_login: 0' || { echo "none is not said"; bad=1; }
+    expect() { # what create says, its options
+        local want=$1
+        shift
+        msg=$(lb create r 10.0.0.4 "$@" 2>&1) && { echo "taken: $*"; bad=1; }
+        [ "$msg" = "$want" ] || { echo "$*: $msg"; bad=1; }
+        ! printf '%s' "$msg" | grep -q 's3cret\|alice' || { echo "what the file holds is said: $msg"; bad=1; }
+    }
+    expect 'Error: --proxy-login is for a box of --net proxy, whose relay puts the login on what it sends' \
+        --proxy-login "$W/login"
+    expect 'Error: --proxy-login is for a box of --net proxy, whose relay puts the login on what it sends' \
+        --net nat --proxy-login "$W/login"
+    expect 'Error: --proxy-login takes the absolute path of the file of the login: login' --net proxy:3128 --proxy-login login
+    chmod 640 "$W/login"
+    expect "Error: --proxy-login: $W/login: may be read or written by others than its owner: chmod 600 it" \
+        --net proxy:3128 --proxy-login "$W/login"
+    expect "Error: --proxy-login: $W/none: cannot open the file" --net proxy:3128 --proxy-login "$W/none"
+    printf 'alice\n' > "$W/login" && chmod 600 "$W/login"
+    expect "Error: --proxy-login: $W/login: a login is <user>:<password>, the user not empty" \
+        --net proxy:3128 --proxy-login "$W/login"
+    [ ! -e "$C/r" ] || { echo "a refused --proxy-login made a box"; bad=1; }
+    # a .conf that says it without --net proxy is not one create makes
+    sed -i 's/^net=.*/net=none/' "$C/q/.conf" && printf 'proxy_login=1\n' >> "$C/q/.conf"
+    msg=$(lb inspect q 2>&1) && { echo "taken: proxy_login=1 with net=none"; bad=1; }
+    case $msg in *'has proxy_login=1 with a net that is not proxy'*) ;; *) echo "$msg"; bad=1 ;; esac
+    return $bad
+}
+
 t_create_copies_base() {
     lb create web 10.0.0.2 || return 1
     [ -f "$C/web/rootfs/bin/placeholder" ] && [ -f "$C/web/rootfs/etc/passwd" ]
@@ -2779,6 +2825,7 @@ t_storage_is_private() {
 
 check 'create stores the options it was given'              t_create_stores_options
 check "create --env keeps a box's variables, which inspect names and never shows" t_create_env
+check "create --proxy-login keeps a login where the box has none of it, and inspect says it has one" t_create_proxy_login
 check 'create copies the base rootfs'                       t_create_copies_base
 check 'create refuses a name that exists'                   t_create_refuses_existing_name
 check 'create refuses malformed names'                      t_create_refuses_bad_names
@@ -4110,7 +4157,7 @@ sudo lightbox base ls --json" ] || { cat "$F/sudo"; echo "sudo was asked for mor
 # Every option create --help names is a key of a box without its dashes, held
 # to what create takes, and so are ip and host; nothing else is.
 t_fleet_options() {
-    local bad=0 opt kind value count=0 said
+    local bad=0 opt kind value count=0 said with=''
     fleet_hosts web1
     while read -r opt kind; do
         count=$((count + 1))
@@ -4135,12 +4182,14 @@ t_fleet_options() {
                 --publish) value=8080:80 ;;
                 --profile) value=agent ;;
                 --env) value=A=1 ;;
+                --proxy-login) value=/etc/lightbox/a.login; with='net = proxy:3128\n' ;;
                 *) echo "$opt: the case has no value for it"; bad=1; continue ;;
             esac
         fi
-        printf '[host web1]\n[box a]\nhost = web1\n%s = %s\n' "${opt#--}" "$value" > "$F/file"
+        printf "[host web1]\\n[box a]\\nhost = web1\\n$with%s = %s\\n" "${opt#--}" "$value" > "$F/file"
         plan > "$F/out" 2>&1 && planned web1 create a '' || { cat "$F/out"; echo "${opt#--} = $value is not taken"; bad=1; }
-        printf '[host web1]\n[box a]\nhost = web1\n%s = ,\n' "${opt#--}" > "$F/file"
+        printf "[host web1]\\n[box a]\\nhost = web1\\n$with%s = ,\\n" "${opt#--}" > "$F/file"
+        with=
         said=$(plan 2>&1) && case $opt in --rootfs) ;; *) echo "${opt#--} = , is taken"; bad=1 ;; esac
     done <<EOF
 $(lb create --help | awk '{ for (i = 1; i <= 2; i++) if ($i ~ /^--/ && (i == 1 || $1 == "-p,")) { v = $(i + 1); print $i, ((v ~ /^[<\[]/ || v ~ /\|/) ? "value" : "flag") } }')
@@ -4463,6 +4512,29 @@ t_fleet_env() {
 
 # A box of --net proxy:<address>:<port> in a fleet's file (ROADMAP N.7): the
 # plan holds its proxy's address to the host's, as it holds its port.
+# --proxy-login (ROADMAP N.8): a host says whether a box has a login at its
+# proxy and never the login, so the file's proxy-login, a file on the host,
+# is held to that alone; a login that is there and not in the file, or the
+# other way round, is a remake.
+t_fleet_proxy_login() {
+    local bad=0
+    fleet_hosts up
+    printf 'bob:hunter2\n' > "$F/login" && chmod 600 "$F/login" || return 1
+    on up create a --copy --restart always --net proxy:3128 --proxy-login "$F/login" >/dev/null || return 1
+    printf '[host up]\n[box a]\nhost = up\ncopy = true\nnet = proxy:3128\nproxy-login = %s\n' "$F/login" > "$F/file"
+    plan > "$F/out" 2>&1; planned up start a 'it is stopped' || { cat "$F/out"; bad=1; }
+    printf '[host up]\n[box a]\nhost = up\ncopy = true\nnet = proxy:3128\n' > "$F/file"
+    plan > "$F/out" 2>&1; planned up remake a 'proxy-login true -> false' || { cat "$F/out"; bad=1; }
+    on up create b --copy --restart always --net proxy:3128 >/dev/null || return 1
+    printf '[host up]\n[box b]\nhost = up\ncopy = true\nnet = proxy:3128\nproxy-login = /etc/lightbox/b.login\n' > "$F/file"
+    plan > "$F/out" 2>&1; planned up remake b 'proxy-login false -> true' || { cat "$F/out"; bad=1; }
+    ! grep -rq 'hunter2\|Ym9iOmh1bnRlcjI' "$F/out" "$F"/words.* || { echo "the login went over ssh, or was said"; bad=1; }
+    printf '[host up]\n[box b]\nhost = up\nproxy-login = /etc/lightbox/b.login\n' > "$F/file"
+    if plan > "$F/out" 2>&1; then echo "proxy-login without --net proxy was taken"; bad=1; fi
+    grep -q 'proxy-login is for a box of --net proxy' "$F/out" || { cat "$F/out"; echo "not refused as create refuses it"; bad=1; }
+    return $bad
+}
+
 t_fleet_proxy_address() {
     local bad=0
     fleet_hosts up
@@ -5259,6 +5331,7 @@ check "fleet ls lists each host's boxes with what the file says of each, and cha
 check "fleet exec and logs run in a box on its hosts, each line with its host and nothing of the box's a control" t_fleet_exec
 check "a box's variables are held to the file by their hashes, and logged by their names" t_fleet_env
 check "a box's proxy on another machine is held to the file by its address and its port" t_fleet_proxy_address
+check "a box's login at its proxy is held to the file by whether it has one, and never sent" t_fleet_proxy_login
 check 'a host not reached under sudo says that ssh was root'"'"'s, once and with whoever ran sudo' t_fleet_sudo
 check 'inspect says the base and the name servers of a box, which fleet plan compares' t_fleet_base_and_dns
 check 'fleet apply does what the plan says, in an order that takes no box down early, and it is in the audit log' t_fleet_apply

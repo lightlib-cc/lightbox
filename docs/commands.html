@@ -136,6 +136,7 @@ A container with `--net none` has no address, and `create` says `created (no net
 | `--link <name>` | | Allow traffic between this container and another. Repeatable, up to 8 ([Networking](networking.html#links)) |
 | `--dns <address>` | the host's | A name server for the container. Repeatable, up to 3 ([Networking](networking.html#dns)) |
 | `-p`, `--publish [<address>:]<host port>:<box port>` | none | A TCP port of the host's that reaches the container's port: on `127.0.0.1` unless an address is given, which this host alone reaches, and on every address with `0.0.0.0`. Repeatable, up to 16 ([Networking](networking.html#ports)) |
+| `--proxy-login <file>` | none | With `--net proxy`, since 0.14: a relay of the container's own puts the login of the file, `<user>:<password>`, on what the container sends its proxy, and the container never holds it. The file is its owner's alone, and read once ([Networking](networking.html#net-proxy-login)) |
 | `--profile agent` | none | The agent profile: `--userns`, the allow-list, an overlay, and `--net none` unless `--net outside` or `--net proxy:<port>` is given, with the limits and the lifetime of the `agent_*` settings. As root. It refuses `--privileged`, `--link`, `--net nat`, `--seccomp deny`, `--copy`, `-p` and `--ipv6` ([Agent boxes](agents.html#profile)) |
 
 The defaults of `--mem`, `--pids`, `--cpu` and `--oom-score` are the `default_*` settings of `lightbox.conf`, and that of `--log-size` is its `log_size` ([Configuration](configuration.html#settings)).
@@ -178,7 +179,7 @@ lightbox create agent --profile agent --net proxy:3128 \
   --env HTTPS_PROXY=http://agent1:secret@10.0.0.1:3128 --env HTTP_PROXY=http://agent1:secret@10.0.0.1:3128
 ```
 
-- **The box has the value.** Every program in it can read it, so a password in it is the box's: what runs there can use it elsewhere too.
+- **The box has the value.** Every program in it can read it, so a password in it is the box's: what runs there can use it elsewhere too. A proxy's login that the box is not to have is [`--proxy-login`](networking.html#net-proxy-login)'s.
 - **The host keeps it** in the box's `.conf`, which root alone reads, and nowhere else. `inspect` names each variable and never shows its value, and its JSON gives the SHA-256 of each `KEY=VALUE` in its place. The audit log has `create --env` of `fleet apply` by its names alone, as it has `exec --env`.
 - **A word on the command line** shows in `ps` to every user of the host for as long as `create` runs.
 
@@ -208,6 +209,8 @@ Each of these ends `create` before anything is made:
 | `--net none` with an address or a `--link` | `Error: a container with --net none has no address:` or `has no network for --link` |
 | `--net proxy:<port>` with `--link` or `--dns` | `Error: a container with --net proxy reaches its proxy and nothing else: no --link`, or `has its proxy look up names: no --dns` |
 | `--link` to a container of `--net proxy` | `Error: --link names a container of --net proxy, which reaches its proxy and nothing else:` and its name |
+| `--proxy-login` without `--net proxy`, or with a path that is not absolute | `Error: --proxy-login is for a box of --net proxy, whose relay puts the login on what it sends`, or `Error: --proxy-login takes the absolute path of the file of the login:` and the path |
+| A `--proxy-login` file that others may read or write, that is not there, or that holds no login | `Error: --proxy-login:`, its path and why, such as `may be read or written by others than its owner: chmod 600 it`, and never what it holds |
 | `--net outside` or `proxy` with `firewall = false` | An error that says the mode needs lightbox's firewall rules |
 | `--userns` with no free range of ids | `Error: no range of host ids for the container's user namespace:`, why, and the line to add to `/etc/subuid` and `/etc/subgid` |
 | `--userns` where the kernel or the filesystem has no idmapped mounts | An error that says which; nothing falls back to a copy that is chowned |
@@ -496,7 +499,7 @@ The command is found as a shell finds it: a name without a slash is looked for i
 | `HOME` | The home directory of the user the command runs as, from the container's `/etc/passwd`; `/root` for uid 0 and `/` for any other uid that has no account there |
 | `USER`, `LOGNAME` | The name of that user; neither is set for a uid that has no account |
 | `TERM` | The `TERM` that `exec` was run with, when it is a plain name of up to 64 letters, digits, `-`, `_`, `.` and `+`; `xterm` otherwise |
-| `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, and the same in lower case | In a container with `--net proxy:<port>` or `proxy:<address>:<port>`: where its proxy is ([Networking](networking.html#net-proxy)) |
+| `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, and the same in lower case | In a container with `--net proxy:<port>` or `proxy:<address>:<port>`: where its proxy is ([Networking](networking.html#net-proxy)), or with `--proxy-login` where its relay is, `http://127.0.0.1:<port>` |
 | Whatever the box's `create --env` set | As given, since 0.14 |
 | Whatever `--env` sets | As given |
 
@@ -628,6 +631,7 @@ readonly: 1
 gpu: 0
 seccomp: allow
 net: outside
+proxy_login: 0
 ipv6: 0
 ip6: -
 ttl: -
@@ -660,6 +664,7 @@ link: -
 | `privileged`, `readonly`, `seccomp` | Its sandbox; `seccomp` is `-` for a privileged container, which has no filter |
 | `gpu` | Whether it was created with `--gpu` |
 | `net`, `link` | What it may reach, and a line for each container it is linked to |
+| `proxy_login` | Whether its relay puts a login on what it sends its proxy, of `--proxy-login`, since 0.14; never the login |
 | `ipv6`, `ip6` | Whether it was created with `--ipv6`, and its IPv6 address of `subnet6` |
 | `ttl`, `profile`, `workdir` | Its lifetime, `agent` for a box of the profile, and the directory its commands run in |
 | `dns` | A line for each name server that `--net outside` lets it ask, since 0.13 |
@@ -859,7 +864,7 @@ An array with an object for each container:
 An array with one object, with the keys of `inspect`'s lines in their order. What has no value is `null`, a flag is `true` or `false`, and `pid`, `uid_start`, `gid_start` and `oom_score` are numbers. `volumes`, `devices` and `ports` are arrays of objects, and `dns` and `links` arrays of strings:
 
 ```json
-[{"name":"api","state":"stopped","running":false,"ip":"10.0.0.3","host_interface":"vb-e74fc019056a","dir":"/var/lib/lightbox/containers/api","rootfs":"/var/lib/lightbox/containers/api/rootfs","config_path":"/var/lib/lightbox/containers/api/.conf","ip_path":"/var/lib/lightbox/containers/api/.ip","log_path":"/var/lib/lightbox/containers/api/console.log","audit_path":"/var/lib/lightbox/audit.log","pid_path":"/run/lightbox/api/pid","pid_start_path":"/run/lightbox/api/pid_start","state_path":"/run/lightbox/api/state","pid":null,"pid_starttime":null,"mem":"256M","swap":"0","pids":"128","cpu":"1","io":null,"storage":"overlay","base":"3f9a1c0b7d2e","base_copied":null,"base_source":"/var/lib/lightbox/rootfs","userns":false,"uid_start":null,"gid_start":null,"oom_score":500,"privileged":false,"readonly":false,"gpu":false,"seccomp":"allow","net":"nat","ipv6":false,"ip6":null,"ttl":"8h","restart":"no","log_size":"16M","id":"6eab8c372107f175","profile":null,"workdir":null,"dns":[],"volumes":[{"src":"/srv/www","dst":"/var/www","ro":true}],"devices":[],"ports":[{"address":"127.0.0.1","host_port":8080,"box_port":80}],"links":["db"]}]
+[{"name":"api","state":"stopped","running":false,"ip":"10.0.0.3","host_interface":"vb-e74fc019056a","dir":"/var/lib/lightbox/containers/api","rootfs":"/var/lib/lightbox/containers/api/rootfs","config_path":"/var/lib/lightbox/containers/api/.conf","ip_path":"/var/lib/lightbox/containers/api/.ip","log_path":"/var/lib/lightbox/containers/api/console.log","audit_path":"/var/lib/lightbox/audit.log","pid_path":"/run/lightbox/api/pid","pid_start_path":"/run/lightbox/api/pid_start","state_path":"/run/lightbox/api/state","pid":null,"pid_starttime":null,"mem":"256M","swap":"0","pids":"128","cpu":"1","io":null,"storage":"overlay","base":"3f9a1c0b7d2e","base_copied":null,"base_source":"/var/lib/lightbox/rootfs","userns":false,"uid_start":null,"gid_start":null,"oom_score":500,"privileged":false,"readonly":false,"gpu":false,"seccomp":"allow","net":"nat","proxy_login":false,"ipv6":false,"ip6":null,"ttl":"8h","restart":"no","log_size":"16M","id":"6eab8c372107f175","profile":null,"workdir":null,"dns":[],"volumes":[{"src":"/srv/www","dst":"/var/www","ro":true}],"devices":[],"ports":[{"address":"127.0.0.1","host_port":8080,"box_port":80}],"links":["db"]}]
 ```
 
 The limits are strings, as they were given: `"512M"`, `"max"`, `"0.5"`. A configuration that cannot be used gives no JSON, and an error.

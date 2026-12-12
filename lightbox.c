@@ -1357,7 +1357,7 @@ static const char *make_resolv(container_config *cfg, char dns[MAX_DNS][16], int
 static const char *const create_value_options[] = {
     "--mem", "--swap", "--pids", "--cpu", "--io-max", "--vol", "--rootfs", "--base", "--seccomp", "--net",
     "--oom-score", "--ttl", "--link", "--dns", "--profile", "--workspace", "--device", "-p", "--publish",
-    "--restart", "--log-size", "--env", "-e",
+    "--restart", "--log-size", "--env", "-e", "--proxy-login",
 };
 static const char *const create_flag_options[] = { "--userns", "--read-only", "--copy", "--privileged", "--gpu", "--ipv6" };
 
@@ -1723,6 +1723,14 @@ void create_request_take(create_request *r, int argc, char **argv, int *i) {
             key[len] = '\0';
             die_about("Error: --env: ", wrong, key);
         }
+    } else if (streq(opt, "--proxy-login")) {
+        /* the file is create's to read, on the host the box is for
+         * (ROADMAP N.8): a fleet's file names one on each host */
+        const char *value = option_value(argc, argv, i);
+        if (value[0] != '/')
+            die2("Error: --proxy-login takes the absolute path of the file of the login: ", value);
+        r->proxy_login = value;
+        cfg->proxy_login = true;
     } else if (streq(opt, "--link")) {
         const char *value = option_value(argc, argv, i);
         if (cfg->nlinks >= MAX_LINKS) die("Error: too many links");
@@ -1756,6 +1764,10 @@ void create_request_settle(create_request *r) {
         if (r->ndns > 0)
             die("Error: a container with --net proxy has its proxy look up names: no --dns");
     }
+    /* --proxy-login (ROADMAP N.8): what its relay puts on what it sends its
+     * proxy */
+    if (cfg->proxy_login && cfg->net != NET_PROXY)
+        die("Error: --proxy-login is for a box of --net proxy, whose relay puts the login on what it sends");
     /* --ipv6 (ROADMAP N.3): with nat and outside */
     if (cfg->ipv6) {
         if (cfg->net == NET_NONE)
@@ -1819,6 +1831,14 @@ static void cmd_create(int argc, char **argv) {
         agent_limits(cfg);
     if (given.workspace && !lc_file_is_directory(given.workspace).value)
         die2("Error: --workspace takes a directory that is there: ", given.workspace);
+    /* --proxy-login (ROADMAP N.8): the login, read once, here, and kept in
+     * .proxy-login, where start alone reads it */
+    static char login[PROXY_LOGIN_B64 + 1];
+    if (given.proxy_login) {
+        const char *why = proxy_login_read(given.proxy_login, login);
+        if (why)
+            die_about("Error: --proxy-login: ", why, given.proxy_login);
+    }
     /* each device as the host has it now, which start looks at again
      * (ROADMAP G.1): never one that gives the host away, and to a box of
      * --profile agent a GPU's compute nodes alone */
@@ -2124,6 +2144,23 @@ static void cmd_create(int argc, char **argv) {
     if (write_text(resolv_path, resolv, MODE_PRIVATE_FILE, LC_FILE_WRITE_ATOMIC).error) {
         create_err = "failed to keep what the container's resolv.conf says";
         goto fail_create;
+    }
+
+    /* the login of --proxy-login, before the .conf that says it has one */
+    if (cfg->proxy_login) {
+        char login_path[MAX_PATH];
+        static char line[PROXY_LOGIN_B64 + 2];
+        container_login_path(login_path, name);
+        bool cut = false;
+        size_t at = str_append(line, 0, login, sizeof(line), &cut);
+        (void)str_append(line, at, "\n", sizeof(line), &cut);
+        bool failed = cut || write_text(login_path, line, MODE_PRIVATE_FILE, LC_FILE_WRITE_ATOMIC).error;
+        secret_wipe(line, sizeof(line));
+        secret_wipe(login, sizeof(login));
+        if (failed) {
+            create_err = "failed to keep the login of --proxy-login";
+            goto fail_create;
+        }
     }
 
     /* write config, with the id the audit log knows the box by */
@@ -2477,7 +2514,9 @@ static int proxy_environment(const container_config *config, uint32_t gateway,
     char url[32] = "http://", address[IPV4_TEXT_MAX], port[8];
     bool cut = false;
     format_ipv4(address, gateway);
-    if (config->proxy_addr[0])          /* proxy:<address>:<port> (ROADMAP N.7) */
+    if (config->proxy_login)            /* its relay, on its loopback (ROADMAP N.8) */
+        cut = !str_copy(address, "127.0.0.1", sizeof(address));
+    else if (config->proxy_addr[0])     /* proxy:<address>:<port> (ROADMAP N.7) */
         cut = !str_copy(address, config->proxy_addr, sizeof(address));
     fmt_int(port, config->proxy_port);
     size_t pos = str_append(url, 7, address, sizeof(url), &cut);
@@ -6034,6 +6073,74 @@ static const char *relay_start(const char *name, int pid, const container_config
 }
 
 /*
+ * The relay of the box's login at its proxy (lightbox_relay.c, ROADMAP N.8):
+ * forked as the relay of the ports is, into its cgroup. In the box's network
+ * namespace it listens on the box's loopback, on the proxy's port, as root,
+ * before anything of the box's has run, and is then confined, as that relay
+ * is. The login is read here, once the box's init is there: init is a copy
+ * of start, and never held it, nor does exec, whose process goes into the
+ * box. start's copy is written over once the relay has its own. NULL once it
+ * is confined, or why not.
+ */
+static const char *login_relay_start(const char *name, int pid, const container_config *config, uint32_t gateway) {
+    char cg[MAX_PATH], relay_cg[MAX_PATH], path[MAX_PATH];
+    static char login[PROXY_LOGIN_B64 + 3];
+    int32_t ready[2] = { -1, -1 };
+    const char *failed = NULL;
+    int netns = -1;
+    uint32_t to = gateway;
+    container_login_path(path, name);
+    int got = read_file(path, login, sizeof(login));
+    if (got > 0 && login[got - 1] == '\n')
+        login[--got] = '\0';
+    if (got <= 0 || got > PROXY_LOGIN_B64 || !proxy_login_b64_ok(login))
+        failed = "the container's .proxy-login does not hold the login of --proxy-login";
+    else if (config->proxy_addr[0] && !parse_ipv4(config->proxy_addr, &to))
+        failed = "the address of the container's proxy cannot be read";
+    else if (!cgroup_path(cg, name) || lc_path_join(relay_cg, sizeof(relay_cg), cg, RELAY_CGROUP).error)
+        failed = "the path of the cgroup of the box's relay is too long";
+    else if (!relay_cgroup_made(relay_cg))
+        failed = "cannot make the cgroup of the relay of the box's login";
+    else if ((netns = open_target_path(pid, "/ns/net")) < 0)
+        failed = "cannot open the box's network namespace for the relay of its login";
+    else if (lc_kernel_create_pipe(ready, O_CLOEXEC) < 0)
+        failed = "cannot make the pipe of the relay of the box's login";
+    lc_sysret relay = failed ? -1 : lc_kernel_fork();
+    if (relay == 0) {
+        (void)lc_kernel_create_session();
+        lc_sysret null = lc_kernel_open_file("/dev/null", O_RDWR, 0);
+        for (int32_t i = 0; null >= 0 && i < 3; i++)
+            (void)lc_kernel_duplicate_fd((int32_t)null, i, 0);
+        if (cgroup_enter(relay_cg) < 0)
+            lc_kernel_exit(1);
+        int32_t keep[2] = { netns, ready[1] };
+        close_all_but(keep, 2);
+        /* the box's network, for the socket it listens on and every one it
+         * makes */
+        if (lc_kernel_setns(netns, CLONE_NEWNET) < 0)
+            lc_kernel_exit(1);
+        lc_kernel_close_file(netns);
+        lc_sysret listener = relay_listen(LC_INADDR_LOOPBACK, (uint16_t)config->proxy_port);
+        if (listener < 0)
+            lc_kernel_exit(1);
+        proxy_relay_run((int32_t)listener, to, (uint16_t)config->proxy_port, login, ready[1]);
+    }
+    secret_wipe(login, sizeof(login));
+    if (relay < 0 && !failed)
+        failed = "cannot fork the relay of the box's login";
+    if (netns >= 0)
+        lc_kernel_close_file(netns);
+    if (ready[1] >= 0)
+        lc_kernel_close_file(ready[1]);
+    char said = 0;
+    if (!failed && (!readable_within(ready[0], RELAY_READY_MS) || lc_kernel_read_bytes(ready[0], &said, 1) != 1 || said != 'R'))
+        failed = "the relay of the box's login could not be confined";
+    if (ready[0] >= 0)
+        lc_kernel_close_file(ready[0]);
+    return failed;
+}
+
+/*
  * End the wait of a monitor that is to start the box again (ROADMAP M.2), for
  * a command that takes the box over, with its lock held: the monitor is sent
  * SIGTERM, through a pidfd opened before its start time is looked at, and
@@ -6712,6 +6819,10 @@ static void start_one(const char *name, int hook_wait) {
     /* and its ports' relay, before the hook, so that what the hook starts is
      * reached as soon as it listens */
     if (config.nports > 0 && (start_err = relay_start(name, child_pid, &config, port_fds)) != NULL)
+        goto fail_start;
+    /* and the relay of its login at its proxy, for the hook too (ROADMAP N.8) */
+    if (config.net == NET_PROXY && config.proxy_login &&
+        (start_err = login_relay_start(name, child_pid, &config, net.gateway)) != NULL)
         goto fail_start;
 
     /* Second byte: init runs the hook, and says how it ended. */
@@ -8772,7 +8883,10 @@ static const struct { const char *name; const char *text; const char *more; } co
         "                                -p, --ipv6 and --copy\n"
         "         --workspace <dir>      The directory at /workspace, where every exec runs\n"
         "         --env <KEY=VALUE>      A variable for its hook and every exec, whose own --env wins\n"
-        "                                (repeatable, up to 32; run's --env is its command's)\n" },
+        "                                (repeatable, up to 32; run's --env is its command's)\n"
+        "         --proxy-login <file>   With --net proxy: a relay of its own puts the login of the file,\n"
+        "                                <user>:<password>, on what it sends its proxy, and the box\n"
+        "                                never has it; the file is its owner's alone, and read once\n" },
     { "start",
         "  start  <name>... [-t <seconds>]  Start stopped containers, one after the other\n"
         "         -t <seconds>            How long to wait for /init.sh (default: 30, 0: do not wait)\n", NULL },

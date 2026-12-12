@@ -212,6 +212,15 @@
  *   unit relay                                relay_run between two listeners of loopback's, the
  *                                             second standing for the box's port: a line for each
  *                                             thing it was seen to do, as t_relay lists them
+ *   unit proxyhead <file>|-                   proxy_head_read of the bytes of the file, with the
+ *                                             login dXNlcjpwYXNz: "more"; "refused <status>:
+ *                                             <why>"; or "tunnel <head>" or "request <head> body
+ *                                             <n>", and on the next line what the proxy is sent
+ *   unit proxylogin <file>                    proxy_login_read: "login <base64>", or "refused:
+ *                                             <why>" with status 1
+ *   unit proxyrelay                           proxy_relay_run between a listener of loopback's
+ *                                             and one that stands for the proxy: a line for each
+ *                                             thing it was seen to do, as t_proxy_relay lists them
  *   unit monitor-cgroup <record> <dir>        the same with <dir> as the monitor's cgroup: what
  *                                             init_spawn_monitored said, and how the monitor
  *                                             ended, its status or "not the command's child"
@@ -864,6 +873,268 @@ static int unit_relay(void) {
     if (lc_kernel_wait_for_child((int32_t)pid, &status, 0) == pid)
         put((status & 0x7f) == SIGKILL ? "ended by SIGKILL, and by nothing before it\n"
                                        : (status & 0x7f) == LC_SIGSYS ? "ended by its filter\n" : "ended otherwise\n");
+    return 0;
+}
+
+/* ─── The relay of a box's login at its proxy (ROADMAP N.8) ─────────────── */
+
+#define UNIT_LOGIN "dXNlcjpwYXNz"      /* user:pass */
+
+static int unit_proxyhead(const char *path) {
+    /* no more than the relay reads before it has the end of a head */
+    static uint8_t in[PROXY_HEAD_MAX], out[PROXY_OUT_MAX];
+    lc_sysret fd = streq(path, "-") ? 0 : lc_kernel_open_file(path, O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0)
+        die2("unit: cannot open ", path);
+    size_t len = 0;
+    for (lc_sysret n = 1; n > 0 && len < sizeof(in); ) {
+        n = lc_kernel_read_bytes((int32_t)fd, in + len, sizeof(in) - len);
+        if (n < 0)
+            die2("unit: cannot read ", path);
+        len += (size_t)n;
+    }
+    proxy_head h = proxy_head_read(in, (uint32_t)len, UNIT_LOGIN, out);
+    char a[24], b[24];
+    switch (h.kind) {
+        case PROXY_MORE:
+            put("more\n");
+            return 0;
+        case PROXY_REFUSED:
+            fmt_int(a, h.status);
+            put("refused ");
+            put(a);
+            put_line(": ", h.why);
+            return 0;
+        case PROXY_TUNNEL:
+        case PROXY_REQUEST:
+            fmt_int(a, (int)h.head);
+            fmt_int(b, (int)h.body);
+            put(h.kind == PROXY_TUNNEL ? "tunnel " : "request ");
+            put(a);
+            if (h.kind == PROXY_REQUEST) {
+                put(" body ");
+                put(b);
+            }
+            put("\n");
+            lc_print_string(STDOUT, (const char *)out, h.out);
+            return 0;
+    }
+    return 1;
+}
+
+static int unit_proxylogin(const char *path) {
+    char b64[PROXY_LOGIN_B64 + 1];
+    const char *why = proxy_login_read(path, b64);
+    if (why) {
+        put_line("refused: ", why);
+        return 1;
+    }
+    put_line("login ", b64);
+    return proxy_login_b64_ok(b64) ? 0 : 1;
+}
+
+/* What fd sends until it is quiet for quiet_ms, or ends, up to max bytes:
+ * how many, with *ended where it ended. */
+static size_t unit_gather(int32_t fd, char *buf, size_t max, int quiet_ms, bool *ended) {
+    size_t got = 0;
+    *ended = false;
+    while (got < max) {
+        lc_pollfd one = { .fd = fd, .events = POLLIN, .revents = 0 };
+        lc_timespec limit = { .seconds = quiet_ms / 1000, .nanoseconds = (int64_t)(quiet_ms % 1000) * 1000000 };
+        if (lc_kernel_ppoll(&one, 1, &limit, NULL, 0) != 1)
+            break;
+        lc_sysret n = lc_kernel_read_bytes(fd, buf + got, max - got);
+        if (n <= 0) {
+            *ended = true;
+            break;
+        }
+        got += (size_t)n;
+    }
+    return got;
+}
+
+static bool unit_same(const char *got, size_t len, const char *want) {
+    size_t n = lc_string_length(want);
+    return len == n && lc_bytes_compare(got, want, n) == 0;
+}
+
+/* What came, said where it is not what was looked for */
+static void unit_said(const char *what, const char *got, size_t len) {
+    put(what);
+    put(": [");
+    for (size_t i = 0; i < len; i++) {
+        char c = got[i];
+        if (c == '\r')
+            put("\\r");
+        else if (c == '\n')
+            put("\\n");
+        else
+            lc_print_char(STDOUT, c);
+    }
+    put("]\n");
+}
+
+/* A connection the stand-in proxy takes, or -1 when none comes within ms */
+static int32_t unit_proxy_take(int32_t listener, int ms) {
+    lc_pollfd one = { .fd = listener, .events = POLLIN, .revents = 0 };
+    lc_timespec limit = { .seconds = ms / 1000, .nanoseconds = (int64_t)(ms % 1000) * 1000000 };
+    if (lc_kernel_ppoll(&one, 1, &limit, NULL, 0) != 1)
+        return -1;
+    lc_result accepted = lc_socket_accept_flags(listener, NULL, NULL, 0);
+    return accepted.error ? -1 : (int32_t)accepted.value;
+}
+
+static int unit_proxyrelay(void) {
+    lc_sysret proxy = relay_listen(LC_INADDR_LOOPBACK, 0);
+    lc_sysret front = relay_listen(LC_INADDR_LOOPBACK, 0);
+    int32_t ready[2];
+    if (proxy < 0 || front < 0 || lc_kernel_create_pipe(ready, O_CLOEXEC) < 0)
+        die("unit: cannot listen on loopback");
+    int proxy_port = relay_port_of((int32_t)proxy), front_port = relay_port_of((int32_t)front);
+    lc_sysret pid = lc_kernel_fork();
+    if (pid == 0) {
+        lc_kernel_close_file(ready[0]);
+        lc_kernel_close_file((int32_t)proxy);
+        int32_t keep[2] = { (int32_t)front, ready[1] };
+        close_all_but(keep, 2);
+        static char login[] = UNIT_LOGIN;
+        proxy_relay_run((int32_t)front, LC_INADDR_LOOPBACK, (uint16_t)proxy_port, login, ready[1]);
+    }
+    lc_kernel_close_file(ready[1]);
+    lc_kernel_close_file((int32_t)front);
+    char byte = 0;
+    if (pid < 0 || !unit_ready(ready[0], POLLIN) || lc_kernel_read_bytes(ready[0], &byte, 1) != 1 || byte != 'R') {
+        put("the relay did not say it was ready\n");
+        return 1;
+    }
+    put("ready\n");
+    char seccomp[16], nnp[16];
+    unit_status_field((int)pid, "Seccomp", seccomp, sizeof(seccomp));
+    unit_status_field((int)pid, "NoNewPrivs", nnp, sizeof(nnp));
+    put("seccomp ");
+    put(seccomp);
+    put(", no_new_privs ");
+    put(nnp);
+    put("\n");
+    static char buf[65536];
+    bool ended;
+    size_t n;
+
+    /* a request with a body, the box's own login and a second request after
+     * it: the proxy has the head with the relay's login, the body, and no
+     * more */
+    int32_t client = unit_connect(front_port);
+    static const char asked[] = "GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n"
+                                "Proxy-Authorization: Basic Ym94OmJveA==\r\nConnection: keep-alive\r\n"
+                                "Content-Length: 4\r\n\r\nbodyGET http://smuggled.test/ HTTP/1.1\r\n\r\n";
+    int32_t server = client >= 0 && lc_kernel_write_bytes(client, asked, sizeof(asked) - 1) == (lc_sysret)(sizeof(asked) - 1)
+                     ? unit_proxy_take((int32_t)proxy, 5000) : -1;
+    n = server >= 0 ? unit_gather(server, buf, sizeof(buf), 500, &ended) : 0;
+    if (unit_same(buf, n, "GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\nContent-Length: 4\r\n"
+                          "Proxy-Authorization: Basic " UNIT_LOGIN "\r\nConnection: close\r\n\r\nbody"))
+        put("a request: its head with the relay's login, its body, and nothing after it\n");
+    else
+        unit_said("the proxy had", buf, n);
+    static const char answer[] = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    if (server >= 0 && lc_kernel_write_bytes(server, answer, sizeof(answer) - 1) == (lc_sysret)(sizeof(answer) - 1))
+        lc_kernel_close_file(server);
+    n = client >= 0 ? unit_gather(client, buf, sizeof(buf), 2000, &ended) : 0;
+    if (unit_same(buf, n, answer) && ended)
+        put("its answer came back, and its end\n");
+    else
+        unit_said("the box had", buf, n);
+    if (client >= 0)
+        lc_kernel_close_file(client);
+
+    /* a CONNECT, and what the box sent after it, which waits for the 200 */
+    client = unit_connect(front_port);
+    static const char tunnel[] = "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\nhello";
+    server = client >= 0 && lc_kernel_write_bytes(client, tunnel, sizeof(tunnel) - 1) == (lc_sysret)(sizeof(tunnel) - 1)
+             ? unit_proxy_take((int32_t)proxy, 5000) : -1;
+    n = server >= 0 ? unit_gather(server, buf, sizeof(buf), 500, &ended) : 0;
+    if (unit_same(buf, n, "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n"
+                          "Proxy-Authorization: Basic " UNIT_LOGIN "\r\n\r\n"))
+        put("a CONNECT: its head with the relay's login, and nothing of the box's before the proxy answered\n");
+    else
+        unit_said("the proxy had", buf, n);
+    static const char open[] = "HTTP/1.1 200 Connection established\r\n\r\n";
+    if (server >= 0 && lc_kernel_write_bytes(server, open, sizeof(open) - 1) == (lc_sysret)(sizeof(open) - 1)) {
+        n = unit_gather(server, buf, sizeof(buf), 500, &ended);
+        if (unit_same(buf, n, "hello"))
+            put("then what the box had sent came through\n");
+        else
+            unit_said("the proxy had", buf, n);
+        (void)lc_kernel_write_bytes(server, "world", 5);
+        (void)lc_socket_shutdown(server, LC_SHUT_WRITE);
+    }
+    n = client >= 0 ? unit_gather(client, buf, sizeof(buf), 2000, &ended) : 0;
+    if (unit_same(buf, n, "HTTP/1.1 200 Connection established\r\n\r\nworld") && ended)
+        put("and the proxy's answer and bytes came back, and its end\n");
+    else
+        unit_said("the box had", buf, n);
+    if (client >= 0)
+        lc_kernel_close_file(client);
+    if (server >= 0)
+        lc_kernel_close_file(server);
+
+    /* a CONNECT the proxy refuses, on a connection it keeps: the bytes the
+     * box sent after it never come */
+    client = unit_connect(front_port);
+    static const char refused[] = "CONNECT example.test:25 HTTP/1.1\r\n\r\nGET http://smuggled.test/ HTTP/1.1\r\n\r\n";
+    server = client >= 0 && lc_kernel_write_bytes(client, refused, sizeof(refused) - 1) == (lc_sysret)(sizeof(refused) - 1)
+             ? unit_proxy_take((int32_t)proxy, 5000) : -1;
+    n = server >= 0 ? unit_gather(server, buf, sizeof(buf), 300, &ended) : 0;
+    static const char no[] = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
+    if (server >= 0 && lc_kernel_write_bytes(server, no, sizeof(no) - 1) == (lc_sysret)(sizeof(no) - 1)) {
+        size_t more = unit_gather(server, buf + n, sizeof(buf) - n, 500, &ended);
+        if (more == 0 && unit_same(buf, n, "CONNECT example.test:25 HTTP/1.1\r\nProxy-Authorization: Basic " UNIT_LOGIN "\r\n\r\n"))
+            put("a refused CONNECT: what the box sent after it never came\n");
+        else
+            unit_said("the proxy had", buf, n + more);
+    }
+    n = client >= 0 ? unit_gather(client, buf, sizeof(buf), 500, &ended) : 0;
+    if (unit_same(buf, n, no))
+        put("and the refusal came back\n");
+    else
+        unit_said("the box had", buf, n);
+    if (client >= 0)
+        lc_kernel_close_file(client);
+    n = server >= 0 ? unit_gather(server, buf, sizeof(buf), 2000, &ended) : 0;
+    if (n == 0 && ended)
+        put("the box's end closed it\n");
+    if (server >= 0)
+        lc_kernel_close_file(server);
+
+    /* what the relay refuses itself, with no connection to the proxy */
+    static const char *const own[] = { "TRACE http://example.test/ HTTP/1.1\r\n\r\n",
+                                       "GET http://example.test/ HTTP/1.1\nHost: example.test\n\n",
+                                       "POST http://example.test/ HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n" };
+    static const char *const status[] = { "HTTP/1.1 405 ", "HTTP/1.1 400 ", "HTTP/1.1 501 " };
+    for (size_t i = 0; i < 3; i++) {
+        client = unit_connect(front_port);
+        size_t len = lc_string_length(own[i]);
+        n = client >= 0 && lc_kernel_write_bytes(client, own[i], len) == (lc_sysret)len
+            ? unit_gather(client, buf, sizeof(buf), 2000, &ended) : 0;
+        int32_t none = unit_proxy_take((int32_t)proxy, 300);
+        if (none < 0 && ended && n > 13 && lc_bytes_compare(buf, status[i], 13) == 0) {
+            put("refused by the relay, with ");
+            lc_print_string(STDOUT, status[i] + 9, 3);
+            put(", and the proxy asked nothing\n");
+        } else {
+            unit_said("the box had", buf, n);
+        }
+        if (none >= 0)
+            lc_kernel_close_file(none);
+        if (client >= 0)
+            lc_kernel_close_file(client);
+    }
+
+    /* the relay still runs, and ends by this kill alone */
+    (void)lc_kernel_send_signal((int32_t)pid, SIGKILL);
+    int32_t wstatus = 0;
+    if (lc_kernel_wait_for_child((int32_t)pid, &wstatus, 0) == pid)
+        put((wstatus & 0x7f) == SIGKILL ? "ended by SIGKILL, and by nothing before it\n"
+                                        : (wstatus & 0x7f) == LC_SIGSYS ? "ended by its filter\n" : "ended otherwise\n");
     return 0;
 }
 
@@ -2276,6 +2547,12 @@ int main(int argc, char **argv, char **envp) {
     }
     if (argc == 2 && streq(argv[1], "relay"))
         return unit_relay();
+    if (argc == 3 && streq(argv[1], "proxyhead"))
+        return unit_proxyhead(argv[2]);
+    if (argc == 3 && streq(argv[1], "proxylogin"))
+        return unit_proxylogin(argv[2]);
+    if (argc == 2 && streq(argv[1], "proxyrelay"))
+        return unit_proxyrelay();
     if (argc == 4 && streq(argv[1], "monitor-cgroup")) {
         /* a cgroup the monitor cannot go into: start is told, and no init is cloned */
         struct init_link link = INIT_LINK_NONE;

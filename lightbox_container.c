@@ -26,6 +26,8 @@
  *   vol=/src:/dst[:ro]      once for each volume, in the order they are mounted
  *   link=name               once for each link
  *   env=KEY=VALUE           once for each variable of create's --env, in its order
+ *   proxy_login=1           only with --proxy-login, and net=proxy: its relay adds
+ *                           the login that .proxy-login holds, never this file
  */
 
 #include "lightbox.h"
@@ -891,6 +893,7 @@ enum {
     KEY_GID_START = 1 << 11, KEY_SECCOMP = 1 << 12, KEY_NET = 1 << 13, KEY_DNS = 1 << 14,
     KEY_TTL = 1 << 15, KEY_ID = 1 << 16, KEY_PROFILE = 1 << 17, KEY_WORKDIR = 1 << 18, KEY_GPU = 1 << 19,
     KEY_RESTART = 1 << 20, KEY_LOG_SIZE = 1 << 21, KEY_IPV6 = 1 << 22, KEY_COPIED = 1 << 23,
+    KEY_PROXY_LOGIN = 1 << 24,
 };
 
 static unsigned key_bit(const char *key) {
@@ -902,7 +905,7 @@ static unsigned key_bit(const char *key) {
         { "dns", KEY_DNS }, { "ttl", KEY_TTL }, { "id", KEY_ID },
         { "profile", KEY_PROFILE }, { "workdir", KEY_WORKDIR }, { "gpu", KEY_GPU },
         { "restart", KEY_RESTART }, { "log_size", KEY_LOG_SIZE }, { "ipv6", KEY_IPV6 },
-        { "copied", KEY_COPIED },
+        { "copied", KEY_COPIED }, { "proxy_login", KEY_PROXY_LOGIN },
     };
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
         if (streq(key, keys[i].name))
@@ -1046,6 +1049,8 @@ static const char *config_line(container_config *config, char *line, unsigned *s
             return parse_flag(value, &config->gpu) ? NULL : "gpu is not 0 or 1";
         case KEY_IPV6:
             return parse_flag(value, &config->ipv6) ? NULL : "ipv6 is not 0 or 1";
+        case KEY_PROXY_LOGIN:
+            return parse_flag(value, &config->proxy_login) ? NULL : "proxy_login is not 0 or 1";
         case KEY_BASE:
             return base_id_ok(value) && str_copy(config->base, value, sizeof(config->base))
                    ? NULL : "base is not the id of a base snapshot";
@@ -1133,6 +1138,10 @@ const char *container_config_parse(char *text, const char *path, container_confi
      * alone, and IPv6 would take it past them (ROADMAP N.3) */
     if (config->ipv6 && (config->net == NET_NONE || config->net == NET_PROXY))
         return config_problem(path, 0, "has ipv6=1 with a net of none or proxy, which have no IPv6", NULL);
+    /* as create refuses it: a login is put on what a box sends its proxy
+     * (ROADMAP N.8) */
+    if (config->proxy_login && config->net != NET_PROXY)
+        return config_problem(path, 0, "has proxy_login=1 with a net that is not proxy", NULL);
 
     const char *unusable = container_config_fill_defaults(config);
     if (unusable)
@@ -1208,7 +1217,7 @@ static bool same_config(const container_config *a, const container_config *b) {
         a->restart != b->restart || a->restart_tries != b->restart_tries || !streq(a->log_size, b->log_size) ||
         a->profile != b->profile || !streq(a->workdir, b->workdir) || a->gpu != b->gpu ||
         a->nvols != b->nvols || a->ndevs != b->ndevs || a->nports != b->nports || a->nlinks != b->nlinks ||
-        a->nenv != b->nenv)
+        a->nenv != b->nenv || a->proxy_login != b->proxy_login)
         return false;
     for (int i = 0; i < a->nenv; i++) {
         if (!streq(a->env[i], b->env[i]))
@@ -1256,6 +1265,7 @@ const char *container_config_save(const char *name, const container_config *conf
     if (config->read_only)  put_line(&out, "readonly", "1");
     if (config->gpu)        put_line(&out, "gpu", "1");
     if (config->ipv6)       put_line(&out, "ipv6", "1");
+    if (config->proxy_login) put_line(&out, "proxy_login", "1");
     /* without the line, the deny-list: what create --seccomp deny makes, and
      * what every container had before 0.8 */
     if (config->seccomp_allow) put_line(&out, "seccomp", "allow");

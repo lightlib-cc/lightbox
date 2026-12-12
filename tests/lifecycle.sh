@@ -4128,6 +4128,128 @@ net_proxy_far() { # prefix, starter...
 }
 t_net_proxy_far() { net_proxy_far x start; }
 
+# A proxy that wants a login, in the place of one, on every address of the
+# host, on port PROXY_PORT: for each connection it writes to its record the
+# request line's method and target and each Proxy-Authorization it was
+# sent, and answers "seen"; a CONNECT it answers with 200, and then with
+# what came through it.
+login_proxy() { # record
+    command -v python3 >/dev/null 2>&1 || return 1
+    cat > "$T/login_proxy.py" <<'PYTHON'
+import socket, sys, threading
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("0.0.0.0", int(sys.argv[1])))
+s.listen(16)
+def one(c):
+    c.settimeout(3)
+    try:
+        head = b""
+        while b"\r\n\r\n" not in head and len(head) < 65536:
+            more = c.recv(4096)
+            if not more:
+                break
+            head += more
+        top, _, rest = head.partition(b"\r\n\r\n")
+        lines = top.split(b"\r\n")
+        said = [l.split(b":", 1)[1].strip() for l in lines[1:] if l.lower().startswith(b"proxy-authorization:")]
+        words = lines[0].split(b" ")
+        with open(sys.argv[2], "ab") as f:
+            f.write(words[0] + b" " + words[1] + b" | " + b",".join(said) + b"\n")
+        if words[0] == b"CONNECT":
+            c.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            while len(rest) < 5:
+                more = c.recv(4096)
+                if not more:
+                    break
+                rest += more
+            c.sendall(b"tunnel: " + rest + b"\n")
+        else:
+            c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nseen\n")
+    except (OSError, IndexError):
+        pass
+    c.close()
+while True:
+    c, _ = s.accept()
+    threading.Thread(target=one, args=(c,), daemon=True).start()
+PYTHON
+    python3 -I "$T/login_proxy.py" "$PROXY_PORT" "$1" >/dev/null 2>&1 &
+    echo $!
+}
+
+# --proxy-login (ROADMAP N.8): two boxes of --net proxy, each with a login of
+# its own, reach a proxy that wants one through the relay on their loopback,
+# which their variables name, the hook's and exec's. The proxy sees each
+# box's own login, once, in the place of the one a box sent; a CONNECT goes
+# with it, and what the box sent after it comes through; TRACE is the
+# relay's to refuse, and never reaches the proxy. Nothing of the login is in
+# a box's files, the hook's environment or what its /proc shows, and a reset
+# keeps it.
+t_proxy_login() {
+    local rc=0 proxy a b
+    need_nc || return 77
+    command -v python3 >/dev/null 2>&1 || { echo "no python3 for the proxy that wants a login"; return 77; }
+    OVERLAY=1
+    printf 'alice:pa ss:1\n' > "$T/alice.login" && printf 'bob:hunter2' > "$T/bob.login" &&
+        chmod 600 "$T/alice.login" "$T/bob.login" || return 1
+    a="Basic $(printf 'alice:pa ss:1' | base64 -w 0)"
+    b="Basic $(printf 'bob:hunter2' | base64 -w 0)"
+    box pla --net "proxy:$PROXY_PORT" --proxy-login "$T/alice.login" &&
+        box plb --net "proxy:$PROXY_PORT" --proxy-login "$T/bob.login" || return 1
+    hook pla <<'EOF'
+env > /hook.env
+EOF
+    : > "$T/proxied"
+    proxy=$(login_proxy "$T/proxied") || return 1
+    start pla && start plb && proxy_login_checks "$a" "$b" || rc=1
+    kill "$proxy" 2>/dev/null
+    port_free() { ! ss -ltn | grep -q ":$PROXY_PORT "; }
+    wait_until 5 port_free || { echo "the proxy on port $PROXY_PORT is still there"; rc=1; }
+    [ "$rc" = 0 ] && lb stop pla >/dev/null && lb stop plb >/dev/null && nothing_left pla && nothing_left plb
+}
+proxy_login_checks() { # the login of pla, of plb
+    local said try v url="http://127.0.0.1:$PROXY_PORT"
+    asked() { sh_in "$1" "printf '$2' | $KIT nc -w 3 127.0.0.1 $PROXY_PORT"; }    # name, what it sends
+    for try in 1 2 3 4 5; do
+        said=$(asked pla 'GET http://example.test/a HTTP/1.1\r\nHost: example.test\r\nProxy-Authorization: Basic Ym94OmJveA==\r\n\r\n')
+        printf '%s\n' "$said" | grep -q '^seen' && break
+        [ "$try" = 5 ] && { echo "pla had no answer through its relay: $said"; return 1; }
+        sleep 0.3
+    done
+    said=$(asked plb 'GET http://example.test/b HTTP/1.1\r\nHost: example.test\r\n\r\n')
+    printf '%s\n' "$said" | grep -q '^seen' || { echo "plb had no answer through its relay: $said"; return 1; }
+    said=$(asked pla 'CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\nhello')
+    printf '%s\n' "$said" | grep -q '^tunnel: hello' || { echo "the CONNECT of pla: $said"; return 1; }
+    said=$(asked pla 'TRACE http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n')
+    printf '%s\n' "$said" | grep -q '^HTTP/1.1 405 ' || { echo "TRACE was not refused: $said"; return 1; }
+    said=$(cat "$T/proxied")
+    printf 'the proxy saw:\n%s\n' "$said"
+    printf '%s\n' "$said" | grep -qxF "GET http://example.test/a | $1" &&
+        printf '%s\n' "$said" | grep -qxF "GET http://example.test/b | $2" &&
+        printf '%s\n' "$said" | grep -qxF "CONNECT example.test:443 | $1" &&
+        ! printf '%s\n' "$said" | grep -q 'TRACE\|Ym94OmJveA==\|,' ||
+        { echo "the proxy did not see each box's own login, and that alone"; return 1; }
+    for v in "HTTP_PROXY=$url" "HTTPS_PROXY=$url" "http_proxy=$url" "https_proxy=$url"; do
+        sh_in pla env | grep -qxF "$v" || { echo "exec has no $v"; return 1; }
+        sh_in pla 'cat /hook.env' | grep -qxF "$v" || { echo "the hook had no $v"; return 1; }
+    done
+    # nothing of it in the box
+    ! grep -rqaF -e 'pa ss:1' -e "${1#Basic }" --exclude=.proxy-login "$C/pla" ||
+        { echo "the login is in the box's files, or in its log"; return 1; }
+    said=$(sh_in pla 'cat /proc/[0-9]*/environ /proc/[0-9]*/cmdline /hook.env 2>/dev/null' | tr '\0' '\n')
+    ! printf '%s\n' "$said" | grep -qF -e 'pa ss:1' -e "${1#Basic }" || { echo "the login is in what the box sees"; return 1; }
+    # a reset keeps it
+    : > "$T/proxied"
+    lb stop pla >/dev/null && lb reset pla >/dev/null && start pla || return 1
+    for try in 1 2 3 4 5; do
+        said=$(asked pla 'GET http://example.test/c HTTP/1.1\r\nHost: example.test\r\n\r\n')
+        printf '%s\n' "$said" | grep -q '^seen' && break
+        [ "$try" = 5 ] && { echo "pla had no answer after a reset: $said"; return 1; }
+        sleep 0.3
+    done
+    grep -qxF "GET http://example.test/c | $1" "$T/proxied" || { cat "$T/proxied"; echo "a reset took the login"; return 1; }
+}
+
 # contrib/proxy/squid.conf (ROADMAP 8.6), as it is but for where it listens,
 # the subnet it serves and where its list of domains is: from a container of
 # --net proxy, through the variables exec gives it, a name on the list is
@@ -6342,6 +6464,7 @@ if [ "$MODE" = inside ]; then
     check 'a container of --net none has loopback and nothing else'      t_net_none
     check 'a container of --net proxy reaches its proxy and nothing else, and has its variables' t_net_proxy
     check 'a container of --net proxy:<address>:<port> reaches that proxy, through the host, and nothing else' t_net_proxy_far
+    check "a box's own login is put on what it sends its proxy, by a relay, and the box holds none of it" t_proxy_login
     check 'contrib/proxy: Squid lets on the names of its list and looks up no other' t_proxy_example
     check 'a container of --net nat reaches the bridge address'          t_reaches_gateway
     check 'a container reaches an outside address through address translation' t_reaches_outside

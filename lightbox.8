@@ -293,6 +293,14 @@ Repeatable, up to 32.
 .B inspect
 names it and never shows its value; every program in the box can read it.
 .TP
+.BI \-\-proxy\-login " file"
+With
+.BR "\-\-net proxy" :
+a relay of the box's own puts the login of the file,
+.IR user : password ,
+on what the box sends its proxy, and the box never holds it.
+The file is its owner's alone, and read once.
+.TP
 .B \-\-read\-only
 A root filesystem that cannot be written to.
 .TP

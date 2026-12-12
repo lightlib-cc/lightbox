@@ -38,6 +38,8 @@
 #define PORT_TEXT_MAX    24      /* "255.255.255.255:65535:65535" and its NUL */
 #define MAX_BOX_ENV      32      /* --env of create (ROADMAP N.6) */
 #define BOX_ENV_MAX      1024    /* one KEY=VALUE of it, and its NUL */
+#define PROXY_LOGIN_MAX  256     /* --proxy-login's <user>:<password> (ROADMAP N.8) */
+#define PROXY_LOGIN_B64  344     /* the same in base64, as Basic sends it: 4 for each 3 */
 
 /* What a container may reach (ROADMAP 8.5, 8.6): today's network, the
  * internet and its name servers only, nothing at all, or one port of the
@@ -246,6 +248,8 @@ typedef struct {
     char links[MAX_LINKS][NAME_MAX_LEN + 1];
     int  nenv;                  /* --env of create: KEY=VALUE for the hook and every exec (ROADMAP N.6) */
     char env[MAX_BOX_ENV][BOX_ENV_MAX];
+    bool proxy_login;           /* --proxy-login: a relay of its own puts its login on what it sends
+                                 * its proxy; the login is in .proxy-login, never here (ROADMAP N.8) */
 } container_config;
 
 #define CONTAINER_CONFIG_VERSION 1
@@ -325,6 +329,45 @@ int relay_port_of(int32_t fd);
 [[noreturn]] void relay_run(const int32_t *listeners, const uint16_t *box_ports, int n, int32_t netns, int32_t ready);
 
 /*
+ * The relay of a box's login at its proxy (lightbox_relay.c, ROADMAP N.8).
+ *
+ * proxy_login_read: the login of a file of --proxy-login, a line of
+ * <user>:<password>, into out in base64, as Basic sends it; NULL, or why not,
+ * which never says what the file holds. proxy_login_b64_ok: whether a text is
+ * one that it wrote.
+ *
+ * proxy_head_read: the head of a request the box sent, in[0..len): whether it
+ * is all there, and what the proxy is sent in its place, in out, its
+ * Proxy-Authorization the relay's own, Basic <login>. A head that is not one
+ * whose end and whose body's end the relay and any proxy see alike, or that
+ * would have the login shown back, is refused, with the status to answer.
+ *
+ * proxy_relay_run, in a process of its own that holds nothing else: what
+ * comes to listener goes to to_addr:to_port, once it is confined, which it
+ * says by a byte on ready, with login, which it writes over once it has its
+ * own copy. It ends only with an error.
+ */
+#define PROXY_HEAD_MAX 8192     /* a head the box sends, its empty line's included */
+#define PROXY_AUTH_HEADER "Proxy-Authorization: Basic "
+#define PROXY_OUT_MAX  (PROXY_HEAD_MAX + sizeof(PROXY_AUTH_HEADER "\r\n") - 1 + PROXY_LOGIN_B64 + \
+                        sizeof("Connection: close\r\n") - 1)
+enum proxy_kind { PROXY_MORE, PROXY_REFUSED, PROXY_TUNNEL, PROXY_REQUEST };
+typedef struct {
+    enum proxy_kind kind;
+    uint32_t    head;       /* the bytes of the box's head, to the end of its empty line */
+    uint32_t    out;        /* the bytes of out */
+    uint64_t    body;       /* PROXY_REQUEST: its Content-Length, or 0 */
+    int         status;     /* PROXY_REFUSED: 400, 405, 431 or 501 */
+    const char *why;        /* PROXY_REFUSED: why, for the box */
+} proxy_head;
+[[nodiscard]] const char *proxy_login_read(const char *path, char out[PROXY_LOGIN_B64 + 1]);
+bool proxy_login_b64_ok(const char *text);
+proxy_head proxy_head_read(const uint8_t *in, uint32_t len, const char *login, uint8_t out[PROXY_OUT_MAX]);
+[[noreturn]] void proxy_relay_run(int32_t listener, uint32_t to_addr, uint16_t to_port, char *login, int32_t ready);
+/* Write zeros over a secret, which no compiler leaves out */
+void secret_wipe(void *p, size_t n);
+
+/*
  * create's options as they were given (lightbox.c), before anything is asked
  * of a host: cfg has what they say, with no default of lightbox.conf's and
  * nothing of --profile agent's agent_* settings. The texts are the
@@ -338,6 +381,7 @@ typedef struct {
     const char *rootfs;         /* --rootfs; NULL: lightbox.conf's */
     const char *base_id;        /* --base */
     const char *workspace;
+    const char *proxy_login;    /* --proxy-login: the file of the login, which create reads */
     bool net_given;
     bool agent;                 /* --profile agent */
     bool full_copy;             /* --copy */
@@ -1165,6 +1209,8 @@ void container_firewall_path(char *buf, const char *name);
 /* <run_dir>/<name>/egress: the same, for the rules of --net outside */
 void container_egress_path(char *buf, const char *name);
 void container_conf_path(char *buf, const char *name);
+/* .proxy-login: the login of --proxy-login, which start alone reads (ROADMAP N.8) */
+void container_login_path(char *buf, const char *name);
 void container_creating_path(char *buf, const char *name);
 /* .resolv: what create wrote in its resolv.conf, which reset writes again */
 void container_resolv_path(char *buf, const char *name);

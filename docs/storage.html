@@ -42,6 +42,7 @@ Three settings name the directories: [`lightbox_dir`](configuration.html#conf-li
         ├── .conf                 its configuration
         ├── .ip                   its address
         ├── .resolv               what create wrote in its resolv.conf
+        ├── .proxy-login          with --proxy-login: the login, which start alone reads
         ├── .generation           its line and generation, once exported or imported
         ├── .changed              started or reset since that generation
         ├── .overlay-whole        its own files are all in rootfs/
@@ -83,6 +84,7 @@ The three directories and each container's directory are mode 0700, and lightbox
 | `…/.work/`, `…/.merged/` | Mode 0700, for an overlay only, made by `create` and made anew by `reset`. `.merged/` is empty on the host |
 | `…/.conf` | Mode 0600, written by `create`, `update`, `add-vol` and `rm-vol`. The container's configuration ([Configuration](configuration.html#container-conf)) |
 | `…/.ip`, `…/.resolv` | Mode 0600, written by `create`. The container's address, which one of `--net none` has none of, and the text of its `resolv.conf` |
+| `…/.proxy-login` | Mode 0600, written by `create` with `--proxy-login`, since 0.14: the login in base64, which `start` reads for the container's relay, and nothing else reads ([Networking](networking.html#net-proxy-login)) |
 | `…/.generation` | Mode 0600, written by `export` and `import`: `<line> <number> <token>,…`, the line the container is of, its generation, and the tokens of the last 32 generations ([Images](#images)) |
 | `…/.changed` | An empty mark that a `start` or a `reset` of a container with `.generation` makes, and the next `export` takes away |
 | `…/.overlay-whole` | An empty mark, of an overlay: its own files are all in `rootfs/` ([below](#overlay)). `create`, `import`, `reset` and `import --replace` make it, and the first `start` of a container made before 0.10 does once it has looked |

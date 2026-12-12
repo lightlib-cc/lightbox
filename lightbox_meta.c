@@ -668,6 +668,9 @@ void cmd_inspect(int argc, char **argv) {
         char mode[NET_MODE_TEXT_MAX];
         config_net_text(mode, &config);
         report_text(&r, "net", mode);
+        /* whether its relay puts a login on what it sends its proxy, and
+         * never the login (ROADMAP N.8) */
+        report_flag(&r, "proxy_login", config.proxy_login, "1", "0");
         /* its IPv6 address, made of its IPv4 one where this host has
          * subnet6 (ROADMAP N.3) */
         char ip6[IPV6_TEXT_MAX];

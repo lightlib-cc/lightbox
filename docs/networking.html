@@ -368,7 +368,28 @@ http://192.168.1.20:3128
 - **An address where no machine's proxy is, is refused:** `0.0.0.0/8`, loopback, link-local `169.254.0.0/16`, where the clouds' metadata services are, multicast and what is above it, broadcast among it. So is an address of the boxes' own subnet, the gateway's too, which the bridge takes nothing of a box of `proxy` to: a proxy at the gateway is `proxy:<port>`.
 - **The proxy sees the host's address,** and cannot tell one box of a host from another; with [`ip_masq = false`](configuration.html#conf-ip_masq) it sees the box's own, where the network routes the subnet back to the host.
 - **The host's own firewall** has to let it through, as it does what `nat` and `outside` send out: a `FORWARD` rule or policy of the host's that drops it is the host's to change.
-- **The proxy's login,** where it wants one, is a URL of the box's own variables, `create --env HTTPS_PROXY=http://<name>:<password>@<address>:<port>` ([Its variables](commands.html#create-env)), which every program in the box can read.
+- **The proxy's login,** where it wants one, is `--proxy-login`'s, which the box never holds ([A login at the proxy](#net-proxy-login)); it tells the boxes of a host apart where their address cannot. A URL of the box's own variables, `create --env HTTPS_PROXY=http://<name>:<password>@<address>:<port>` ([Its variables](commands.html#create-env)), does too, and every program in the box can read it.
+
+#### A login at the proxy {#net-proxy-login}
+
+`create --proxy-login <file>`, since 0.14, gives a container of `--net proxy` a login at its proxy that the container never holds. A relay of the container's own takes what it sends the proxy and puts the login on it, as `Proxy-Authorization: Basic`, in the place of any the container sent. The proxy knows each container by its own login, with either form of `--net proxy`:
+
+```console
+# lightbox create agent --net proxy:192.168.1.20:3128 --proxy-login /etc/lightbox/agent.login
+Creating container 'agent'...
+Container 'agent' created (ip=10.0.0.4)
+# lightbox exec agent -- /bin/sh -c 'echo "$HTTPS_PROXY"'
+http://127.0.0.1:3128
+# lightbox inspect agent | grep proxy_login
+proxy_login: 1
+```
+
+- **The file** holds one line, `<user>:<password>`: a user that is not empty, at most 256 bytes, and no control character. Others than its owner may neither read nor write it, as ssh holds a key, so `chmod 600` it. `create` reads it once, as root, and keeps the login in base64, as Basic sends it, in the container's `.proxy-login`, mode 0600, which `start` alone reads ([Storage](storage.html#layout)). No message says what the file holds. A new login is a new container: `rm` and `create`, or [`fleet apply --remake`](fleet.html).
+- **The container has none of it:** not in its files, its variables, its log or its processes. `start` reads it once the container's init is there, as init is a copy of `start`; `exec` never reads it, and `inspect` says `proxy_login: 1` and no more. A `reset` keeps it.
+- **The relay** runs as the relay of `-p` does: in the container's network namespace and the cgroup `lightbox.relay` below the container's, as nobody, with no capability and a seccomp filter of the calls it makes ([Published ports](#ports)). It listens on the container's loopback, on the proxy's port, before anything of the container's runs, and the variables name it there, `http://127.0.0.1:<port>`. That port of the container's loopback is the relay's. Up to 64 connections at once; more wait.
+- **What it reads.** A `CONNECT`, after which it copies bytes and reads none of them: what the container sent after the `CONNECT` waits until the proxy said `2xx` to it, and where the proxy said another thing it is never sent, for the proxy not to read it as a request of its own. Or one plain request on each connection: its head, its body by `Content-Length` alone and not a byte more, and `Connection: close`, as a second request on one connection is where a proxy and what is in front of it can disagree on where a request ends (request smuggling).
+- **What it refuses itself,** with a status and a line that says why, asking the proxy nothing: a line that ends without its CR, or a CR without its LF; a head longer than 8192 bytes; a header's line that is folded onto the one before, or has a space before its colon; a control character; `Transfer-Encoding`; a second `Content-Length`; a body on a `CONNECT`; and `TRACE` and `TRACK`, which a proxy may answer with the request it had, the login in it. The container's own `Proxy-Authorization`, `Connection`, `Proxy-Connection`, `Keep-Alive`, `TE` and `Upgrade` are left out of what the proxy is sent.
+- **What it does not cover.** Basic alone: a proxy that wants Digest, NTLM or Negotiate is not served by it. The relay parses what the container sends, and holds the login: a flaw in it reaches what the container reaches, and that container's own login. The container still reaches the proxy without the relay, as before, and with no login; a rule that let the relay alone through would have to tell it from the container's own `nobody`, which is the same uid where the container has no `--userns`. A plain request's `Upgrade`, a WebSocket over `http://`, goes no further than its own request. A proxy set to send `Proxy-Authorization` on to the servers it reaches would show the login to one that answers with what it was sent.
 
 ### From the host, and from other machines {#net-in}
 

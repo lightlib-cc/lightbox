@@ -887,6 +887,12 @@ static const char *box_read(json_value v, struct box_there *b) {
     if (!member_flag(v, "/readonly", &c->read_only)) return "readonly";
     if (!member_flag(v, "/gpu", &c->gpu)) return "gpu";
     if (!member_flag(v, "/ipv6", &c->ipv6)) return "ipv6";
+    /* since 0.14, whether it has a login at its proxy (ROADMAP N.8): the
+     * login itself is never said, so a new one in the file on the host is
+     * no difference here, and --remake makes the box again with it */
+    json_value login;
+    if (json_at(v, "/proxy_login", &login) == 1 && !member_flag(v, "/proxy_login", &c->proxy_login))
+        return "proxy_login";
     json_value number;
     if (json_at(v, "/oom_score", &number) != 1 || json_kind_of(number) != JSON_NUMBER || number.len >= sizeof(text))
         return "oom_score";
@@ -1199,6 +1205,7 @@ static void box_compare(const struct box_there *there, create_request *wanted, s
     flag_differs(d, "read-only", h->read_only, w->read_only);
     flag_differs(d, "gpu", h->gpu, w->gpu);
     flag_differs(d, "ipv6", h->ipv6, w->ipv6);
+    flag_differs(d, "proxy-login", h->proxy_login, w->proxy_login);
     if (!h->privileged && !w->privileged && h->seccomp_allow != w->seccomp_allow)
         differs(d, "seccomp", h->seccomp_allow ? "allow" : "deny", w->seccomp_allow ? "allow" : "deny", false);
     if (h->net != w->net ||
