@@ -14,6 +14,7 @@ These pages document lightbox for someone who uses it. Each is a [Luccet](https:
 | `networking.html` | The bridge, addresses, `--net`, links, name servers, the firewall with either backend, and a proxy |
 | `security.html` | The sandbox piece by piece, user namespaces, and the threat model |
 | `agents.html` | The agent profile and how to run an agent's session in a box |
+| `fleet.html` | `lightbox fleet`: what a host needs, the file, `plan` and `apply`, images, and what the account on a host can do |
 | `internals.html` | The processes behind each command, states, locks, the source tree and the test suites |
 | `troubleshooting.html` | `doctor` and each of its checks, what a reboot and a firewall's reload take, what to do about each state, the messages a user meets, and what is left behind |
 | `lightbox-docs.js` | The pages' add-on: their vocabulary (callouts, `member`, `::toc`, `::site-nav`), the navigation, the Copy button of every fence, and the release the pages describe |
@@ -58,7 +59,7 @@ No test reads these pages, as none reads `README.md`: they are kept in step with
 
 - **The voice of the README.** Plain sentences that say what lightbox does and what the reader has to do. No sales talk, and nothing about how the text came to be.
 - **True to the binary.** Every option, default, limit, message and file name is taken from the source or from a run of the binary, and output shown in a page is real output. A number that a measurement gave, such as a start time, names the release and the host it was measured on.
-- **Words.** A *container* everywhere; a *box* for a container of the agent profile and for what `run` makes, as the binary's own messages have it. A *base* is the root filesystem a container is made from, and a *snapshot* lightbox's own copy of one. British spelling.
+- **Words.** A *container* everywhere; a *box* for a container of the agent profile, for what `run` makes and for a container of a fleet's file, as the binary's own messages have it. A *base* is the root filesystem a container is made from, and a *snapshot* lightbox's own copy of one. British spelling.
 - **Code spans** for everything that is typed or printed: commands, options, values, paths, settings, system calls. A placeholder is in angle brackets inside the span, as `--mem <limit>`.
 - **Commands** are written `lightbox …`, as installed, and run as root unless the text says otherwise. An example that only works with `sudo`, because it names a directory of the user's, has it.
 - **Prompts.** In a `console` example `#` is a root shell, and `$` an ordinary user's, with `sudo` where the command needs it. Every command there begins with one of the two and a space, and no line of output does, as the Copy button takes the lines that do for the commands.

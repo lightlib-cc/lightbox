@@ -620,7 +620,7 @@ static int write_dir(struct out *o, int32_t dirfd) {
     return rc;
 }
 
-static int write_archive(tar_writer *w, int32_t dirfd, const char *name, const char *as) {
+static int write_archive(tar_writer *w, int32_t dirfd, const char *const *names_of, const char *const *as, size_t count) {
     static const uint8_t end[2 * TAR_BLOCK];
     struct out o;
     lc_bytes_fill(&o, 0, sizeof(o));
@@ -639,7 +639,11 @@ static int write_archive(tar_writer *w, int32_t dirfd, const char *name, const c
         o.buffer = buffer.value;
         o.xattr_names = names.value;
         o.xattr_value = value.value;
-        rc = name ? write_entry_as(&o, dirfd, name, as) : write_dir(&o, dirfd);
+        rc = names_of ? 0 : write_dir(&o, dirfd);
+        for (size_t i = 0; names_of && i < count && rc == 0; i++) {
+            o.len = 0;
+            rc = write_entry_as(&o, dirfd, names_of[i], as[i]);
+        }
         if (rc == 0)
             rc = emit(&o, end, sizeof(end));
     }
@@ -657,11 +661,15 @@ static int write_archive(tar_writer *w, int32_t dirfd, const char *name, const c
 }
 
 int tar_write_tree(tar_writer *w, int32_t dirfd) {
-    return write_archive(w, dirfd, NULL, NULL);
+    return write_archive(w, dirfd, NULL, NULL, 0);
 }
 
 int tar_write_one(tar_writer *w, int32_t dirfd, const char *name, const char *as) {
-    return write_archive(w, dirfd, name, as);
+    return write_archive(w, dirfd, &name, &as, 1);
+}
+
+int tar_write_names(tar_writer *w, int32_t dirfd, const char *const *names, size_t count) {
+    return write_archive(w, dirfd, names, names, count);
 }
 
 /* ─── The reader (ROADMAP I.3) ──────────────────────────────────────────── */

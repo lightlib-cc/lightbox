@@ -10,7 +10,7 @@ static void print_padded(const char *s, int width) {
  * byte outside printable ASCII written as \u00XX. The values lightbox prints
  * are ASCII by construction; escaping the rest keeps the output valid JSON
  * whatever a damaged file holds. */
-static void json_string(const char *s) {
+void json_string(const char *s) {
     static const char hex[] = "0123456789abcdef";
     lc_print_char(STDOUT, '"');
     for (; *s; s++) {
@@ -30,7 +30,7 @@ static void json_string(const char *s) {
 }
 
 /* "key": with the comma that separates it from the member before it */
-static void json_key(const char *key, bool first) {
+void json_key(const char *key, bool first) {
     if (!first) lc_print_char(STDOUT, ',');
     json_string(key);
     lc_print_char(STDOUT, ':');
@@ -399,6 +399,27 @@ static void report_flag(struct report *r, const char *key, bool value, const cha
     print_str(STDOUT, value ? "true" : "false");
 }
 
+/* The name servers it was made to ask: a line each, or an array */
+static void report_name_servers(struct report *r, const char *name) {
+    char dns[MAX_DNS][16];
+    int count = container_name_servers(name, dns);
+    if (!r->json) {
+        if (count <= 0)
+            print_kv("dns", "-");
+        for (int i = 0; i < count; i++)
+            print_kv("dns", dns[i]);
+        return;
+    }
+    json_key("dns", r->first);
+    r->first = false;
+    lc_print_char(STDOUT, '[');
+    for (int i = 0; i < count; i++) {
+        if (i) lc_print_char(STDOUT, ',');
+        json_string(dns[i]);
+    }
+    lc_print_char(STDOUT, ']');
+}
+
 /* The volumes: a line each, "<src>:<dst>[:ro]", or an array of objects. */
 static void report_volumes(struct report *r, const container_config *config) {
     if (!r->json) {
@@ -587,6 +608,9 @@ void cmd_inspect(int argc, char **argv) {
         report_text(&r, "io", config.io[0] ? config.io : NULL);
         report_text(&r, "storage", config.base[0] ? "overlay" : "copy");
         report_text(&r, "base", config.base[0] ? config.base : NULL);
+        report_text(&r, "base_copied", config.copied[0] ? config.copied : NULL);
+        char source[MAX_PATH];
+        report_text(&r, "base_source", base_source_read(config.base, source) ? source : NULL);
         report_flag(&r, "userns", config.userns, "1", "0");
         report_id(&r, "uid_start", config.userns, config.uid_start);
         report_id(&r, "gid_start", config.userns, config.gid_start);
@@ -612,6 +636,7 @@ void cmd_inspect(int argc, char **argv) {
         report_text(&r, "id", config.id[0] ? config.id : NULL);
         report_text(&r, "profile", config.profile == PROFILE_AGENT ? "agent" : NULL);
         report_text(&r, "workdir", config.workdir[0] ? config.workdir : NULL);
+        report_name_servers(&r, name);
         report_volumes(&r, &config);
         report_devices(&r, &config);
         report_ports(&r, &config);

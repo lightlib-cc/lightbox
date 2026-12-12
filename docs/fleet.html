@@ -1,0 +1,381 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Other machines · lightbox</title><meta name="description" content="lightbox fleet: the boxes of several machines in one file, planned and applied over SSH, with their images. What a host needs, every key of the file, what plan and apply do, and what the account on a host can do."><script src="https://cdn.luccet.dev/v2.0.0/luccet.js"></script>
+
+:::use
+https://cdn.luccet.dev/themes/v1.0.0/classic.css
+https://cdn.luccet.dev/themes/v1.0.0/github.css
+https://cdn.luccet.dev/code/v1.0.0/code.js
+lightbox-docs.js
+docs.css
+:::
+
+::site-nav
+
+# Other machines {#top}
+
+{.brief}
+`lightbox fleet` gives other machines the containers that a file names, over SSH. `fleet plan` says what would change on each host, and `fleet apply` does it. This page has what a host needs, every key of the file, what the two commands do and refuse, and what the account on a host can do.
+
+::toc
+
+## Overview {#overview}
+
+A fleet's file names *hosts* and the *boxes* that are to run on them. A box is a container, and its settings are the options of [`create`](commands.html#create).
+
+```text
+your machine                        each host
+lightbox fleet ─── ssh, as you ───▶ sshd ─── the account ───▶ sudo -n lightbox …
+   fleet.conf
+   images/
+```
+
+- **Nothing new listens on a host.** lightbox runs your `ssh`, with your keys, your `known_hosts` and your `~/.ssh/config`, and over it the host's own lightbox, once for each question and each change. There is no agent and no daemon.
+- **The file says what is to be there.** What is there already is left alone, so the same `apply` twice changes nothing the second time.
+- **Nothing is taken without being asked for.** A box that has to be made again, a box that the file does not name and an image that is no longer used each wait for an option of their own: [`--remake`](#remake), [`--prune`](#prune) and [`--prune-images`](#prune-images).
+
+`fleet` is new in 0.13.0. It is not a cluster: no box moves by itself to another host, and nothing looks after the hosts between two runs. What restarts a box on its host is that host's lightbox ([Restarts](commands.html#create-restart)).
+
+## What it needs {#requirements}
+
+{.ref}
+| Where | What |
+|---|---|
+| Your machine | lightbox 0.13.0 or later, and `ssh` in your `PATH`. `fleet` is run as you and not as root, reads no `lightbox.conf`, and needs nothing else of [what a host needs](guide.html#requirements) |
+| A host, for `fleet plan` | lightbox 0.12.0 or later, and an account you reach with `ssh` |
+| A host, for `fleet apply` and for a box with `image` | lightbox 0.13.0 or later |
+| A host, for an image of a registry's | `skopeo` as well |
+
+### The account on a host {#account}
+
+Make an account for this alone, with a key of its own, and let it run lightbox as root without a password. In `/etc/sudoers.d/lightbox`, written with `visudo -f`:
+
+```text
+deploy ALL=(root) NOPASSWD: /usr/bin/lightbox
+```
+
+The path is that of the package; `make install` puts lightbox in `/usr/local/bin`.
+
+:::warning[This account is root on the host]
+A container can have any directory of the host as a volume, so whoever may run lightbox as root is root there. Whoever has the key has the host: keep it as you would keep root's.
+:::
+
+The account needs no terminal and no forwarding, so the key's line in its `~/.ssh/authorized_keys` can begin with `restrict`, which refuses both.
+
+### The first connection {#first-connection}
+
+lightbox asks nothing while it runs: no password, no passphrase, and not whether a host's key is the right one. Before the first `fleet plan`, connect once by hand, compare the fingerprint that `ssh` shows with the host's, and try the two things lightbox does:
+
+```sh
+ssh deploy@web1.lan sudo -n lightbox ls
+```
+
+A key with a passphrase has to be in your `ssh-agent`.
+
+## A first fleet {#first}
+
+Two hosts, one box on both and one on the first alone. `images/app` is an image in a directory beside the file, as [`lightbox export`](commands.html#export) writes one. This is the file, here called `fleet.conf`:
+
+```ini
+[host web1]
+ssh = deploy@web1.lan
+
+[host web2]
+ssh = deploy@web2.lan
+port = 2222
+
+[box app]
+host = web1 web2
+image = images/app
+ip = 10.0.0.20
+mem = 512M
+publish = 0.0.0.0:80:8080
+
+[box cache]
+host = web1
+ip = 10.0.0.21
+read-only = true
+```
+
+`fleet plan` asks every host and changes nothing:
+
+```console
+$ lightbox fleet plan fleet.conf
+web1 (deploy@web1.lan)
+  copy     images/app            not there: 8 KB are sent
+  create   app
+  create   cache
+  other    old                   not in the file, and left as it is
+web2 (deploy@web2.lan)
+  copy     images/app            not there: 8 KB are sent
+  create   app
+Plan: 2 copy, 3 create, 1 other
+```
+
+`fleet apply` prints the same plan, and then each change once it is made:
+
+```text
+web1: copying images/app
+web1: images/app copied, as the base c7ee0bcff996
+web1: app created
+web1: cache created
+web1: app started
+web1: cache started
+web2: copying images/app
+web2: images/app copied, as the base 665a13a797be
+web2: app created
+web2: app started
+Applied: the hosts have the boxes of the file
+```
+
+With `mem = 1G` in the file, the next plan has an `update`, which takes no box down:
+
+```console
+$ lightbox fleet plan fleet.conf
+web1 (deploy@web1.lan)
+  update   app                   mem 512M -> 1G
+  same     cache
+  other    old                   not in the file, and left as it is
+web2 (deploy@web2.lan)
+  update   app                   mem 512M -> 1G
+Plan: 2 update, 1 same, 1 other
+```
+
+## The file {#file}
+
+The file is written as `lightbox.conf` is: `key = value`, one a line, with `#` at the beginning of a line or after a blank for a comment. Its name is yours to choose. Sections divide it, `[host <name>]` and `[box <name>]`, and every setting belongs to the section above it.
+
+The whole file is read and held to what `create` takes before any host is asked. A mistake ends the command with the line it is on:
+
+```text
+Error: --mem takes <number>[K|M|G|T] or max, not: 0512M
+  in fleet.conf, line 7
+  of [box app]
+```
+
+A value with a quote, a backslash, an exclamation mark, or a character that is not ASCII is refused, as the shells of different accounts read those differently. A path with a blank in it is fine, and takes no quotes.
+
+A file has at most 64 hosts, 512 boxes and 64 images, and 256 KB.
+
+### A host {#file-host}
+
+{.ref}
+| Key | Default | What it is |
+|---|---|---|
+| `ssh` | the section's name | `[<user>@]<host>`, as `ssh` takes it: a name, an address, or an alias of your `~/.ssh/config` |
+| `port` | `ssh`'s own | The port of its `sshd` |
+| `sudo` | `true` | Whether lightbox is run there with `sudo -n`. `false` where the account is root by another way; for `ssh = root@<host>` it is `false` by itself |
+| `lightbox` | `lightbox` | The absolute path of lightbox on the host, where it is not in the `PATH` that a command over `ssh` gets |
+
+### A box {#file-box}
+
+{.ref}
+| Key | What it is |
+|---|---|
+| `host` | The hosts it is to run on, by the names of their sections, with blanks between. Every box has it |
+| `ip` | Its address, the same on each of its hosts. Without it, each host gives the lowest that is free, and a box that is made again keeps the one it had |
+| `image` | The image it is made of, [from here or from a registry](#images) |
+| any option of `create` | The option without its dashes, with its value: `mem = 512M` for `--mem 512M`. `true` and `false` for one that takes no value, `read-only = true`. [The options](commands.html#create-options) |
+
+- **What it is made of** is one of `image`, `rootfs` and `base`, the last two as `create` has them. Without any, it is the host's own default base.
+- **Paths are the host's,** in `rootfs`, `vol` and every other option. `image` alone is a path here.
+- **`vol`, `device`, `link`, `dns` and `publish` can be there several times,** a line for each. Any other key twice is an error.
+- **`restart` is `always`** unless the file says otherwise, so that a box that ends by itself is started again. For the host's boot to start it too, [enable `lightbox boot`](guide.html#boot) there.
+- **One name is one box on a host.** Two sections may have the same name where they have no host in common, as for a box whose settings differ from host to host.
+
+## fleet plan {#plan}
+
+```text{.synopsis}
+lightbox fleet plan <file> [--prune] [--prune-images]
+```
+
+Asks each host for its boxes and its images, and prints one line for each: a word, the name, and why. It changes nothing on any host.
+
+{.ref}
+| Word | What it means |
+|---|---|
+| `copy` | An image of the file that the host does not have |
+| `create` | A box that is not there |
+| `start` | A box as the file has it, which does not run |
+| `update` | Only limits that [`update`](commands.html#update) changes are different, and the box keeps running |
+| `remake` | Something else is different, which only a new box can have: [its own files go](#remake) |
+| `same` | Nothing to do |
+| `remove` | With `--prune`, a box that the file does not name |
+| `other` | A box that the file does not name, which stays |
+| `prune` | With `--prune-images`, an image that no box is of any more |
+| `unused` | The same without the option: the image stays |
+| `unknown` | A box whose configuration the host cannot read. The host does not count as planned |
+
+With `--prune` and `--prune-images` the plan is the one that `apply` would follow with them.
+
+**What is compared.** The memory, process and CPU limits, the OOM score, the log's size, the address, the base and the name servers are compared where the file says them, as the host gives them otherwise. Every other setting is compared always: an option that is taken out of the file is a difference. Of a box that is a copy of its base, the base is compared where the host has it on record, as 0.13.0 and later keep it for an image and for `base`; where it has not, `plan` says in a note that it is not compared.
+
+**The exit status** is 0 when every host was planned for whole, whether or not something is to change, and 1 otherwise. A host that does not answer does not keep the others from being planned.
+
+## fleet apply {#apply}
+
+```text{.synopsis}
+lightbox fleet apply <file> [--remake] [--prune] [--prune-images]
+```
+
+Prints the plan, and then does it, one host after the other in the order of the file.
+
+- **Every host has to answer first.** Where one could not be planned for whole, nothing is changed on any.
+- **On a host, in an order that keeps a box up for as long as it can:** the images are copied, the boxes of `--prune` removed, the new boxes created, the limits updated, the boxes of `--remake` made again, what does not run is started, and the images of `--prune-images` go last.
+- **It stops at the first failure,** on the hosts after it too, says what failed and lists what is left to do. What was done stays. Once the cause is gone, the same command goes on from there:
+
+```text
+Error: web1: lightbox create app there failed:
+  web1: Error: base rootfs does not exist: /srv/gone
+Error: fleet apply stops at the first failure. What is left to do:
+  web1: create app
+  web1: start app
+```
+
+- **Each change is in the host's audit log** before it is made, with `fleet` for its `via` ([The audit log](commands.html#audit-log)). One that cannot be recorded is not made.
+
+### Making a box again: --remake {#remake}
+
+Most settings of a container are fixed when it is made, so another image, port or volume needs a new box. The old one is stopped and removed with everything it wrote outside its volumes, and the new one is created at the same address and started.
+
+One changed line in the file can ask for that, so `apply` does it only with `--remake`. Without it, `apply` names the boxes and changes nothing on any host, the other changes of the plan included:
+
+```text
+Error: these boxes would be made again, and what was written in them lost, but for their volumes:
+  web1: app
+  web2: app
+Nothing was changed on any host. With --remake, fleet apply makes them again
+```
+
+Before it takes a box down, `apply` asks the host whether it can make the new one, so that a path that is wrong in the file takes no box down. The box is away from its stop until the new one has started, and `apply` goes from host to host, so that a box on several hosts is away on one at a time.
+
+:::tip[Keep what matters in a volume]
+A box of a fleet that has its data in volumes loses nothing when it is made again: `vol = /srv/app:/data`. The directory is the host's, and stays.
+:::
+
+### Boxes that are not in the file: --prune {#prune}
+
+A box that you take out of the file stays on its hosts, as `other`, and so does one that somebody made there by hand. `--prune` removes both, with the files of their own. It leaves the box of a [`run`](commands.html#run), and one that is being created. Read `fleet plan --prune` before the first `apply --prune` on a host that had containers before.
+
+A host that you take out of the file is not asked any more, and keeps its boxes.
+
+## Images {#images}
+
+`image` names what a box is made of, and `fleet apply` puts it on each host of the box that does not have it. On the host it becomes a base, as [`base import`](commands.html#base) makes one, and the box is made of that.
+
+{.ref}
+| `image =` | What it is |
+|---|---|
+| `images/app` | A directory on your machine that holds an image, as `lightbox export` or `skopeo copy … oci:<dir>` writes one. A relative path begins at the directory of the fleet's file |
+| `docker://<registry>/<name>@sha256:<digest>` | An image of a registry's, by its digest |
+
+- **From your machine** the image is sent through `ssh`, the files it is made of and nothing else that is in the directory. It is sent to each host on its own.
+- **From a registry** the host's own `skopeo` copies it, as the account that `ssh` is for and not as root, with the registry passwords that this account has. Nothing of the image passes through your machine.
+- **A tag is refused,** as `alpine:3.24` is one image today and another next month. `skopeo inspect` gives the digest of a tag:
+
+```sh
+skopeo inspect --format '{{.Digest}}' docker://docker.io/library/alpine:3.24
+```
+
+- **Held to its digest on the host.** The image is read there as every import reads one, before anything of it is unpacked ([What an import trusts](security.html#import)).
+- **Copied once.** A second `apply` copies nothing, and two boxes of one image share it.
+- **Room.** While it is unpacked, an image takes its room on the host twice.
+
+### A new version of an image {#new-image}
+
+Change the path or the digest in the file. The plan then has a `copy` and a `remake`, and the image before it is `unused`:
+
+```console
+$ lightbox fleet plan fleet.conf
+web1 (deploy@web1.lan)
+  copy     images/app-2          not there: 18 KB are sent
+  remake   app                   mem 512M -> 1G; image c7ee0bcff996 -> images/app-2
+  same     cache
+  other    old                   not in the file, and left as it is
+  unused   c7ee0bcff996          an image that was sent, which no box is of
+web2 (deploy@web2.lan)
+  copy     images/app-2          not there: 18 KB are sent
+  remake   app                   mem 512M -> 1G; image 665a13a797be -> images/app-2
+  unused   665a13a797be          an image that was sent, which no box is of
+Plan: 2 copy, 2 remake, 1 same, 1 other, 2 unused
+A box to remake is removed with the files of its own, and created again as the file has it
+fleet apply does that only with --remake
+fleet apply removes an unused image only with --prune-images
+```
+
+The images are copied before a box is touched, so a box is not away while its new image is on the way. Where the host finds that the new image is the one the box has, as of a copy of it under another name, the box stays as it is. To go back, put the old line in the file again and `apply --remake`: as long as the old image is on the host, nothing is copied.
+
+### Images that no box is of: --prune-images {#prune-images}
+
+Each new version leaves the one before it on the host. `--prune-images` removes those, last of all, once the boxes run on what is new:
+
+```text
+web1: the base c7ee0bcff996 removed
+web2: the base 665a13a797be removed
+```
+
+It removes only what `fleet apply` brought there. An image that somebody imported on the host by hand stays, also where `fleet apply` had brought it first, and so does one that a box is a copy of and every snapshot of a base directory. To go back to an image that was removed, `apply` copies it again.
+
+## What is trusted, and what is not {#security}
+
+- **The connection is `ssh`'s.** Every connection is made with `BatchMode=yes` and `StrictHostKeyChecking=yes`, so a host whose key your `known_hosts` does not have is refused and not asked about. Your agent, your display and your ports are not forwarded to a host, whatever your `~/.ssh/config` says.
+- **The file is yours to look after.** Whoever can change it decides what runs on the hosts, at your next `apply`. Read the plan, and keep the file where you keep your code.
+- **A host's shell reads nothing of the file as its own.** Each value reaches the host's lightbox as one word, in quotes where it has a character that means something to a shell, and the characters that shells differ about are refused.
+- **A host's answer is not trusted.** A host that somebody took over can answer what it likes about itself. Its answer is held to a length and read strictly, and a control character in it does not reach your terminal. It changes nothing on your machine, and nothing on another host: what one answers is not used for the next.
+- **The host's log names the account.** A change that `fleet` makes is in the audit log of the host with the account that logged in, as its `loginuid`, and not with who used the key. People who share an account are one there.
+
+## When it does not work {#errors}
+
+:::member
+```text
+Error: web2 was not reached over ssh, as deploy@web2.lan:
+  web2: Host key verification failed.
+```
+Your `known_hosts` has no key for the host, or another one. For a new host, connect [once by hand](#first-connection). For one that you reached before, find out first why its key changed: it was installed again, or something else answers in its place.
+:::
+
+:::member
+```text
+Error: web2 was not reached over ssh, as deploy@web2.lan:
+  web2: deploy@web2.lan: Permission denied (publickey).
+```
+No key that `ssh` offers is one the account takes. A key with a passphrase has to be in your `ssh-agent`, as `fleet` does not ask for it. Try `ssh -o BatchMode=yes deploy@web2.lan true`.
+:::
+
+:::member
+```text
+Error: web2 was not reached over ssh, as deploy@web2.lan:
+  web2: deploy@web2.lan: Permission denied (publickey).
+  Under sudo, ssh ran as root, with root's keys and known_hosts and not those of alice: run lightbox fleet without sudo, as it needs no root on this machine
+```
+`fleet` was run with `sudo`, as the other commands are. `ssh` then runs as root, with root's `~/.ssh`, and a host that does not know root's key refuses it, or one that root's `known_hosts` does not have is refused. Run `fleet` as yourself: it gets root on each host by the account's `sudo -n` there. The line is said once, with the first host that is not reached, and only when `fleet` runs as root under the `sudo` of another user.
+:::
+
+:::member
+```text
+Error: web1: lightbox ls there failed:
+```
+The host answered, and lightbox did not run there. What the host said is on the lines below it. `sudo: a password is required` is an account without its [line of sudoers](#account), or one whose line names another path than the lightbox that is run. Where lightbox is not found, name it with [`lightbox = <path>`](#file-host).
+:::
+
+:::member
+```text
+Error: web1: the lightbox there is older than 0.13.0, and does not put a fleet's changes in its audit log: fleet apply changes nothing there
+```
+Update lightbox on the host. `fleet plan` works with 0.12.0, but for a box with `image`.
+:::
+
+:::member
+```text
+Error: 1 of 2 hosts could not be planned for whole, and nothing was changed on any
+```
+What is wrong with the host is said above it. To go on without that host, take its section out of the file and its name out of the boxes' `host` lines, and run `apply` again; its boxes stay as they are.
+:::
+
+:::member
+```text
+Error: fleet apply stops at the first failure. What is left to do:
+```
+The changes listed below it were not made, or not finished. Where the connection broke in the middle of a change, the message before says that whether it was made is not known. In both cases `fleet plan` asks the hosts again and says what there is to do now.
+:::
+
+{.source}
+Source: `lightbox_fleet.c` for `fleet`, `lightbox.c` for `--check` and `--via fleet`, `lightbox_base.c` and `lightbox_image.c` for the images on a host, and `lightbox_audit.c` for its audit log. The fleet cases of `tests/validation.sh` run both commands against a stand-in for `ssh`, and those of `tests/lifecycle.sh` against real containers.

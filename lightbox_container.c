@@ -744,9 +744,6 @@ int config_remove_volumes_at(container_config *config, const char *dst) {
 
 /* ─── The configuration ─────────────────────────────────────────────────── */
 
-/* an oom_score no file and no option can give: none has been given */
-#define OOM_SCORE_UNSET  (OOM_SCORE_MAX + 1)
-
 void container_config_init(container_config *config) {
     *config = (container_config){0};
     config->version = CONTAINER_CONFIG_VERSION;
@@ -820,7 +817,7 @@ enum {
     KEY_UID_START = 1 << 7, KEY_IO = 1 << 8, KEY_SWAP = 1 << 9, KEY_BASE = 1 << 10,
     KEY_GID_START = 1 << 11, KEY_SECCOMP = 1 << 12, KEY_NET = 1 << 13, KEY_DNS = 1 << 14,
     KEY_TTL = 1 << 15, KEY_ID = 1 << 16, KEY_PROFILE = 1 << 17, KEY_WORKDIR = 1 << 18, KEY_GPU = 1 << 19,
-    KEY_RESTART = 1 << 20, KEY_LOG_SIZE = 1 << 21, KEY_IPV6 = 1 << 22,
+    KEY_RESTART = 1 << 20, KEY_LOG_SIZE = 1 << 21, KEY_IPV6 = 1 << 22, KEY_COPIED = 1 << 23,
 };
 
 static unsigned key_bit(const char *key) {
@@ -832,6 +829,7 @@ static unsigned key_bit(const char *key) {
         { "dns", KEY_DNS }, { "ttl", KEY_TTL }, { "id", KEY_ID },
         { "profile", KEY_PROFILE }, { "workdir", KEY_WORKDIR }, { "gpu", KEY_GPU },
         { "restart", KEY_RESTART }, { "log_size", KEY_LOG_SIZE }, { "ipv6", KEY_IPV6 },
+        { "copied", KEY_COPIED },
     };
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
         if (streq(key, keys[i].name))
@@ -975,6 +973,9 @@ static const char *config_line(container_config *config, char *line, unsigned *s
         case KEY_BASE:
             return base_id_ok(value) && str_copy(config->base, value, sizeof(config->base))
                    ? NULL : "base is not the id of a base snapshot";
+        case KEY_COPIED:
+            return base_id_ok(value) && str_copy(config->copied, value, sizeof(config->copied))
+                   ? NULL : "copied is not the id of a base snapshot";
         case KEY_UID_START:
             /* up to 0.5, a number that meant nothing; checked as a range when userns=1 */
             return parse_u32_text(value, &config->uid_start) ? NULL : "uid_start is not a number";
@@ -1065,6 +1066,12 @@ const char *container_config_parse(char *text, const char *path, container_confi
     return NULL;
 }
 
+bool container_config_exists(const char *name) {
+    char path[MAX_PATH];
+    container_conf_path(path, name);
+    return lc_file_exists(path).value;
+}
+
 const char *container_config_load(const char *name, container_config *config) {
     static char text[CONF_MAX];
     char path[MAX_PATH];
@@ -1117,7 +1124,7 @@ static void put_number(struct config_text *out, const char *key, int value) {
 static bool same_config(const container_config *a, const container_config *b) {
     if (!streq(a->mem, b->mem) || !streq(a->swap, b->swap) || !streq(a->pids, b->pids) ||
         !streq(a->cpu, b->cpu) ||
-        !streq(a->io, b->io) || !streq(a->base, b->base) || a->oom_score != b->oom_score ||
+        !streq(a->io, b->io) || !streq(a->base, b->base) || !streq(a->copied, b->copied) || a->oom_score != b->oom_score ||
         a->privileged != b->privileged || a->read_only != b->read_only || a->userns != b->userns ||
         a->uid_start != b->uid_start || a->gid_start != b->gid_start ||
         a->seccomp_allow != b->seccomp_allow || a->net != b->net || a->proxy_port != b->proxy_port ||
@@ -1198,6 +1205,8 @@ const char *container_config_save(const char *name, const container_config *conf
         put_line(&out, "io", config->io);
     if (config->base[0])
         put_line(&out, "base", config->base);
+    if (config->copied[0])
+        put_line(&out, "copied", config->copied);
     if (config->ttl[0])
         put_line(&out, "ttl", config->ttl);
     /* without the line, none: what every container had before 0.12 */

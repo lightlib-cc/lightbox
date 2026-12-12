@@ -63,7 +63,11 @@ with
 or
 .BR \-\-profile .
 The directories lightbox keeps its data in are root's alone, so in practice
-every command is.
+every command is, but for
+.BR fleet ,
+which is run as whoever has the
+.BR ssh (1)
+keys of the hosts.
 .PP
 This page lists the commands and their options.
 The documentation of lightbox has every value they take, what each command
@@ -82,6 +86,18 @@ Without it lightbox reads the file that
 .B LIGHTBOX_CONFIG
 names, and otherwise
 .IR /etc/lightbox/lightbox.conf .
+.TP
+.B \-\-check
+Before
+.B create
+alone: say whether this host can make the container, and make nothing.
+One of that name may be there.
+.TP
+.B "\-\-via fleet"
+What
+.B fleet apply
+runs a host's lightbox with: the command is in the audit log, and one that
+cannot be recorded changes nothing.
 .TP
 .BR \-\-help ", " \-h ", " help " [\fIcommand\fR]"
 Print the usage, or one command's part of it, on standard output.
@@ -559,8 +575,10 @@ gives a new container; what is more is said and not taken, and the option
 gives it.
 Nothing else an image says of its container is taken.
 .TP
-.B base ls
+.BR "base ls" " [" \-\-json ]
 List the snapshots of bases that containers overlay.
+.B \-\-json
+has all that is on record of each.
 A container's overlay is mounted with
 .BR redirect_dir=off,metacopy=off ,
 so that its own files are all in its
@@ -583,8 +601,24 @@ reads one, and a snapshot that is those layers already is found.
 An image's command and environment are not read.
 As root.
 .TP
+.BI "base import \-" " \fR[\fB\-\-digest\fR \fIdigest\fR] [\fB\-\-from\fR \fIname\fR]"
+The same of a tar archive of such a directory on standard input, so that an
+image goes to another machine over
+.BR ssh (1)
+and leaves no file there.
+.B \-\-digest
+refuses an image whose manifest has another digest than this, sha256: and 64
+hex digits.
+.B \-\-from
+keeps the name it has in its registry,
+docker://\fIregistry\fR/\fIname\fR@sha256:\fIdigest\fR, for
+.B base ls
+to show.
+Both are for a directory too.
+.TP
 .BI "base rm" " id\fR..."
 Remove snapshots that no container uses.
+None is removed while the configuration of a container cannot be read.
 .TP
 .B setup
 Make the host's side of the network: the bridge and lightbox's firewall
@@ -614,6 +648,66 @@ neither.
 .B reload
 Put lightbox's firewall rules and bridge in again, and the rules of running
 containers, after a reload of the host's firewall took them.
+.SS Other machines
+.TP
+.BI "fleet plan" " file \fR[\fB\-\-prune\fR] [\fB\-\-prune\-images\fR]"
+Say what would make the hosts in
+.I file
+have the boxes it names, and change nothing.
+The file has a section
+.BI [host " name" ]
+for each host, with
+.BR ssh ,
+.BR port ,
+.B sudo
+and
+.BR lightbox ,
+and a section
+.BI [box " name" ]
+for each box, with
+.BR host ,
+the hosts it is to run on,
+.BR ip ,
+.BR image ,
+and the options of
+.B create
+without their dashes, as
+.BR "mem = 512M" .
+.B image
+is a directory here that holds an image, or
+docker://\fIregistry\fR/\fIname\fR@sha256:\fIdigest\fR.
+Each host is asked over
+.BR ssh (1),
+as the caller reaches it, and runs its own lightbox with
+.BR "sudo \-n" .
+It is run as the caller and not as root, and no password is asked for; a
+host whose key is not in the caller's known_hosts is refused.
+Under
+.BR sudo ,
+.B ssh
+is root's, with root's keys, and a host that is not reached says so.
+.TP
+.BI "fleet apply" " file \fR[\fB\-\-remake\fR] [\fB\-\-prune\fR] [\fB\-\-prune\-images\fR]"
+Say it and do it, host by host and a box at a time, up to the first failure.
+Nothing is changed on any host unless every host answered.
+The images that a host does not have are copied there first.
+.RS
+.TP
+.B \-\-remake
+Make a box again where the plan says so, without the files written in it
+outside its volumes.
+Where the plan has one and this is not given, nothing is changed on any host.
+.TP
+.B \-\-prune
+Remove the boxes of those hosts that
+.I file
+does not name.
+.TP
+.B \-\-prune\-images
+Remove the images that
+.B fleet apply
+brought to those hosts and that no box there is of any more.
+.RE
 .SH EXIT STATUS
 .TP
 .B 0
@@ -737,7 +831,18 @@ Check the host:
 lightbox doctor
 .EE
 .RE
+.PP
+Say what would give the hosts of a file the boxes it names, and do it:
+.PP
+.RS
+.EX
+lightbox fleet plan fleet.conf
+lightbox fleet apply fleet.conf
+.EE
+.RE
 .SH SEE ALSO
+.BR ssh (1),
+.BR skopeo (1),
 .BR iptables (8),
 .BR nft (8),
 .BR namespaces (7),

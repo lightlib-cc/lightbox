@@ -13,18 +13,20 @@ docs.css
 # Commands {#top}
 
 {.brief}
-Every command of lightbox and every option: the values they take, what each prints and what it refuses, the exit statuses, the JSON that `ls`, `inspect` and `doctor` give to programs, and the audit log.
+Every command of lightbox and every option: the values they take, what each prints and what it refuses, the exit statuses, the JSON that `ls`, `inspect`, `base ls` and `doctor` give to programs, and the audit log.
 
 ::toc
 
 ## How a command is written {#conventions}
 
 ```text{.synopsis}
-lightbox [--config <path>] <command> [args]
+lightbox [--config <path>] [--via fleet] [--check] <command> [args]
 ```
 
 - **`--config <path>`** names the `lightbox.conf` to read, and comes before the command. Without it lightbox reads the file that the environment variable `LIGHTBOX_CONFIG` names, and otherwise `/etc/lightbox/lightbox.conf` ([Configuration](configuration.html#file)).
-- **Root.** `setup`, `reload`, `boot`, `start`, `stop`, `restart`, `reset`, `update`, `exec`, `run`, `cp`, `import` and `base import` are run as root, and so is `create` with `--userns` or `--profile`; each says so before it touches anything. `import` and `base import` read the whole image first, so that anyone can ask whether a directory is one. The other commands read and write lightbox's directories, which are root's alone on an installed host.
+- **`--check`** goes before `create` alone, since 0.13: `lightbox --check create web --mem 512M` says whether this host can make the container, with the error that `create` would give, and makes nothing. A container of that name may be there.
+- **`--via fleet`** is how [`fleet apply`](fleet.html) runs `create`, `start`, `stop`, `update`, `rm`, `base import` and `base rm` on a host: the command is in the [audit log](#audit-log), and one that cannot be recorded does nothing.
+- **Root.** `setup`, `reload`, `boot`, `start`, `stop`, `restart`, `reset`, `update`, `exec`, `run`, `cp`, `import` and `base import` are run as root, and so is `create` with `--userns` or `--profile`; each says so before it touches anything. `import` and `base import` read the whole image first, so that anyone can ask whether a directory is one. The other commands read and write lightbox's directories, which are root's alone on an installed host. `fleet` alone is run as you, with your `ssh`.
 - **An option that a command does not know** ends it with `Error: unknown option:` and the option, a word it has no use for with `Error: unexpected argument:` and the word, and an option that came without its value with `Error: option --mem requires a value`. In each case the command does nothing.
 - **A value that is not what its option takes** ends the command with the option named and what it takes, as in `Error: --mem takes <number>[K|M|G|T] or max, not: 0100M`. No value is shortened, and none is stored to be found wrong at the next start.
 - **Several names.** `start`, `stop`, `restart`, `reset` and `rm` take several names, as Docker's do, and do one container after the other, each in a process of its own. One that cannot be done ends nothing for the others: the command names those it did not do at the end, as in `Error: not started: api, db`, and its exit status is the first that was not 0.
@@ -598,6 +600,8 @@ cpu: 2
 io: -
 storage: overlay
 base: 3f9a1c0b7d2e
+base_copied: -
+base_source: /var/lib/lightbox/rootfs
 userns: 0
 uid_start: -
 gid_start: -
@@ -615,6 +619,7 @@ log_size: 16M
 id: 2c5b2f57f53a5cdd
 profile: -
 workdir: -
+dns: 9.9.9.9
 volume: /srv/www:/var/www:ro
 device: -
 port: 127.0.0.1:8080:80
@@ -632,12 +637,15 @@ link: -
 | `pid`, `pid_starttime` | Its init on the host, and that process's start time as `/proc` has it, which tells it from a later process with the same number |
 | `mem`, `swap`, `pids`, `cpu`, `io`, `oom_score` | Its limits |
 | `storage`, `base` | `overlay` and the id of the snapshot it overlays, or `copy` |
+| `base_copied` | Of a copy that `create --base` made, the id of the snapshot it is a copy of, since 0.13 |
+| `base_source` | What the snapshot it overlays was taken of: the path of a base, or an image's first layer. Since 0.13 |
 | `userns`, `uid_start`, `gid_start` | Whether it has a user namespace, and the host's uid and gid of its root |
 | `privileged`, `readonly`, `seccomp` | Its sandbox; `seccomp` is `-` for a privileged container, which has no filter |
 | `gpu` | Whether it was created with `--gpu` |
 | `net`, `link` | What it may reach, and a line for each container it is linked to |
 | `ipv6`, `ip6` | Whether it was created with `--ipv6`, and its IPv6 address of `subnet6` |
 | `ttl`, `profile`, `workdir` | Its lifetime, `agent` for a box of the profile, and the directory its commands run in |
+| `dns` | A line for each name server that `--net outside` lets it ask, since 0.13 |
 | `restart`, `log_size` | Its `--restart`, and how much of its log is kept: its own `--log-size`, or `log_size` of `lightbox.conf` |
 | `id` | The id that `create` drew for it, by which the audit log tells it from a later container of the same name |
 | `volume` | A line for each volume, as `<src>:<dst>[:ro]` |
@@ -663,7 +671,7 @@ The log is two files in the container's directory, `console.log` and the one bef
 
 ### The audit log {#audit-log}
 
-Every `exec`, and so the command of every `run`, and every `cp`, appends two lines to `<lightbox_dir>/audit.log`: one as the command is about to start, and one when it has ended. Each is one JSON object, written with one `write` on a descriptor opened to append, so that the lines of commands that run at once do not mix. `lightbox logs --audit <name>` prints the lines of one box.
+Every `exec`, and so the command of every `run`, every `cp`, and every change that [`fleet apply`](fleet.html#apply) makes, appends two lines to `<lightbox_dir>/audit.log`: one as the command is about to start, and one when it has ended. Each is one JSON object, written with one `write` on a descriptor opened to append, so that the lines of commands that run at once do not mix. `lightbox logs --audit <name>` prints the lines of one box.
 
 ```json
 {"box":"web","box_id":"8c1f0e7a5d3b2a19","time":"2026-11-21T16:39:23.123Z","event":"start","exec_id":"4242-981234","via":"exec","uid":0,"loginuid":1000,"user":null,"workdir":"/srv","timeout":"10m","env":["CI"],"argv":["make","test"]}
@@ -673,18 +681,18 @@ Every `exec`, and so the command of every `run`, and every `cp`, appends two lin
 {.ref}
 | Key | In | What it is |
 |---|---|---|
-| `box` | both | The container's name |
-| `box_id` | both | The id that `create` drew for it, kept in its `.conf` as `id=` and shown by `inspect`. It tells a box from a later one of the same name. A container created before 0.8 has none, and its lines have `null` |
+| `box` | both | The container's name; `null` for a `base import` or `base rm` of `fleet apply` |
+| `box_id` | both | The id that `create` drew for it, kept in its `.conf` as `id=` and shown by `inspect`. It tells a box from a later one of the same name. A container created before 0.8 has none, and its lines have `null`, as has the start of a `create` |
 | `time` | both | When the line was written, in UTC, to the millisecond |
 | `event` | both | `start` or `end` |
 | `exec_id` | both | The PID and start time of the `exec`, as its cgroup is named. It pairs a start with its end |
-| `via` | start | `exec`, `run` or `cp` |
+| `via` | start | `exec`, `run`, `cp` or `fleet` |
 | `uid` | start | The caller's uid, which is 0 under `sudo` |
 | `loginuid` | start | The uid of the user who logged in, from `/proc/self/loginuid`, which `sudo` and `su` keep; `null` when no login set one |
 | `user`, `workdir`, `timeout` | start | `--user`, `--workdir` and `--timeout` as given, and `null` when not given. A command that runs in a box's workspace because it was given no `--workdir` has `null` |
 | `env` | start | The keys of `--env`, and not their values, which are often credentials |
-| `argv` | start | The command as given, or `/bin/sh`; for `cp`, `cp` and its two paths |
-| `status` | end | What `exec` exited with, 124 to 127 among them |
+| `argv` | start | The command as given, or `/bin/sh`; for `cp`, `cp` and its two paths; for `fleet`, the command of lightbox's with its options |
+| `status` | end | What `exec` exited with, 124 to 127 among them, or the command of `fleet` |
 | `duration_ms` | end | How long it took, from the moment `exec` began |
 | `timed_out` | end | Whether `--timeout` ended the command |
 
@@ -728,18 +736,21 @@ Run as an ordinary user, `doctor` reports what it can see and says which checks 
 ### base {#base}
 
 ```text{.synopsis}
-lightbox base ls
+lightbox base ls [--json]
 lightbox base add <dir>
-lightbox base import <dir>
+lightbox base import <dir> [--digest sha256:<digest>] [--from <name>]
+lightbox base import - [--digest sha256:<digest>] [--from <name>]
 lightbox base rm <id>...
 ```
 
 The snapshots of bases that containers overlay. A snapshot is taken by the first `create` from a base, and shared by every container made from that base afterwards ([Storage](storage.html#bases)).
 
-- **`base ls`** lists them: the id, when it was taken, the base it was taken of, and the containers on it. A snapshot of an image has the digest of its first layer as its source.
+- **`base ls`** lists them: the id, when it was taken, the base it was taken of, and the containers on it. A snapshot of an image has the digest of its first layer as its source, or the name it has in its registry where `base import` was given one; `--json` [prints all that is on record](#json-base).
 - **`base add <dir>`** takes a new snapshot of a base, for the containers made after it, as after an update of the base. The containers made before keep theirs. It prints the new id: `Base 3f9a1c0b7d2e taken of /var/lib/lightbox/rootfs; new containers of it use this one`. A directory that holds an image is refused.
 - **`base import <dir>`** makes a snapshot of an image that somebody else built, in a directory in the OCI image layout, as `skopeo copy docker://… oci:<dir>` writes one: all its layers, read and held to their digests as `import` reads them and unpacked one over the other. A snapshot that is those layers already is found, and nothing is unpacked. As root. `create --base <id>` makes containers of it.
-- **`base rm <id>...`** removes snapshots that no container uses. One that is in use is refused, with the names of the containers on it, and the others are still removed.
+- **`base import -`** reads the same directory as a tar archive on standard input, since 0.13, so that an image goes to another machine with no file left there: `tar -C /srv/images/alpine -c . | ssh web1 sudo lightbox base import -`.
+- **`--digest sha256:<digest>`** refuses an image whose manifest has another digest, and **`--from docker://<registry>/<name>@sha256:<digest>`** keeps the name it has in its registry, for `base ls` to show. Both are for either form of `base import`.
+- **`base rm <id>...`** removes snapshots that no container uses. One that is in use is refused, with the names of the containers on it, and the others are still removed. While the configuration of a container cannot be read, none is removed, and the container is named, as the snapshot may be its.
 
 ```console
 # lightbox base import /srv/images/alpine
@@ -781,6 +792,24 @@ Starts every container of `--restart always` that ran and that no `stop` stopped
 
 The packages have a systemd unit, `lightbox.service`, and a runit service, `/etc/sv/lightbox`, that run it, and enable neither ([Getting started](guide.html#boot)).
 
+## Other machines {#other-machines}
+
+### fleet {#fleet}
+
+```text{.synopsis}
+lightbox fleet plan <file> [--prune] [--prune-images]
+lightbox fleet apply <file> [--remake] [--prune] [--prune-images]
+```
+
+`fleet plan` says what would make the hosts in a file have the boxes it names, and changes nothing; `fleet apply` says it and does it, a box at a time, up to the first failure. Both reach the hosts over `ssh`, as you. Since 0.13. [Other machines](fleet.html) has the file, what a host needs, and what each command does and refuses.
+
+{.ref}
+| Option | What it does |
+|---|---|
+| `--remake` | `apply` makes a box again where the plan says so, without the files written in it. Without the option it then changes nothing on any host |
+| `--prune` | Removes the boxes of those hosts that the file does not name |
+| `--prune-images` | Removes the images that `fleet apply` brought to those hosts and that no box there is of any more |
+
 ## Help and the version {#help}
 
 ```text{.synopsis}
@@ -795,7 +824,7 @@ Where lightbox is installed, by a package or by `make install`, `man lightbox` s
 
 ## JSON for programs {#json}
 
-`ls`, `inspect` and `doctor` take `--json`, and print one line of JSON on standard output. Errors still go to standard error, with the exit status of the command.
+`ls`, `inspect`, `base ls` and `doctor` take `--json`, and print one line of JSON on standard output. Errors still go to standard error, with the exit status of the command.
 
 ### ls --json
 
@@ -809,13 +838,31 @@ An array with an object for each container:
 
 ### inspect --json
 
-An array with one object, with the keys of `inspect`'s lines in their order. What has no value is `null`, a flag is `true` or `false`, and `pid`, `uid_start`, `gid_start` and `oom_score` are numbers. `volumes`, `devices` and `ports` are arrays of objects, and `links` an array of names:
+An array with one object, with the keys of `inspect`'s lines in their order. What has no value is `null`, a flag is `true` or `false`, and `pid`, `uid_start`, `gid_start` and `oom_score` are numbers. `volumes`, `devices` and `ports` are arrays of objects, and `dns` and `links` arrays of strings:
 
 ```json
-[{"name":"api","state":"stopped","running":false,"ip":"10.0.0.3","host_interface":"vb-e74fc019056a","dir":"/var/lib/lightbox/containers/api","rootfs":"/var/lib/lightbox/containers/api/rootfs","config_path":"/var/lib/lightbox/containers/api/.conf","ip_path":"/var/lib/lightbox/containers/api/.ip","log_path":"/var/lib/lightbox/containers/api/console.log","audit_path":"/var/lib/lightbox/audit.log","pid_path":"/run/lightbox/api/pid","pid_start_path":"/run/lightbox/api/pid_start","state_path":"/run/lightbox/api/state","pid":null,"pid_starttime":null,"mem":"256M","swap":"0","pids":"128","cpu":"1","io":null,"storage":"overlay","base":"3f9a1c0b7d2e","userns":false,"uid_start":null,"gid_start":null,"oom_score":500,"privileged":false,"readonly":false,"gpu":false,"seccomp":"allow","net":"nat","ipv6":false,"ip6":null,"ttl":"8h","restart":"no","log_size":"16M","id":"6eab8c372107f175","profile":null,"workdir":null,"volumes":[{"src":"/srv/www","dst":"/var/www","ro":true}],"devices":[],"ports":[{"address":"127.0.0.1","host_port":8080,"box_port":80}],"links":["db"]}]
+[{"name":"api","state":"stopped","running":false,"ip":"10.0.0.3","host_interface":"vb-e74fc019056a","dir":"/var/lib/lightbox/containers/api","rootfs":"/var/lib/lightbox/containers/api/rootfs","config_path":"/var/lib/lightbox/containers/api/.conf","ip_path":"/var/lib/lightbox/containers/api/.ip","log_path":"/var/lib/lightbox/containers/api/console.log","audit_path":"/var/lib/lightbox/audit.log","pid_path":"/run/lightbox/api/pid","pid_start_path":"/run/lightbox/api/pid_start","state_path":"/run/lightbox/api/state","pid":null,"pid_starttime":null,"mem":"256M","swap":"0","pids":"128","cpu":"1","io":null,"storage":"overlay","base":"3f9a1c0b7d2e","base_copied":null,"base_source":"/var/lib/lightbox/rootfs","userns":false,"uid_start":null,"gid_start":null,"oom_score":500,"privileged":false,"readonly":false,"gpu":false,"seccomp":"allow","net":"nat","ipv6":false,"ip6":null,"ttl":"8h","restart":"no","log_size":"16M","id":"6eab8c372107f175","profile":null,"workdir":null,"dns":[],"volumes":[{"src":"/srv/www","dst":"/var/www","ro":true}],"devices":[],"ports":[{"address":"127.0.0.1","host_port":8080,"box_port":80}],"links":["db"]}]
 ```
 
 The limits are strings, as they were given: `"512M"`, `"max"`, `"0.5"`. A configuration that cannot be used gives no JSON, and an error.
+
+### base ls --json {#json-base}
+
+An array with an object for each snapshot, since 0.13:
+
+```json
+[{"id":"01328d06ff1a","taken":"2026-12-10T10:19:16.798Z","source":"sha256:f4ab3e49f3783313da63d2497c5ac62363bc3529b9097b9ca307347b6f7d559a and the layers over it","layers":["sha256:f4ab3e49f3783313da63d2497c5ac62363bc3529b9097b9ca307347b6f7d559a","sha256:d04c5e53a87bf2e9da9e28269ff5166c2ff7cdd099f524345aa654957f4f7f60"],"layer":null,"from":[],"fleet":true,"containers":[],"copies":["app"]}]
+```
+
+{.ref}
+| Member | What it is |
+|---|---|
+| `id`, `taken`, `source` | Its id, when it was taken, and the path of its base, or the first layer of its image |
+| `layers` | The layers of the image it was unpacked from, and `[]` for one of a directory |
+| `layer` | The digest that an `export` wrote it as, or `null` |
+| `from` | The names it has in registries, as `base import --from` was given them |
+| `fleet` | Whether `fleet apply` brought it, and nobody imported it by hand |
+| `containers`, `copies` | The containers that overlay it, for which `base rm` leaves it, and those that are copies of it |
 
 ### doctor --json
 
@@ -835,4 +882,4 @@ One object with three members:
 The example is shortened: `doctor` prints every setting and every check.
 
 {.source}
-Source: `lightbox.c` for the commands and their options, `lightbox_meta.c` for `ls`, `inspect`, `logs` and `doctor`, `lightbox_base.c` for `base`, `lightbox_image.c` for `export`, `import` and the reading of an image, `lightbox_audit.c` for the audit log, and `lightbox_container.c` and `lightbox_util.c` for the values.
+Source: `lightbox.c` for the commands and their options, `lightbox_meta.c` for `ls`, `inspect`, `logs` and `doctor`, `lightbox_base.c` for `base`, `lightbox_fleet.c` for `fleet`, `lightbox_image.c` for `export`, `import` and the reading of an image, `lightbox_audit.c` for the audit log, and `lightbox_container.c` and `lightbox_util.c` for the values.

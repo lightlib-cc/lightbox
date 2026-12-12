@@ -1,8 +1,8 @@
 # lightbox
 
-A minimal, secure Linux container runtime: one static binary of about 520 KB, with no libc, built on [lightc](https://github.com/lightlib-cc/lightc). It makes the Linux system calls it needs itself, a container's network among them, and runs a few host tools for the rest: `iptables` or `nft` for the firewall, and `cp` and `rm` for a container's files (see [How it works](#how-it-works)).
+A minimal, secure Linux container runtime: one static binary of about 580 KB, with no libc, built on [lightc](https://github.com/lightlib-cc/lightc). It makes the Linux system calls it needs itself, a container's network among them, and runs a few host tools for the rest: `iptables` or `nft` for the firewall, and `cp` and `rm` for a container's files (see [How it works](#how-it-works)). `lightbox fleet` gives other machines the containers that a file names, over your `ssh`.
 
-**Documentation:** [lightlib-cc.github.io/lightbox](https://lightlib-cc.github.io/lightbox/), ten pages on getting started, every command, the configuration, storage, the network, the sandbox, agent boxes, how lightbox works and what to do when something is wrong. They are the `docs/` directory of this repository; this file has the same in short.
+**Documentation:** [lightlib-cc.github.io/lightbox](https://lightlib-cc.github.io/lightbox/), eleven pages on getting started, every command, the configuration, storage, the network, the sandbox, agent boxes, other machines, how lightbox works and what to do when something is wrong. They are the `docs/` directory of this repository; this file has the same in short.
 
 ## Prerequisites
 
@@ -52,7 +52,7 @@ xbps-rindex -a lightbox-0.12.0_1.*.xbps
 sudo xbps-install --repository="$PWD" lightbox
 ```
 
-A package holds what `make install` installs, under `/usr`, and starts nothing: `lightbox doctor` says what the host lacks, and `sudo lightbox setup` makes the network. The `.deb` holds a systemd unit, `lightbox.service`, and the `.xbps` a runit service, `/etc/sv/lightbox`, that run `lightbox boot`, which starts the containers of `--restart always` after a reboot; neither is enabled, as a container that starts at boot is yours to ask for: `sudo systemctl enable lightbox.service`, or `sudo ln -s /etc/sv/lightbox /var/service/`. Since 0.12 the release has the binary's debugging symbols beside each `.deb`, `lightbox-dbgsym_0.12.0-1_amd64.ddeb`, filed under its build ID, for a debugger. The packages are lightbox's own and in no distribution's repository, so a newer release is downloaded and installed the same way. GitHub keeps a signed record of the run that built each file, which `gh attestation verify <file> --repo OzkrAC/lightbox` checks a download against. The record names the repository as it was when the file was built, and lightbox moved to the organization lightlib-cc after 0.12.0: a file of a later release takes `--repo lightlib-cc/lightbox`.
+A package holds what `make install` installs, under `/usr`, and starts nothing: `lightbox doctor` says what the host lacks, and `sudo lightbox setup` makes the network. The `.deb` holds a systemd unit, `lightbox.service`, and the `.xbps` a runit service, `/etc/sv/lightbox`, that run `lightbox boot`, which starts the containers of `--restart always` after a reboot; neither is enabled, as a container that starts at boot is yours to ask for: `sudo systemctl enable lightbox.service`, or `sudo ln -s /etc/sv/lightbox /var/service/`. Since 0.12 the release has the binary's debugging symbols beside each `.deb`, `lightbox-dbgsym_0.12.0-1_amd64.ddeb`, filed under its build ID, for a debugger. The packages are lightbox's own and in no distribution's repository, so a newer release is downloaded and installed the same way. GitHub keeps a signed record of the run that built each file, which `gh attestation verify <file> --repo lightlib-cc/lightbox` checks a download against. The record names the repository as it was when the file was built: a file of 0.9.0 to 0.12.0, built before lightbox moved to the organization lightlib-cc, takes `--repo OzkrAC/lightbox`.
 
 `packaging/build-deb.sh` builds the `.deb` on Debian or Ubuntu, and `packaging/build-xbps.sh` the `.xbps` on Void Linux, for the machine's architecture. CI builds both on every run, for x86_64 and aarch64, installs each, and keeps them as the run's artifacts. [packaging/README.md](packaging/README.md) has the details.
 
@@ -542,10 +542,14 @@ Commands:
                                 the options of create but --rootfs and --base. Every blob is held to the
                                 digest it is named by first. The limits no option gives are the
                                 image's, where they are no more than lightbox.conf's; as root
-  base ls                       List the snapshots of bases that containers overlay
+  base ls [--json]              List the snapshots of bases that containers overlay
   base add <dir>                Take a new snapshot of a base, for the containers made after it
   base import <dir>             Unpack the image in <dir>, an OCI image layout as skopeo copies
                                 one from a registry, into a snapshot, for create --base; as root
+  base import -                 The same of a tar archive of such a directory on standard input
+         --digest sha256:<hex>  Refuse an image whose manifest has another digest
+         --from <name>          The name it has in its registry, for base ls to show:
+                                docker://<registry>/<name>@sha256:<digest>
   base rm <id>...               Remove snapshots that no container uses
   setup                         Setup host networking
   setup --teardown              Take lightbox's host network away, when no container runs
@@ -553,9 +557,21 @@ Commands:
                                 of running containers, after a firewall's reload took them
   boot                          Start the containers of --restart always that ran and that no
                                 stop stopped, as a host's init system asks at boot
+  fleet plan <file>             Say what would make the hosts in <file> have the boxes it names,
+                                each asked over ssh as you reach it, and change nothing
+  fleet apply <file>            Say it and do it, a box at a time, up to the first failure
+         --remake               Make a box again where the plan says so, without the files written
+                                in it; nothing is changed on any host without this
+         --prune                Remove the boxes of those hosts that <file> does not name
+         --prune-images         Remove the images that fleet apply brought to those hosts and
+                                that no box there is of any more
 
   --config <path>                              The lightbox.conf to read (default:
                                                $LIGHTBOX_CONFIG, else /etc/lightbox/lightbox.conf)
+  --check                                      Before create: say whether this host can make
+                                               the container, and make nothing
+  --via fleet                                  What fleet apply runs a host's lightbox with:
+                                               a change is then in the audit log
   --help, help [<command>], <command> --help   This text, or a command's part of it
   --version                                    The version of lightbox, and of lightc
 ```
@@ -640,7 +656,7 @@ What `run` prints is the command's: `create`, `start` and `rm` say nothing but t
 
 ### Audit log
 
-Every `exec`, and so the command of every `run`, appends two lines to `<lightbox_dir>/audit.log`: one as the command is about to start, and one when it has ended. Each is one JSON object, written with one `write` on a descriptor opened to append, so that the lines of commands that run at once do not mix. `lightbox logs --audit <name>` prints the lines of a box, and still does after the box is removed; with `-f` it follows them while the box runs.
+Every `exec`, and so the command of every `run`, every `cp` and every change of `fleet apply` appends two lines to `<lightbox_dir>/audit.log`: one as the command is about to start, and one when it has ended. Each is one JSON object, written with one `write` on a descriptor opened to append, so that the lines of commands that run at once do not mix. `lightbox logs --audit <name>` prints the lines of a box, and still does after the box is removed; with `-f` it follows them while the box runs.
 
 ```json
 {"box":"web","box_id":"8c1f0e7a5d3b2a19","time":"2026-11-21T16:39:23.123Z","event":"start","exec_id":"4242-981234","via":"exec","uid":0,"loginuid":1000,"user":null,"workdir":"/srv","timeout":"10m","env":["CI"],"argv":["make","test"]}
@@ -648,7 +664,7 @@ Every `exec`, and so the command of every `run`, appends two lines to `<lightbox
 ```
 
 - `box_id` is the id that `create` draws for a box, kept in its `.conf` as `id=` and shown by `inspect`: it tells a box from a later one of the same name. A box created before 0.8 has none, and its lines have `null`.
-- `exec_id` is the PID and start time of the `exec`, as its cgroup is named, and pairs a start with its end. `via` is `exec` or `run`.
+- `exec_id` is the PID and start time of the `exec`, as its cgroup is named, and pairs a start with its end. `via` is `exec`, `run`, `cp` or `fleet`.
 - `uid` is the caller's, which is 0 under `sudo`, and `loginuid` that of the user who logged in, from `/proc/self/loginuid`, which `sudo` and `su` keep; `null` when no login set one.
 - `user`, `workdir` and `timeout` are as given, and `null` when not given: a command that runs in a box's workspace because it was given no `--workdir` has `null`. `env` has the keys of `--env` and not their values, which are often credentials. `argv` is the command as given, or `/bin/sh`.
 - `status` is what `exec` exits with, 124 to 127 among them, `duration_ms` how long it took from the moment `exec` began, and `timed_out` whether `--timeout` ended the command.
@@ -710,6 +726,41 @@ sudo ./lightbox rm agent
 
 The harness then runs as `sudo ./lightbox exec agent --timeout 8h -- <harness>`, and ends with the box at the latest, when its lifetime is over.
 
+## Other machines
+
+`lightbox fleet` gives other machines the boxes that a file names, over SSH. It runs as you, on your machine, with your `ssh`, your keys and your `known_hosts`, and runs the lightbox of each host there; nothing else listens on a host and nothing is installed there.
+
+```ini
+# fleet.conf
+[host web1]
+ssh = deploy@web1.lan       # or an alias of ~/.ssh/config; without it, the host's name
+
+[host web2]
+ssh = deploy@web2.lan
+port = 2222
+
+[box app]
+host = web1 web2            # the box is on each of them
+image = images/app          # a directory here, from this file's on, or docker://<registry>/<name>@sha256:<digest>
+ip = 10.0.0.20
+mem = 512M                  # every option of create, without its dashes
+publish = 0.0.0.0:80:8080
+vol = /srv/app:/data
+```
+
+```sh
+lightbox fleet plan fleet.conf        # what would change on each host; changes nothing
+lightbox fleet apply fleet.conf       # the same, and does it
+```
+
+- **What a host needs:** lightbox 0.13.0 or later (0.12.0 for `plan` alone), and an account with a line of sudoers, `deploy ALL=(root) NOPASSWD: /usr/bin/lightbox`. That account is root on the host, as a container can have any directory of the host as a volume: give it a key of its own, and keep that as you would root's. `ssh` is run so that it asks nothing and refuses a host whose key is not in your `known_hosts`, so connect once by hand first.
+- **The plan** has a word and a reason for each box: `create`, `start`, `update` for limits that change while the box runs, `remake` for anything else, `same`, and `other` for a box that the file does not name; and `copy` for an image that a host does not have. The file is read whole, and held to what `create` takes, before a host is asked.
+- **`apply` changes nothing anywhere unless every host answered.** It goes host by host and stops at the first failure, with what is left to do; the same command goes on from there. Each change is in the host's [audit log](#audit-log).
+- **What cannot be brought back waits for an option.** `--remake` makes boxes again, without the files written in them outside their volumes: where the plan has one and the option is not given, `apply` changes nothing on any host. `--prune` removes the boxes that the file does not name, and `--prune-images` the images that `fleet apply` brought and that no box is of any more.
+- **Images.** One in a directory here is sent through `ssh`; one in a registry is copied by the host's own `skopeo`, as that account, and only by its digest. Either is held to its digests on the host before anything of it is unpacked. Put what a box has to keep in a volume, and a new image takes nothing from it.
+
+[The page on other machines](https://lightlib-cc.github.io/lightbox/fleet.html) has every key of the file, every word of the plan, and what to do about each error.
+
 ## Security
 
 All security features are on by default. Pass `--privileged` to disable.
@@ -748,7 +799,7 @@ What it does not keep out, and what to do about it:
 - **`--privileged` turns the sandbox off.** Such a container has all capabilities, no seccomp filter and no device program; give it only to what needs that, such as a hook that mounts filesystems.
 - **With `--net nat` the host itself is in reach,** as it was for every container before 0.8: services of the host that listen on the bridge's address, or on all addresses, answer such a container, and so do the host's networks. Give it `--net outside`, the default, unless it needs them, or keep the services to the addresses they are for.
 - **Disk is not limited.** A container's own files, or its copy of its base, take what the disk has, and so do the audit log and what an image unpacks to. A container's log is kept to its `--log-size`, 16M unless set, but with `max`.
-- **Whoever runs lightbox is root.** lightbox does not decide who may use it: giving someone `sudo lightbox` is giving them root.
+- **Whoever runs lightbox is root.** lightbox does not decide who may use it: giving someone `sudo lightbox` is giving them root, the account that `lightbox fleet` reaches a host with among them.
 - **Images are trusted as files.** `create` takes a base as it is; what it contains runs in the sandbox, with the container's root.
 
 A security problem is reported in private, and not in the public issues: [SECURITY.md](SECURITY.md) says where, and what lightbox counts as one.
@@ -780,8 +831,8 @@ A container's root is an overlay: a snapshot of its base, which containers of th
 - The first `create` from a base takes a snapshot of it, a reflink where the filesystem has them and a copy where it has not; every `create` from that base after it uses the snapshot, and takes no time and no room of the base's size. Changing or removing the base directory afterwards changes no container.
 - `<container_dir>/<name>/rootfs/` holds the container's own files: what `create` wrote in `/etc`, and what the container writes. What it takes out of the base is marked there, the way overlayfs marks it. The overlay is mounted in the container's mount namespace only; on the host, `rootfs/` shows the container's own files and nothing of the base. It is mounted with `redirect_dir=off,metacopy=off`, whatever the host's own settings for overlays say, so that `rootfs/` is all of the container's own files: a directory of the base that the container moves is copied, and a file whose owner or mode it changes is copied whole. A container made by an earlier lightbox, on a host where either was on, is looked through at its first start for what they leave, a directory that stands for one in the snapshot and a file whose bytes are there; one that has such an entry is not started, with the entry named, as it would be empty or holes as lightbox mounts it now. One that has none is put on record as whole, in `.overlay-whole` in its directory, as every container is that `create`, `import` or `reset` gives its own files.
 - A file of the base that you change from the host has to be in `rootfs/` first: appending to `rootfs/etc/passwd` while the container has the base's makes a file of only what you appended. Change it inside the container, with `exec`, or copy it into `rootfs/` and change the copy.
-- `lightbox base ls` lists the snapshots, with their base and the containers on them. `lightbox base add <dir>` takes a new snapshot of a base, for the containers made after it, as after an update of the base; the containers made before keep theirs. `lightbox base rm <id>` removes a snapshot that no container uses.
-- `lightbox base import <dir>` makes a snapshot of an image that somebody else built: an OCI image layout, as `skopeo copy docker://<registry>/<name> oci:<dir>` writes one. It reads the image as `import` does, whole and before it asks for root, and unpacks all its layers, one over the other, into one snapshot, as root. A snapshot that is those layers already is found, and nothing is unpacked. `lightbox create <name> --base <id>` makes a container of a snapshot by its id: an overlay of it, or with `--copy`, and where no overlay mounts, a copy. `create` picks the newest snapshot of a base directory by itself; one of an image is taken only when it is named. A directory that holds an image is refused as `--rootfs` and by `base add`, with what takes it. What an image says beside its files, its command, environment, user and ports, is not read; that it names a command is said.
+- `lightbox base ls` lists the snapshots, with their base and the containers on them. `lightbox base add <dir>` takes a new snapshot of a base, for the containers made after it, as after an update of the base; the containers made before keep theirs. `lightbox base rm <id>` removes a snapshot that no container uses, and none while the configuration of a container cannot be read. `base ls --json` is for a program.
+- `lightbox base import <dir>` makes a snapshot of an image that somebody else built: an OCI image layout, as `skopeo copy docker://<registry>/<name> oci:<dir>` writes one. It reads the image as `import` does, whole and before it asks for root, and unpacks all its layers, one over the other, into one snapshot, as root. A snapshot that is those layers already is found, and nothing is unpacked. `lightbox create <name> --base <id>` makes a container of a snapshot by its id: an overlay of it, or with `--copy`, and where no overlay mounts, a copy. `create` picks the newest snapshot of a base directory by itself; one of an image is taken only when it is named. A directory that holds an image is refused as `--rootfs` and by `base add`, with what takes it. What an image says beside its files, its command, environment, user and ports, is not read; that it names a command is said. `base import -` reads the directory as a tar archive on standard input, so that `tar -C <dir> -c . | ssh <host> sudo lightbox base import -` brings an image to another machine with no file left there; `--digest sha256:<digest>` refuses an image whose manifest has another digest, and `--from` keeps the name it has in its registry.
 - `lightbox reset <name>` makes a container's root filesystem its base's again, as it was after `create`: what the container wrote, changed and took out is gone, and nothing is copied. Its `rootfs/` and the overlay's work directory are replaced by empty ones, and the files that `create` wrote in `/etc` are written again, the same ones, as `create` keeps what it wrote in `resolv.conf` in `.resolv` beside `.conf`. A container made before that gets the `resolv.conf` that `create` would write now, and is told so. A container that runs is stopped first, as `stop` stops it, and `-t` is `stop`'s. Its volumes, configuration, address and `console.log` are not touched. A container that is a copy of its base is refused. A reset cut short leaves the container half made, as `create` marks it: `start` refuses it, and `reset` again makes it whole.
 - `--copy` makes the container a full copy of its base in `rootfs/`, as every container was before 0.7. So does every `create` where an overlay cannot be mounted, without overlayfs in the kernel or without the right to mount, and it says so; `doctor` says whether the kernel has overlayfs. Containers made before 0.7 are copies, and stay as they are.
 - `lightbox export <name> <dir>` writes a container that is not running as an image in `<dir>`, which it makes, or takes when it is there, empty, the caller's own and no link, and then makes its owner's alone: an OCI image layout, the directory with `oci-layout`, `index.json` and `blobs/sha256/` that `skopeo` and `oras` copy to a registry and back. A container that overlays a snapshot is two layers, the snapshot and then its own files, with what it took out of its base marked as an image marks it; a copy is one. A layer is a tar archive that is not compressed, and one tree gives one archive, so that every container of a snapshot has the same first layer, which a registry is sent once; the snapshot keeps that layer's digest in `bases/<id>/layer`. The manifest carries the container's limits, memory, swap, processes, CPUs and `--ttl`, as annotations under `ac.ozkr.lightbox.`, and nothing that says what a container may do on a host: not `--privileged`, a volume, `--net`, a link, `--userns` or the seccomp profile. No time is written, so that the same container gives the same image, byte for byte. The image holds every file of the container, so the directory and its files are for their owner alone, as lightbox's own are. A container that runs is refused, and `export` holds the container's lock, so that no `start` comes between; a file it cannot write ends it with the file named, and nothing of an image is left. A directory that holds the image of an export of the container before, and nothing else, is taken too, so that a container kept for a project is exported into one directory again and again: the image there is read as `import` reads one, every blob held to its digest; the layer that is the snapshot, named by the digest the snapshot keeps, stays where it is and the snapshot is not read; the container's own layer, the configuration and the manifest are written, `index.json` is put in place in one step, and the blobs that only the image before named are taken away. What is written is the image a new directory would get. A directory with any other file in it, the image of another container, an image that `export` did not write, or wrote and a tool compressed, and an image of the container's line that the container does not continue, a newer one from another machine, are refused and left as they were; an export that fails leaves the image that was there. A socket is left out, and so is an extended attribute other than `security.capability` and `user.*`; both are counted and said. An overlay whose upper directory has what `redirect_dir` or `metacopy` leave there, which only a container from before 0.10 can have, is refused, as its files are then not all in `rootfs/`.

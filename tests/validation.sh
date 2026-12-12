@@ -1777,7 +1777,7 @@ t_create_device() {
     no() { # what it says, create's options
         local want=$1
         shift
-        said=$(lb create dev 10.0.0.4 "$@" 2>&1) && { echo "create --device $*: succeeded"; lb rm dev >/dev/null 2>&1; bad=1; return; }
+        said=$(lb create dev "$@" 2>&1) && { echo "create --device $*: succeeded"; lb rm dev >/dev/null 2>&1; bad=1; return; }
         case $said in *"$want"*) ;; *) echo "create $*: $said"; bad=1 ;; esac
         [ ! -e "$C/dev" ] || { echo "create $*: the container is there"; bad=1; }
     }
@@ -2895,6 +2895,29 @@ check 'update writes the limits into a stopped container'"'"'s .conf'       t_up
 check 'create --userns is root'"'"'s, and inspect and doctor show the ranges' t_userns_as_a_user_sees_it
 check 'base add, ls and rm manage the snapshots of bases'              t_base_snapshots
 check 'a snapshot a killed command left is cleared by the next, and by base rm' t_base_unfinished
+
+# What a container is of is in its configuration: where one cannot be read,
+# base rm removes nothing, as the snapshot that container runs on would pass
+# for one that nothing uses. One whose create was killed wrote none, and has
+# nothing to lose.
+t_base_rm_unread() {
+    local bad=0 id said
+    lb create reads 10.0.0.2 --copy > /dev/null && lb create torn 10.0.0.3 --copy > /dev/null || return 1
+    id=$(lb base add "$BASE" | sed -n 's/^Base \([0-9a-f]\{12\}\) taken of .*/\1/p')
+    [ -n "$id" ] && printf 'base=%s\na_line_of_a_newer=1\n' "$id" >> "$C/torn/.conf" || return 1
+    said=$(lb base rm "$id" 2>&1) && { echo "a snapshot that a container runs on was removed"; bad=1; }
+    printf '%s\n' "$said"
+    case $said in "Error: $C/torn/.conf: line "*". Which base the container 'torn' overlays is not known, and no base is removed") ;; *) echo "it is not said why"; bad=1 ;; esac
+    [ -d "$W/data/bases/$id/rootfs" ] || { echo "it is gone"; return 1; }
+    sed -i '/^a_line_of_a_newer=/d' "$C/torn/.conf"
+    said=$(lb base rm "$id" 2>&1) && { echo "a snapshot in use was removed"; bad=1; }
+    case $said in "Error: base $id is used by: torn") ;; *) printf '%s\n' "$said"; bad=1 ;; esac
+    sed -i '/^base=/d' "$C/torn/.conf"
+    mkdir "$C/killed" && : > "$C/killed/.creating" || return 1
+    lb base rm "$id" > /dev/null && [ ! -e "$W/data/bases/$id" ] || { echo "a snapshot that nothing uses was not removed"; bad=1; }
+    return $bad
+}
+check 'base rm removes nothing while the configuration of a container cannot be read' t_base_rm_unread
 check 'start without root is a clean error'                   t_start_without_root_is_a_clean_error
 
 # ─── Images (ROADMAP Track I) ───────────────────────────────────────────────
@@ -3698,7 +3721,10 @@ t_import_replace() {
         grep -qx "Container .web. replaced: generation 3 in the place of generation 3" "$W/force.out" && [ "$(gen web)" = "$(gen there)" ] &&
             [ "$(cat "$C/web/rootfs/etc/hostname")" = web ] && grep -qx "mem=128M" "$C/web/.conf" && grep -q "^vol=" "$C/web/.conf" ||
             fail "--force did not put the image in the place of the container, with its settings kept: $(cat "$W/force.out")"
+        # one that create --base made a copy of a snapshot is a copy of that no more
+        grep -q "^base=" "$C/fresh/.conf" || echo copied=0123456789ab >> "$C/fresh/.conf"
         "$LB" import "$W/foreign" fresh --replace --force > "$W/foreign.out" 2>&1 || { cat "$W/foreign.out"; fail "replace --force by an image of no line"; }
+        ! grep -q "^copied=" "$C/fresh/.conf" || fail "a container that was replaced is on record as a copy of what it was made of before"
         [ ! -e "$C/fresh/.generation" ] && [ "$(cat "$C/fresh/rootfs/work.txt" | paste -sd" ")" = "one two" ] || fail "an image of no line left the container of one"
 
         echo "--- an image that cannot be unpacked leaves the container as it was"
@@ -3814,5 +3840,1185 @@ check 'an image goes to a registry and back with skopeo, its base sent once, and
 check "base import makes one snapshot of an image's layers, and create --base a container of it" t_base_import
 check 'import --replace puts an image in the place of the container it continues, and of no other' t_import_replace
 check 'export into the directory of the export before writes the new image, and no snapshot again' t_export_again
+
+# ─── lightbox fleet (ROADMAP Track H) ───────────────────────────────────────
+
+# Hosts that are directories of the case's: an ssh that keeps the words it
+# was given, each on a line, in $F/words.<n>, and runs the command in a real
+# shell, as a host's sshd does, with the lightbox.conf of the host it is for;
+# and a sudo that is refused a password, as ssh -n and sudo -n have it. A
+# host with a file "answers" says what is in it, with the status of its
+# "status", and what is in its "says" on stderr.
+fleet_hosts() { # name...
+    local h
+    F="$W/fleet"
+    mkdir -p "$F/bin"
+    cat > "$F/bin/ssh" <<'SSH'
+#!/bin/sh
+n=$(ls "$F" | grep -c '^words\.')
+printf '%s\n' "$@" > "$F/words.$n"
+while [ "$1" != -- ]; do shift || exit 9; done
+host=${2#*@}
+[ $# -eq 3 ] || exit 9
+if [ -e "$F/$host/says" ]; then cat "$F/$host/says" >&2; fi
+if [ -e "$F/$host/status" ]; then exit "$(cat "$F/$host/status")"; fi
+export PATH="$F/pretend:$F/bin:$PATH" LIGHTBOX_CONFIG="$F/$host/lightbox.conf"
+# what a file here says in the place of a command, each on lines of its own
+said() { [ -e "$F/$host/$1" ] && cat "$F/$host/$1" && { [ -z "$(tail -c 1 "$F/$host/$1")" ] || echo; }; }
+case $3 in
+    *' inspect --json '*';'*' base ls --json')
+        # nothing to say in its place: the whole command, whose words may have a ; in quotes
+        if [ -e "$F/$host/inspect" ] || [ -e "$F/$host/bases" ]; then
+            said inspect || sh -c "${3%;*}"
+            said bases || sh -c "${3##*;}"
+            exit
+        fi ;;
+    *' base ls --json') said bases && exit ;;
+    *' ls --json') said ls && exit ;;
+esac
+exec sh -c "$3"
+SSH
+    cat > "$F/bin/sudo" <<'SUDO'
+#!/bin/sh
+[ "$1" = -n ] || exit 9
+shift
+echo "sudo $*" >> "$F/sudo"
+exec "$@"
+SUDO
+    chmod +x "$F/bin/ssh" "$F/bin/sudo"
+    ln -s "$LB" "$F/bin/lightbox"
+    for h in "$@"; do
+        mkdir -p "$F/$h/data/containers" "$F/$h/run" "$F/$h/cgroup" "$F/$h/base/etc"
+        printf 'root:x:0:0:root:/root:/bin/sh\n' > "$F/$h/base/etc/passwd"
+        printf 'lightbox_dir = %s\nrootfs = %s\ncontainer_dir = %s\nrun_dir = %s\ncgroup_root = %s\n' \
+            "$F/$h/data" "$F/$h/base" "$F/$h/data/containers" "$F/$h/run" "$F/$h/cgroup" > "$F/$h/lightbox.conf"
+    done
+    export F
+}
+on()    { local h=$1; shift; HOME="$W/home" LIGHTBOX_CONFIG="$F/$h/lightbox.conf" "$LB" "$@"; }    # host, command...
+# fleet plan of $F/file, as whoever runs the suite, with no lightbox.conf here
+plan()  { HOME="$W/nobody" PATH="$F/bin:$PATH" env -u LIGHTBOX_CONFIG "$LB" fleet plan "$F/file" "$@"; }
+apply() { HOME="$W/nobody" PATH="$F/bin:$PATH" env -u LIGHTBOX_CONFIG "$LB" fleet apply "$F/file" "$@"; }
+# what each host was asked so far, a line each, without sudo, lightbox and --via
+asked() {
+    local n=0
+    while [ -e "$F/words.$n" ]; do
+        tail -n 2 "$F/words.$n" | paste -sd' ' | sed -e 's/sudo -n lightbox //g' -e 's/--via fleet //g'
+        n=$((n + 1))
+    done
+}
+# What needs root of lightbox, in a lightbox before the real one on the hosts:
+# start, stop and update are said to be done, and the rest is the real one's.
+pretend() {
+    mkdir -p "$F/pretend"
+    cat > "$F/pretend/lightbox" <<'LB'
+#!/bin/sh
+case "$1 $2 $3" in '--via fleet start'|'--via fleet stop'|'--via fleet update') exit 0 ;; esac
+exec "$F/bin/lightbox" "$@"
+LB
+    chmod +x "$F/pretend/lightbox"
+}
+# And the same where create, rm and base import are done, by a root of a user
+# namespace each: what base import is sent is kept in $F/sent.
+pretend_root() {
+    mkdir -p "$F/pretend"
+    cat > "$F/pretend/lightbox" <<'LB'
+#!/bin/sh
+case "$1 $2 $3" in '--via fleet start'|'--via fleet stop'|'--via fleet update') exit 0 ;; esac
+if [ "$3 $4 $5" = 'base import -' ]; then
+    tee "$F/sent" | unshare -r --mount -- "$F/bin/lightbox" "$@"
+else
+    exec unshare -r --mount -- "$F/bin/lightbox" "$@"
+fi
+LB
+    chmod +x "$F/pretend/lightbox"
+}
+# a line of the plan: the word, the box, and what it says of it
+planned() { # host, word, box, why
+    local line
+    line=$(awk -v h="$1" -v b="$3" '/^[^ ]/ { at = $1 } /^  / && at == h && $2 == b' "$F/out")
+    [ "$(printf '%s\n' "$line" | awk '{ print $1 }')" = "$2" ] &&
+        [ "$(printf '%s\n' "$line" | sed -E 's/^ +[a-z]+ +[^ ]+ *//')" = "$4" ] ||
+        { echo "$1, $3: not '$2' with '$4', but: $line"; return 1; }
+}
+
+# fleet plan against two hosts with real boxes: one to create, to start, to
+# update, to make again and to leave as it is, and one that the file does not
+# name; a size and a number of CPUs written another way are the same; what
+# the file does not say and the host's lightbox.conf gives is not compared,
+# and what create gives is, as --privileged. Nothing on a host changes.
+t_fleet_plan() {
+    local before bad=0
+    fleet_hosts web1 web2
+    cat > "$F/file" <<EOF
+# two machines
+[host web1]
+ssh = deploy@web1
+port = 2222
+[host web2]          # by its name
+
+[box nginx]
+host = web1 web2
+copy = true
+mem = 1G
+cpu = 1.50
+publish = 0.0.0.0:80:80    # the world's
+vol = $F/a b:/data:ro
+restart = on-failure:3
+
+[box api]
+host = web1
+copy = true
+mem = 512M
+
+[box cache]
+host = web2
+net = none
+
+[box same]
+host = web2
+EOF
+    on web1 create nginx --copy --mem 1024M --cpu 1.5 -p 0.0.0.0:80:80/tcp --vol "$F/a b:/data/:ro" --restart on-failure:3 &&
+        on web1 create api --copy --mem 256M --pids 7 --restart always &&
+        on web1 create old --copy &&
+        on web2 create nginx --copy --mem 1G --cpu 1.5 --privileged --net nat -p 8080:80 --vol "$F/a b:/data" --restart on-failure:3 &&
+        on web2 create same --copy --restart always || return 1
+    before=$(tree_sum "$F/web1"; tree_sum "$F/web2")
+    plan > "$F/out" 2> "$F/err" || { cat "$F/out" "$F/err"; return 1; }
+    cat "$F/out" "$F/err"
+    grep -qx 'web1 (deploy@web1)' "$F/out" && grep -qx web2 "$F/out" || { echo "the hosts are not named"; bad=1; }
+    planned web1 start nginx 'it is stopped' || bad=1
+    planned web1 update api 'mem 256M -> 512M; start, as it is stopped' || bad=1
+    planned web1 other old 'not in the file, and left as it is' || bad=1
+    planned web2 remake nginx "privileged true -> false; net nat -> outside; vol +$F/a b:/data:ro, -$F/a b:/data; publish +0.0.0.0:80:80, -127.0.0.1:8080:80" || bad=1
+    planned web2 create cache '' || bad=1
+    planned web2 start same 'it is stopped' || bad=1
+    grep -qx 'Plan: 1 create, 2 start, 1 update, 1 remake, 1 other' "$F/out" &&
+        grep -qx 'A box to remake is removed with the files of its own, and created again as the file has it' "$F/out" ||
+        { echo "the plan is not counted"; bad=1; }
+    [ ! -s "$F/err" ] || { echo "something was said on stderr"; bad=1; }
+    [ "$before" = "$(tree_sum "$F/web1"; tree_sum "$F/web2")" ] || { echo "the plan changed a host"; bad=1; }
+    return $bad
+}
+
+# What a host is asked, and how: ssh asks for no password, takes no host key
+# it does not know, forwards nothing and reads no option out of a host's
+# name; each command is ls or inspect of lightbox, by sudo -n, or with none
+# for root; and a path with what a shell would read in it is one word there.
+t_fleet_ssh() {
+    local bad=0 dir
+    fleet_hosts web1 web2 web3
+    dir="$F/a b;\$(touch $F/ran)&*\`touch $F/ran\`\""
+    mkdir -p "$dir" && ln -s "$LB" "$dir/lightbox" || return 1
+    cat > "$F/file" <<EOF
+[host web1]
+ssh = deploy@web1
+port = 2222
+[host web2]
+ssh = root@web2
+lightbox = $dir/lightbox
+[host web3]
+sudo = false
+ssh = web3
+[box a]
+host = web1 web2
+EOF
+    on web1 create a --copy --restart always && on web2 create a --copy --restart always || return 1
+    plan > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
+    cat "$F/out"
+    planned web2 start a 'it is stopped' || bad=1
+    [ "$(tr '\n' ' ' < "$F/words.0")" = "-n -T -a -x -o BatchMode=yes -o StrictHostKeyChecking=yes -o UpdateHostKeys=no \
+-o ClearAllForwardings=yes -o PermitLocalCommand=no -o RemoteCommand=none -o ControlMaster=no -o ConnectTimeout=10 \
+-o ServerAliveInterval=15 -o ServerAliveCountMax=4 -p 2222 -- deploy@web1 sudo -n lightbox ls --json " ] ||
+        { echo "ssh was given:"; cat "$F/words.0"; bad=1; }
+    [ "$(tail -n 3 "$F/words.1" | tr '\n' ' ')" = "-- deploy@web1 sudo -n lightbox inspect --json a; sudo -n lightbox base ls --json " ] || { tail -n 3 "$F/words.1"; bad=1; }
+    [ "$(tail -n 3 "$F/words.2")" = "--
+root@web2
+'$dir/lightbox' ls --json" ] || { tail -n 3 "$F/words.2"; bad=1; }
+    [ "$(tail -n 3 "$F/words.4" | tr '\n' ' ')" = "-- web3 lightbox ls --json " ] || { tail -n 3 "$F/words.4"; bad=1; }
+    [ "$(cat "$F/sudo")" = "sudo lightbox ls --json
+sudo lightbox inspect --json a
+sudo lightbox base ls --json" ] || { cat "$F/sudo"; echo "sudo was asked for more or less"; bad=1; }
+    [ ! -e "$F/ran" ] || { echo "a host's shell read the path as its own"; bad=1; }
+    # one with no box of the file's has none to say more of, but the images that were brought to it
+    [ "$(tail -n 3 "$F/words.5" | tr '\n' ' ')" = "-- web3 lightbox base ls --json " ] && [ ! -e "$F/words.6" ] ||
+        { echo "web3 was asked something else, or more"; bad=1; }
+    # an ssh of the directory it is run in is not the caller's
+    if (cd "$F/bin" && PATH=: "$LB" fleet plan "$F/file") > "$F/out" 2>&1; then echo "an ssh of no absolute PATH was run"; bad=1; fi
+    grep -q '^Error: there is no ssh in PATH' "$F/out" || { cat "$F/out"; bad=1; }
+    return $bad
+}
+
+# Every option create --help names is a key of a box without its dashes, held
+# to what create takes, and so are ip and host; nothing else is.
+t_fleet_options() {
+    local bad=0 opt kind value count=0 said
+    fleet_hosts web1
+    while read -r opt kind; do
+        count=$((count + 1))
+        value=true
+        if [ "$kind" = value ]; then
+            case $opt in
+                --mem|--swap|--log-size) value=64M ;;
+                --pids) value=9 ;;
+                --cpu) value=0.5 ;;
+                --io-max) value='8:0 wbps=1048576' ;;
+                --vol) value=/srv/a:/a ;;
+                --device) value=/dev/fuse ;;
+                --rootfs|--workspace) value=/srv/not-here ;;
+                --base) value=0123456789ab ;;
+                --seccomp) value=deny ;;
+                --net) value=nat ;;
+                --oom-score) value=-5 ;;
+                --ttl) value=8h ;;
+                --restart) value=no ;;
+                --link) value=other ;;
+                --dns) value=9.9.9.9 ;;
+                --publish) value=8080:80 ;;
+                --profile) value=agent ;;
+                *) echo "$opt: the case has no value for it"; bad=1; continue ;;
+            esac
+        fi
+        printf '[host web1]\n[box a]\nhost = web1\n%s = %s\n' "${opt#--}" "$value" > "$F/file"
+        plan > "$F/out" 2>&1 && planned web1 create a '' || { cat "$F/out"; echo "${opt#--} = $value is not taken"; bad=1; }
+        printf '[host web1]\n[box a]\nhost = web1\n%s = ,\n' "${opt#--}" > "$F/file"
+        said=$(plan 2>&1) && case $opt in --rootfs) ;; *) echo "${opt#--} = , is taken"; bad=1 ;; esac
+    done <<EOF
+$(lb create --help | awk '{ for (i = 1; i <= 2; i++) if ($i ~ /^--/ && (i == 1 || $1 == "-p,")) { v = $(i + 1); print $i, ((v ~ /^[<\[]/ || v ~ /\|/) ? "value" : "flag") } }')
+EOF
+    echo "create's options that are keys: $count"
+    [ "$count" -ge 26 ] || { echo "create --help names fewer than 26"; bad=1; }
+    return $bad
+}
+
+# What is no fleet is refused before any host is asked, with the line it is
+# on and the section: the file's own words, a host, and a box that create
+# would refuse, of one option or of two that do not go together.
+t_fleet_refusals() {
+    local bad=0 said i
+    fleet_hosts web1
+    no() { # what it says, the line it names, the file
+        printf '%b' "$3" > "$F/file"
+        said=$(plan 2>&1) && { echo "taken: $3"; bad=1; return; }
+        case $said in *"$1"*) ;; *) echo "'$3' says: $said"; bad=1 ;; esac
+        case $2 in "") ;; *) case $said in *"in $F/file, line $2"*) ;; *) echo "'$3' does not name line $2: $said"; bad=1 ;; esac ;; esac
+    }
+    local h='[host web1]\n' b='[host web1]\n[box a]\nhost = web1\n'
+    no 'has no [host <name>]' '' '# nothing\n'
+    no 'a section is [host <name>] or [box <name>]' 1 '[hosts web1]\n'
+    no 'a section is [host <name>] or [box <name>]' 2 '\n[host web1\n'
+    no 'a section is [host <name>] or [box <name>]' 1 '[host]\n'
+    no "a host's name is of" 1 '[host -oProxyCommand=x]\n'
+    no "a host's name is of" 1 '[host web1 web2]\n'
+    no 'two hosts of this name' 2 "$h$h"
+    no "a box's name is 1 to 30" 2 "$h[box a/b]\n"
+    no "a box's name is 1 to 30" 2 "$h[box -a]\n"
+    no 'a line is a section, or <key> = <value>' 2 "${h}port\n"
+    no 'a setting is of a host or of a box' 1 'port = 22\n'
+    no 'there is no value for port' 2 "${h}port =\n"
+    no 'this is given twice: port' 3 "${h}port = 22\nport = 23\n"
+    no 'port is a number from 1 to 65535, not: 0' 2 "${h}port = 0\n"
+    no 'a host has ssh, port, sudo and lightbox, and not: user' 2 "${h}user = me\n"
+    for i in -oProxyCommand=x 'a b' me@ @web1 me@-web1 'web1;x' 'me@web1:22/x' a@b@c; do
+        no "ssh is [<user>@]<host>, as ssh takes it, with port for its port, not: $i" 2 "${h}ssh = $i\n"
+    done
+    no 'sudo is true or false, not: maybe' 2 "${h}sudo = maybe\n"
+    no 'lightbox is the absolute path' 2 "${h}lightbox = bin/lightbox\n"
+    no 'the box has no host = <name>' 2 "$h[box a]\nmem = 1G\n"
+    no 'no host of this name in the file: web9' 3 "$h[box a]\nhost = web1 web9\n"
+    no 'the box names this host twice: web1' 3 "$h[box a]\nhost = web1 web1\n"
+    no 'a host has two boxes of this name: a' 4 "$b[box a]\nhost = web1\n"
+    no 'a box has host, ip, image and the options of create, and not: memory' 4 "${b}memory = 1G\n"
+    no 'a box has host, ip, image and the options of create, and not: --mem' 4 "$b--mem = 1G\n"
+    no 'this is given twice: mem' 5 "${b}mem = 1G\nmem = 2G\n"
+    no '--mem takes <number>[K|M|G|T] or max, not: lots' 4 "${b}mem = lots\n"
+    no 'privileged is true or false, not: yes' 4 "${b}privileged = yes\n"
+    no 'ip is an IPv4 address, not: 10.0.0' 4 "${b}ip = 10.0.0\n"
+    no 'there is already a volume at that destination' 5 "${b}vol = /a:/x\nvol = /b:/x\n"
+    no 'a container with --net none has no address: 10.0.0.9' 2 "${b}ip = 10.0.0.9\nnet = none\n"
+    no '--profile agent refuses --privileged' 2 "${b}profile = agent\nprivileged = true\n"
+    no '--workspace takes an absolute path: ws' 2 "${b}workspace = ws\n"
+    no "there is no directory with an image at $F/images/app" 4 "${b}image = images/app\n"
+    no 'there is no directory with an image at /none' 4 "${b}image = /none\n"
+    no "$F/web1/base is no image that import takes: it has no oci-layout" 4 "${b}image = web1/base\n"
+    no 'a box is made of one of image, rootfs and base' 4 "${b}image = /none\nrootfs = /srv\n"
+    no 'a box is made of one of image, rootfs and base' 5 "${b}base = 0123456789ab\nimage = /none\n"
+    no 'this is given twice: image' 5 "${b}image = /a\nimage = /b\n"
+    for i in docker://docker.io/library/alpine docker://docker.io/library/alpine:3 oci://a/b "http://a/b@sha256:$(printf '0%.0s' $(seq 64))" \
+             "docker://a/b:3@sha256:$(printf '0%.0s' $(seq 64))" "docker://a/b@sha256:$(printf 'A%.0s' $(seq 64))" "docker://a/\$b@sha256:$(printf '0%.0s' $(seq 64))"; do
+        no "image is a directory here, or a name in a registry with its digest, and not $i: " 4 "${b}image = $i\n"
+    done
+    for i in "/a'b:/x" '/a\\\\b:/x' '/a!b:/x' '/\0303\0251:/x' '/a\tb\001:/x'; do
+        no 'a line has a quote, a backslash, an exclamation mark or a character that is not ASCII' 4 "${b}vol = $i\n"
+    done
+    no 'has a NUL byte in it' '' "$h\0000$h"
+    head -c 300000 /dev/zero | tr '\0' '#' > "$F/file"
+    said=$(plan 2>&1) && bad=1
+    case $said in *'larger than the 256 KB lightbox reads'*) ;; *) echo "a file of 300000 bytes: $said"; bad=1 ;; esac
+    [ -z "$(ls "$F" | grep '^words')" ] || { echo "a host was asked"; bad=1; }
+    # a file that is a pipe is read to its end
+    { printf '[host web1]\n'; sleep 0.2; printf '[box late]\nhost = web1\n'; } |
+        PATH="$F/bin:$PATH" "$LB" fleet plan /dev/stdin > "$F/out" 2>&1 && planned web1 create late '' || { cat "$F/out"; bad=1; }
+    said=$(lb --config "$CONF" fleet plan "$F/file" 2>&1) && bad=1
+    case $said in *'fleet reads no lightbox.conf'*) ;; *) echo "--config: $said"; bad=1 ;; esac
+    for i in '' 'plan' 'plan a b' 'frob a' 'apply' 'plan --prune' 'plan a --frob' '--prune plan a' 'plan a --remake' 'apply --remake'; do
+        # shellcheck disable=SC2086  # words of their own
+        said=$(lb fleet $i 2>&1) && bad=1
+        [ "$said" = 'Usage: lightbox fleet plan <file> [--prune] [--prune-images] | fleet apply <file> [--prune] [--prune-images] [--remake]' ] || { echo "fleet $i: $said"; bad=1; }
+    done
+    return $bad
+}
+
+# What a host answers is somebody else's: one that is not reached, that has no
+# lightbox, that answers with what is no list, more than is read or a box it
+# was not asked for is said, with nothing of it that a terminal would obey,
+# and the hosts after it are planned for all the same; fleet then ends with 1.
+# A running box as the file has it is the same, and an older lightbox's
+# answer, which does not say all of a box, is not taken for one.
+t_fleet_answers() {
+    local bad=0 esc said
+    esc=$(printf '\033')
+    fleet_hosts up down
+    printf '[host down]\n[host up]\n[box a]\nhost = down up\ncopy = true\n' > "$F/file"
+    on up create a --copy --restart always >/dev/null && on up create b --copy >/dev/null || return 1
+    on up ls --json | sed 's/"stopped"/"running"/' > "$F/up.ls"
+    on up inspect a --json | sed 's/"state":"stopped"/"state":"running"/' > "$F/up.a"
+    cp "$F/up.ls" "$F/up/ls" && cp "$F/up.a" "$F/up/inspect" || return 1
+    down() { # what is said of it
+        if plan > "$F/out" 2> "$F/err"; then echo "$1: fleet plan ended with 0"; bad=1; fi
+        grep -qF -- "$1" "$F/err" || { cat "$F/out" "$F/err"; echo "not said: $1"; bad=1; }
+        grep -qx 'Error: 1 of 2 hosts could not be planned for whole' "$F/err" || { echo "$1: not counted"; bad=1; }
+        ! grep -q "$esc" "$F/out" "$F/err" || { echo "$1: an escape of the host's went to the terminal"; bad=1; }
+        planned up same a '' || bad=1
+        python3 -I -c 'import os, sys; [os.unlink(p) for p in sys.argv[1:] if os.path.exists(p)]' \
+            "$F/down/says" "$F/down/status" "$F/down/ls" "$F/down/inspect"
+    }
+    echo 255 > "$F/down/status"; printf 'No ED25519 host key is known for down\r\nHost key %s[31mverification failed.\n' "$esc" > "$F/down/says"
+    down 'Error: down was not reached over ssh, as down:'
+    grep -qx '  down: No ED25519 host key is known for down' "$F/err" &&
+        grep -qx '  down: Host key ?\[31mverification failed.' "$F/err" || { cat "$F/err"; echo "what ssh said is not there"; bad=1; }
+    # with no host that answers there is no plan, and none is said
+    printf '[host down]\n' > "$F/alone"; echo 255 > "$F/down/status"
+    said=$(PATH="$F/bin:$PATH" "$LB" fleet plan "$F/alone" 2>/dev/null) && { echo "a fleet of no host that answers ended with 0"; bad=1; }
+    [ -z "$said" ] || { echo "a plan of no host: $said"; bad=1; }
+    echo 127 > "$F/down/status"; echo 'lightbox: not found' > "$F/down/says"
+    down 'Error: down: lightbox ls there failed:'
+    grep -qx '  down: lightbox: not found' "$F/err" || bad=1
+    echo 'Welcome to down' > "$F/down/ls"
+    down 'Error: down: lightbox ls --json there does not answer with its list of boxes'
+    echo '[{"name":"../../x","ip":"-","status":"running","pid":1}]' > "$F/down/ls"
+    down 'Error: down: lightbox ls --json there does not answer with its list of boxes'
+    printf '[{"name":"a","ip":"-","status":"\\u001b[2J","pid":1}]' > "$F/down/ls"
+    down 'Error: down: lightbox ls --json there does not answer with its list of boxes'
+    # an escape of one character, which is no ASCII control
+    printf '[{"name":"a","ip":"-","status":"\\u009b2J","pid":1}]' > "$F/down/ls"
+    down 'Error: down: lightbox ls --json there does not answer with its list of boxes'
+    python3 -I -c 'import json; print(json.dumps([{"name": "b%d" % i, "ip": "-", "status": "stopped", "pid": None} for i in range(1024)]))' > "$F/down/ls"
+    down 'Error: down: lightbox ls there lists 1024 boxes, the most it does, and there may be more'
+    head -c 5000000 /dev/zero | tr '\0' ' ' > "$F/down/ls"
+    down 'Error: down answers with more than lightbox reads'
+    cp "$F/up.ls" "$F/down/ls"; sed 's/"name":"a"/"name":"b"/' "$F/up.a" > "$F/down/inspect"
+    down 'Error: down: lightbox inspect --json there does not answer with the boxes it was asked for'
+    # one box that cannot be read, or not for whole
+    unread() { # what is said of it, the answer
+        cp "$F/up.ls" "$F/down/ls"; printf '%s' "$2" > "$F/down/inspect"
+        if plan > "$F/out" 2> "$F/err"; then echo "$1: fleet plan ended with 0"; bad=1; fi
+        planned down unknown a "$1" && planned up same a '' || bad=1
+        python3 -I -c 'import os, sys; [os.unlink(p) for p in sys.argv[1:]]' "$F/down/ls" "$F/down/inspect"
+    }
+    unread 'its configuration cannot be read there' ''
+    unread 'inspect there does not say its restart as 0.12.0 and later do' "$(sed 's/"restart":"always",//' "$F/up.a")"
+    unread 'inspect there does not say its mem as 0.12.0 and later do' "$(sed 's/"mem":"[^"]*"/"mem":"lots"/' "$F/up.a")"
+    unread 'inspect there does not say its volumes as 0.12.0 and later do' \
+        "$(sed 's|"volumes":\[\]|"volumes":[{"src":"/a","dst":"/b","ro":1}]|' "$F/up.a")"
+    # a create that was killed left its directory
+    echo '[{"name":"a","ip":"-","status":"creating","pid":null}]' > "$F/down/ls"; : > "$F/down/inspect"
+    plan > "$F/out" 2>&1 && planned down remake a 'its create never finished' || { cat "$F/out"; bad=1; }
+    return $bad
+}
+
+# Under sudo, ssh is root's, with root's keys and known_hosts: a host that is
+# not reached says so, once however many are not, with whoever ran sudo, and
+# nothing of that name that a terminal would obey (ROADMAP H.5). Not for a
+# root that sudo did not start, nor root's own sudo, nor sudo -u <user>, nor
+# where every host was reached. Root here is a user namespace's.
+t_fleet_sudo() {
+    unshare -r true 2>/dev/null || { echo "user namespaces are not available to this user"; return 77; }
+    local bad=0 esc hint h
+    esc=$(printf '\033')
+    hint="  Under sudo, ssh ran as root, with root's keys and known_hosts and not those of alice: run lightbox fleet without sudo, as it needs no root on this machine"
+    fleet_hosts down1 down2 up
+    for h in down1 down2; do
+        echo 255 > "$F/$h/status"; echo "alice@$h: Permission denied (publickey)." > "$F/$h/says"
+    done
+    echo '[]' > "$F/up/ls"; echo '[]' > "$F/up/bases"
+    printf '[host down1]\n[host down2]\n' > "$F/file"
+    as_root() { # env's words: what sudo leaves
+        HOME="$W/nobody" PATH="$F/bin:$PATH" unshare -r -- env -u LIGHTBOX_CONFIG -u SUDO_USER "$@" "$LB" fleet plan "$F/file"
+    }
+    if as_root SUDO_USER=alice > "$F/out" 2> "$F/err"; then echo "a fleet of hosts not reached ended with 0"; bad=1; fi
+    grep -qx '  down2: alice@down2: Permission denied (publickey).' "$F/err" || { cat "$F/err"; echo "what ssh said is not there"; bad=1; }
+    [ "$(grep -cxF -- "$hint" "$F/err")" = 1 ] || { cat "$F/err"; echo "sudo is not said once for two hosts"; bad=1; }
+    [ "$(sed -n 3p "$F/err")" = "$hint" ] || { cat "$F/err"; echo "sudo is not said with the first host"; bad=1; }
+    as_root "SUDO_USER=al${esc}[31mice" > "$F/out" 2> "$F/err"
+    grep -qF "not those of al?[31mice:" "$F/err" || { cat "$F/err"; echo "sudo's user with an escape is not said"; bad=1; }
+    ! grep -q "$esc" "$F/err" || { echo "an escape of SUDO_USER went to the terminal"; bad=1; }
+    for h in '' SUDO_USER=root SUDO_USER=; do
+        # shellcheck disable=SC2086     # no word at all for the first
+        as_root $h > "$F/out" 2> "$F/err"
+        ! grep -q 'Under sudo' "$F/err" || { cat "$F/err"; echo "sudo is said with ${h:-no SUDO_USER}"; bad=1; }
+    done
+    if [ "$(id -u)" -ne 0 ]; then
+        HOME="$W/nobody" PATH="$F/bin:$PATH" env -u LIGHTBOX_CONFIG SUDO_USER=alice "$LB" fleet plan "$F/file" > "$F/out" 2> "$F/err"
+        ! grep -q 'Under sudo' "$F/err" || { cat "$F/err"; echo "sudo is said for a user that is not root"; bad=1; }
+    fi
+    printf '[host up]\n' > "$F/file"
+    as_root SUDO_USER=alice > "$F/out" 2> "$F/err" || { cat "$F/out" "$F/err"; echo "a host that was reached under sudo is not planned"; bad=1; }
+    ! grep -q 'Under sudo' "$F/err" || { cat "$F/err"; echo "sudo is said where every host was reached"; bad=1; }
+    return $bad
+}
+
+# inspect says the base a box's snapshot was taken of, and the name servers it
+# was made to ask: what fleet plan holds a box's rootfs and dns to.
+t_fleet_base_and_dns() {
+    local bad=0
+    fleet_hosts web1
+    # as a create with an overlay leaves it, which an ordinary user's cannot
+    on web1 create a --copy --restart always --dns 9.9.9.9 --dns 1.1.1.1 >/dev/null || return 1
+    mkdir -p "$F/web1/data/bases/0123456789ab/rootfs" && printf '/srv/alpine\n' > "$F/web1/data/bases/0123456789ab/source" &&
+        echo 'base=0123456789ab' >> "$F/web1/data/containers/a/.conf" || return 1
+    on web1 inspect a | grep -E '^(base|base_source|dns): '
+    [ "$(on web1 inspect a | grep -E '^(base|base_source|dns): ')" = 'base: 0123456789ab
+base_source: /srv/alpine
+dns: 9.9.9.9
+dns: 1.1.1.1' ] || { echo "inspect does not say them"; bad=1; }
+    of() { # word, why, the box's lines
+        printf "[host web1]\n[box a]\nhost = web1\n$3" > "$F/file"
+        plan > "$F/out" 2>&1 && planned web1 "$1" a "$2" || { cat "$F/out"; bad=1; }
+    }
+    of start 'it is stopped' ''
+    of start 'it is stopped' 'rootfs = /srv/alpine/\ndns = 9.9.9.9\ndns = 1.1.1.1\n'
+    of start 'it is stopped' 'base = 0123456789ab\n'
+    of remake 'base 0123456789ab -> 0123456789ac' 'base = 0123456789ac\n'
+    of remake 'rootfs /srv/alpine -> /srv/debian' 'rootfs = /srv/debian\n'
+    of remake 'storage overlay -> copy' 'copy = true\n'
+    of remake 'dns -1.1.1.1' 'dns = 9.9.9.9\n'
+    of remake 'dns in another order' 'dns = 1.1.1.1\ndns = 9.9.9.9\n'
+
+    # a copy of a base says which, and one of a rootfs does not
+    sed -i 's/^base=/copied=/' "$F/web1/data/containers/a/.conf"
+    [ "$(on web1 inspect a | grep -E '^(storage|base|base_copied|base_source): ')" = 'storage: copy
+base: -
+base_copied: 0123456789ab
+base_source: -' ] || { on web1 inspect a; echo "inspect does not say what a copy is of"; bad=1; }
+    of start 'it is stopped' 'base = 0123456789ab\n'
+    ! grep -q '^Note:' "$F/out" || { cat "$F/out"; bad=1; }
+    of remake 'base 0123456789ab -> 0123456789ac' 'base = 0123456789ac\n'
+    of start 'it is stopped' 'rootfs = /srv/alpine\n'
+    grep -qx 'Note: web1: a is a copy, and what it was made of is not on record there: its rootfs is not compared' "$F/out" || { cat "$F/out"; bad=1; }
+    sed -i '/^copied=/d' "$F/web1/data/containers/a/.conf"
+    of start 'it is stopped' 'base = 0123456789ac\n'
+    grep -qx 'Note: web1: a is a copy, and what it was made of is not on record there: its base is not compared' "$F/out" || { cat "$F/out"; bad=1; }
+    return $bad
+}
+
+# A box of an image in a directory here: plan says that it is sent, once for
+# all the boxes of a host that name it, and apply sends it, its two files and
+# its blobs and nothing else that is in the directory, to the base import of
+# the host, held to its digest; the box is made of it. A second apply sends
+# nothing; one of a file that names another image sends that and makes the box
+# again; and an image a host has already, however it came there, is not sent.
+t_fleet_image() {
+    need_python || return 77
+    unshare -r --mount true 2>/dev/null || { echo "user namespaces are not available to this user"; return 77; }
+    local bad=0 id second there digest
+    fleet_hosts web1 web2
+    pretend_root
+    mkdir -p "$F/images" || return 1
+    # shellcheck disable=SC2016     # the script is for the shell in the namespace
+    HOME="$W/home" LIGHTBOX_CONFIG="$CONF" unshare -r --mount -- bash -c '
+        "$2" create web 10.0.0.2 --copy > /dev/null && "$2" export web "$1/images/app" > /dev/null' _ "$F" "$LB" || return 1
+    cp -r "$F/images/app" "$F/images/next" && python3 -I "$IMAGE_EDIT" "$F/images/next" no-annotations &&
+        python3 -I "$IMAGE_EDIT" "$F/images/next" gzip && echo more > "$W/more" && tar -C "$W" --owner=0 --group=0 -cf "$W/more.tar" more &&
+        python3 -I "$IMAGE_EDIT" "$F/images/next" add-layer "$W/more.tar" || { echo "no images"; return 1; }
+    echo "not for a host" > "$F/images/app/notes" && echo "nor this" > "$F/images/app/blobs/sha256/$(printf '0%.0s' $(seq 64))" || return 1
+    digest=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["manifests"][0]["digest"])' "$F/images/app/index.json")
+    of_image() { # image
+        printf '[host web1]\n[host web2]\n[box app]\nhost = web1 web2\nimage = %s\n[box also]\nhost = web1\nimage = %s\n' "$1" "$1" > "$F/file"
+    }
+    of_image images/app
+
+    plan > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
+    cat "$F/out"
+    grep -Eqx '  copy     images/app            not there: [0-9]+ KB are sent' "$F/out" && [ "$(grep -c '^  copy ' "$F/out")" = 2 ] &&
+        grep -qx 'Plan: 2 copy, 3 create' "$F/out" || { echo "the plan does not say what is sent"; bad=1; }
+    [ ! -e "$F/web1/data/bases" ] && [ ! -e "$F/sent" ] || { echo "fleet plan sent something"; bad=1; }
+
+    rm -f "$F"/words.*
+    apply > "$F/out" 2> "$F/err" || { cat "$F/out" "$F/err"; return 1; }
+    cat "$F/out" "$F/err"
+    id=$(sed -n 's/^web1: images\/app copied, as the base \([0-9a-f]\{12\}\)$/\1/p' "$F/out")
+    [ "$(sed '1,/^Plan:/d' "$F/out" | sed 's/base [0-9a-f]*$/base/')" = 'web1: copying images/app
+web1: images/app copied, as the base
+web1: app created
+web1: also created
+web1: app started
+web1: also started
+web2: copying images/app
+web2: images/app copied, as the base
+web2: app created
+web2: app started
+Applied: the hosts have the boxes of the file' ] || { echo "not what was to be done, or not in that order"; bad=1; }
+    asked | grep '^web1' | diff - <(cat <<EOF
+web1 ls --json
+web1 base ls --json
+web1 base import - --digest $digest
+web1 base ls --json
+web1 create app --base $id --restart always
+web1 create also --base $id --restart always
+web1 start app
+web1 start also
+EOF
+    ) || { echo "web1 was asked something else"; bad=1; }
+    python3 -I -c '
+import sys, tarfile
+names = sorted(m.name for m in tarfile.open(sys.argv[1]))
+assert len(names) == 5 and names[-2:] == ["index.json", "oci-layout"] and all(n.startswith("blobs/sha256/") for n in names[:3]), names
+assert all(m.isfile() and m.uid == m.gid == 0 and not m.mode & 0o7000 for m in tarfile.open(sys.argv[1]))
+' "$F/sent" || { echo "what was sent is not the image alone"; bad=1; }
+    python3 -I -c '
+import json, sys
+lines = [json.loads(l) for l in open(sys.argv[1])][:2]
+assert [l["event"] for l in lines] == ["start", "end"] and all(l["box"] is None and l["box_id"] is None for l in lines), lines
+assert lines[0]["via"] == "fleet" and lines[0]["argv"] == ["base", "import", "-", "--digest", sys.argv[2]] and lines[1]["status"] == 0, lines
+' "$F/web1/data/audit.log" "$digest" || { echo "the audit log does not have the import"; bad=1; }
+    [ "$(ls -A "$F/web1/data/bases")" = "$id" ] && [ -e "$F/web1/data/bases/$id/rootfs/etc/passwd" ] || { ls -A "$F/web1/data/bases"; echo "more than the snapshot is left"; bad=1; }
+    on web1 base ls --json > "$F/bases" && python3 -I -c '
+import json, sys
+(b,) = json.load(open(sys.argv[1]))
+assert b["id"] == sys.argv[2] and len(b["layers"]) == 1 and b["layer"] is None and b["from"] == [], b
+' "$F/bases" "$id" || { cat "$F/bases"; echo "base ls --json does not say it"; bad=1; }
+    [ $bad -eq 0 ] || return 1
+
+    # an overlay of the base or, where none mounts in a user namespace, a copy of it
+    grep -Eqx "(base|copied)=$id" "$F/web1/data/containers/app/.conf" || { echo "app does not know what it is of"; return 1; }
+    rm -f "$F"/words.* "$F/sent"
+    plan > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
+    grep -qx 'Plan: 3 start' "$F/out" || { cat "$F/out"; echo "a second plan is not of starts alone, which are only pretended here"; bad=1; }
+    apply > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
+    [ ! -e "$F/sent" ] && ! grep -q copying "$F/out" || { cat "$F/out"; echo "a second apply sent the image again"; bad=1; }
+
+    # another image; which web2 was given by hand, compressed another way
+    HOME="$W/home" LIGHTBOX_CONFIG="$F/web2/lightbox.conf" unshare -r --mount -- "$LB" base import "$F/images/next" > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
+    there=$(on web2 base ls --json | python3 -I -c 'import json, sys; print(next(b["id"] for b in json.load(sys.stdin) if len(b["layers"]) == 1))')
+    # of a copy whose base was removed there is nothing to compare, which is said
+    cp -r "$F/web1/data/bases" "$F/bases.kept"
+    if grep -q '^copied=' "$F/web1/data/containers/app/.conf" && on web1 base rm "$id" > /dev/null; then
+        of_image images/app
+        plan > "$F/out" 2>&1
+        grep -qx 'Note: web1: app is a copy, and what it was made of is not on record there: its image is not compared' "$F/out" &&
+            grep -qx 'Plan: 3 start' "$F/out" || { cat "$F/out"; echo "a base that was removed is not said, or the box is to be made again"; bad=1; }
+        rm -rf "$F/web1/data/bases" && cp -r "$F/bases.kept" "$F/web1/data/bases" || return 1
+    fi
+    of_image "$F/images/next"
+    apply --remake > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
+    cat "$F/out"
+    planned web1 remake app "image $id -> $F/images/next" && planned web1 remake also "image $id -> $F/images/next" &&
+        planned web2 remake app "image $there -> $F/images/next" || bad=1
+    grep -qx 'Plan: 1 copy, 3 remake, 2 unused' "$F/out" && [ "$(grep -c ': copying' "$F/out")" = 1 ] || { echo "not one image to one host"; bad=1; }
+    second=$(sed -n 's/^web1: .* copied, as the base \([0-9a-f]\{12\}\)$/\1/p' "$F/out")
+    [ -n "$second" ] && [ "$second" != "$id" ] && [ "$(cat "$F/web1/data/bases/$second/rootfs/more")" = more ] &&
+        grep -Eqx "(base|copied)=$second" "$F/web1/data/containers/app/.conf" &&
+        { grep -q '^base=' "$F/web2/data/containers/app/.conf" || [ "$(cat "$F/web2/data/containers/app/rootfs/more")" = more ]; } ||
+        { echo "app is not of the other image"; bad=1; }
+    plan > "$F/out" 2>&1 && grep -qx 'Plan: 3 start, 2 unused' "$F/out" || { cat "$F/out"; echo "the boxes of the other image are not as the file has them"; bad=1; }
+
+    # what the host finds wrong stops the apply, with no box touched and nothing left there
+    cp -r "$F/images/next" "$F/images/bad" && echo again > "$W/more" && tar -C "$W" --owner=0 --group=0 -cf "$W/more.tar" more &&
+        python3 -I "$IMAGE_EDIT" "$F/images/bad" add-layer "$W/more.tar" && python3 -I "$IMAGE_EDIT" "$F/images/bad" byte layer || return 1
+    printf '[host web1]\n[box late]\nhost = web1\nimage = images/bad\n' > "$F/file"
+    id=$(ls -A "$F/web1/data/bases")
+    if apply > "$F/out" 2> "$F/err"; then echo "an image with a byte changed was taken"; bad=1; fi
+    cat "$F/err"
+    grep -qx 'Error: web1: lightbox base import there failed:' "$F/err" &&
+        grep -q 'web1: Error: what came on standard input is no image that import takes: a layer is not what it is named by' "$F/err" &&
+        [ "$(sed -n '/What is left to do/,$p' "$F/err" | tail -n +2)" = '  web1: copy images/bad
+  web1: create late
+  web1: start late' ] || { echo "what failed and what is left is not said"; bad=1; }
+    [ "$(ls -A "$F/web1/data/bases")" = "$id" ] && [ ! -e "$F/web1/data/containers/late" ] || { echo "something is left of it"; bad=1; }
+    # and a blob that is not there is said before a host is asked
+    rm -f "$F"/words.*
+    python3 -I "$IMAGE_EDIT" "$F/images/bad" gone layer || return 1
+    if apply > "$F/out" 2>&1; then echo "an image without a layer was taken"; bad=1; fi
+    grep -qx "Error: $F/images/bad is no image that import takes: a layer is not among its blobs" "$F/out" &&
+        grep -qx "  in $F/file, line 4" "$F/out" && [ ! -e "$F/words.0" ] || { cat "$F/out"; echo "it was not refused here, with its line"; bad=1; }
+    return $bad
+}
+
+# A box of an image in a registry, by its digest: the host's skopeo copies it,
+# as the account ssh is for and not through sudo, into a directory that is
+# gone after it, and base import is told the name it came by. By the digest
+# alone a host is known to have it, under another name too; and a box that
+# turns out to be of what was copied, as two digests can be of one image, is
+# left as it is.
+t_fleet_registry_image() {
+    need_python || return 77
+    unshare -r --mount true 2>/dev/null || { echo "user namespaces are not available to this user"; return 77; }
+    local bad=0 a b id name=docker://registry.lan:5000/team/app
+    a=$(printf 'a%.0s' $(seq 64)) b=$(printf 'b%.0s' $(seq 64))
+    fleet_hosts web1
+    pretend_root
+    # shellcheck disable=SC2016     # the script is for the shell in the namespace
+    HOME="$W/home" LIGHTBOX_CONFIG="$CONF" unshare -r --mount -- bash -c '
+        "$2" create web 10.0.0.2 --copy > /dev/null && "$2" export web "$1/image" > /dev/null' _ "$F" "$LB" || return 1
+    cat > "$F/bin/skopeo" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$@" "uid $(id -u)" > "$F/skopeo"
+[ ! -e "$F/no-registry" ] || { echo "skopeo: the registry does not answer" >&2; exit 1; }
+[ "$1 $2" = 'copy --quiet' ] && cp -r "$F/image" "${4#oci:}"
+EOF
+    chmod +x "$F/bin/skopeo"
+    of_name() { printf '[host web1]\n[box app]\nhost = web1\nimage = %s\n' "$1" > "$F/file"; }
+    gone_again() { # the directory skopeo was given
+        local d
+        d=$(sed -n 's/^oci:\(.*\)\/image$/\1/p' "$F/skopeo")
+        case $d in /var/tmp/lightbox.*) [ ! -e "$d" ] ;; *) false ;; esac || { cat "$F/skopeo"; echo "its directory is there still"; return 1; }
+    }
+
+    of_name "$name@sha256:$a"
+    touch "$F/no-registry"
+    if apply > "$F/out" 2> "$F/err"; then echo "an image that was not copied was taken"; bad=1; fi
+    cat "$F/out" "$F/err"
+    planned web1 copy "$name@sha256:$a" 'not there: its skopeo copies it' || bad=1
+    grep -qx '  web1: skopeo: the registry does not answer' "$F/err" && grep -qx '  web1: create app' "$F/err" &&
+        [ ! -e "$F/web1/data/containers/app" ] || { echo "what failed is not said"; bad=1; }
+    gone_again || bad=1
+    rm "$F/no-registry"
+
+    apply > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
+    cat "$F/out"
+    id=$(sed -n 's/^web1: .* copied, as the base \([0-9a-f]\{12\}\)$/\1/p' "$F/out")
+    [ "$(sed -n 1,3p "$F/skopeo" | paste -sd' ')" = "copy --quiet $name@sha256:$a" ] && [ "$(tail -n 1 "$F/skopeo")" = "uid $(id -u)" ] ||
+        { cat "$F/skopeo"; echo "skopeo was given something else"; bad=1; }
+    gone_again || bad=1
+    grep -Eqx "sudo lightbox --via fleet base import /var/tmp/lightbox.[A-Za-z0-9]{6}/image --from $name@sha256:$a" "$F/sudo" ||
+        { cat "$F/sudo"; echo "base import was not asked for with sudo, with the name it has"; bad=1; }
+    [ "$(cat "$F/web1/data/bases/$id/from")" = "$name@sha256:$a" ] && on web1 base ls | grep -q "^$id  .*  $name@sha256:$a  " ||
+        { on web1 base ls; echo "the base does not have its name on record"; bad=1; }
+    [ $bad -eq 0 ] || return 1
+
+    # the same digest in another registry is the same image
+    rm "$F/skopeo"
+    of_name "docker://mirror.lan/app@sha256:$a"
+    apply > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
+    [ ! -e "$F/skopeo" ] || { cat "$F/out"; echo "an image of that digest was copied again"; bad=1; }
+    # and another digest is copied, and may be the image the box has
+    of_name "$name@sha256:$b"
+    apply --remake --prune-images > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
+    cat "$F/out"
+    planned web1 remake app "image $id -> $name@sha256:$b" || bad=1
+    grep -qx "web1: the base $id is of an image of the file, and stays" "$F/out" || { echo "its base was to be removed"; bad=1; }
+    grep -qx 'web1: app is of that image already, and stays' "$F/out" && ! grep -q 'app removed' "$F/out" &&
+        [ "$(cat "$F/web1/data/bases/$id/from")" = "$name@sha256:$a
+$name@sha256:$b" ] || { echo "the box was made again, or the base does not have both names"; bad=1; }
+    plan > "$F/out" 2>&1 && planned web1 start app 'it is stopped' || { cat "$F/out"; bad=1; }
+    return $bad
+}
+
+# The same with skopeo itself and a registry, tests/registry.py on the
+# loopback: what the registry has is compressed and of another digest than
+# what was sent to it, and the box is made of that.
+t_fleet_skopeo() {
+    need_python || return 77
+    command -v skopeo >/dev/null 2>&1 || { echo "no skopeo to copy an image with"; return 77; }
+    unshare -r --mount true 2>/dev/null || { echo "user namespaces are not available to this user"; return 77; }
+    local pid port='' n=0 rc digest
+    fleet_hosts web1
+    pretend_root
+    # shellcheck disable=SC2016     # the script is for the shell in the namespace
+    HOME="$W/home" LIGHTBOX_CONFIG="$CONF" unshare -r --mount -- bash -c '
+        "$2" create web 10.0.0.2 --copy > /dev/null && "$2" export web "$1/image" > /dev/null' _ "$F" "$LB" || return 1
+    # with nothing of this user's, and of a registry that has no certificate
+    mkdir -p "$W/home/run" && cat > "$F/bin/skopeo" <<EOF
+#!/bin/sh
+exec env -i PATH="$PATH" HOME="$W/home" XDG_RUNTIME_DIR="$W/home/run" XDG_CONFIG_HOME="$W/home/.config" \\
+    timeout 120 "$(command -v skopeo)" --insecure-policy "\$@"
+EOF
+    chmod +x "$F/bin/skopeo"
+    python3 -I "$REGISTRY" "$W/registry" "$W/port" "$W/registry.log" > "$W/registry.out" 2>&1 &
+    pid=$!
+    while [ ! -s "$W/port" ] && [ $n -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
+    port=$(cat "$W/port" 2>/dev/null)
+    of_registry() {
+        [ -n "$port" ] || { cat "$W/registry.out"; echo "the registry did not start"; return 1; }
+        "$F/bin/skopeo" copy --quiet --dest-tls-verify=false --digestfile "$W/digest" "oci:$F/image" "docker://127.0.0.1:$port/boxes/web:latest" ||
+            { echo "skopeo did not copy the image to the registry"; return 1; }
+        digest=$(cat "$W/digest")
+        sed -i 's/--insecure-policy "\$@"/--insecure-policy "$@" --src-tls-verify=false/' "$F/bin/skopeo"
+        printf '[host web1]\n[box app]\nhost = web1\nimage = docker://127.0.0.1:%s/boxes/web@%s\n' "$port" "$digest" > "$F/file"
+        apply > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
+        cat "$F/out"
+        grep -qx "web1: docker://127.0.0.1:$port/boxes/web@$digest copied, as the base [0-9a-f]*" "$F/out" &&
+            [ "$(on web1 inspect app | sed -n 's/^name: //p')" = app ] && [ -z "$(find "$F/web1/data/bases" -name '.image*')" ] ||
+            { echo "the box is not made of it"; return 1; }
+        # a digest the registry has not is no image, and stops the apply
+        sed -i "s/@sha256:.*/@sha256:$(printf '0%.0s' $(seq 64))/; s/box app/box other/" "$F/file"
+        if apply > "$F/out" 2>&1; then echo "a digest the registry does not have was copied"; return 1; fi
+        grep -q '  web1: create other' "$F/out" && [ ! -e "$F/web1/data/containers/other" ] || { cat "$F/out"; return 1; }
+    }
+    of_registry
+    rc=$?
+    kill "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    return $rc
+}
+
+# An image that apply brought is said once no box is of it, and goes with
+# --prune-images alone, after the boxes are made again: not while a box is of
+# it, be that a copy, nor one that somebody imported by hand, before or since.
+t_fleet_prune_images() {
+    need_python || return 77
+    unshare -r --mount true 2>/dev/null || { echo "user namespaces are not available to this user"; return 77; }
+    local bad=0 first second hand n
+    fleet_hosts web1
+    pretend_root
+    mkdir -p "$F/images" || return 1
+    # shellcheck disable=SC2016     # the script is for the shell in the namespace
+    HOME="$W/home" LIGHTBOX_CONFIG="$CONF" unshare -r --mount -- bash -c '
+        "$2" create web 10.0.0.2 --copy > /dev/null && "$2" export web "$1/images/first" > /dev/null' _ "$F" "$LB" || return 1
+    for n in second hand; do
+        cp -r "$F/images/first" "$F/images/$n" && echo $n > "$W/$n" && tar -C "$W" --owner=0 --group=0 -cf "$W/$n.tar" $n &&
+            python3 -I "$IMAGE_EDIT" "$F/images/$n" no-annotations && python3 -I "$IMAGE_EDIT" "$F/images/$n" add-layer "$W/$n.tar" || { echo "no images"; return 1; }
+    done
+    of() { # the image of app, and of also
+        printf '[host web1]\n[box app]\nhost = web1\nimage = images/%s\n[box also]\nhost = web1\nimage = images/%s\n' "$1" "$2" > "$F/file"
+    }
+    by_hand() { # image
+        HOME="$W/home" LIGHTBOX_CONFIG="$F/web1/lightbox.conf" unshare -r --mount -- "$LB" base import "$F/images/$1" > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
+    }
+    bases() { ls "$F/web1/data/bases" | sort | paste -sd' '; }
+    by_hand hand && hand=$(bases) || return 1
+    of first first
+    apply > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
+    first=$(sed -n 's/^web1: images\/first copied, as the base //p' "$F/out")
+    [ -n "$first" ] && [ -e "$F/web1/data/bases/$first/fleet" ] && [ ! -e "$F/web1/data/bases/$hand/fleet" ] || { echo "not marked as fleet apply's, or the other is"; return 1; }
+
+    # one of the two is of it still
+    of second first
+    plan --prune-images > "$F/out" 2>&1 && grep -qx 'Plan: 1 copy, 1 start, 1 remake' "$F/out" || { cat "$F/out"; echo "an image a box is of was to go, or one imported by hand"; bad=1; }
+    of second second
+    plan > "$F/out" 2>&1 && planned web1 unused "$first" 'an image that was sent, which no box is of' &&
+        grep -qx 'fleet apply removes an unused image only with --prune-images' "$F/out" || { cat "$F/out"; bad=1; }
+    apply --remake > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
+    second=$(sed -n 's/^web1: images\/second copied, as the base //p' "$F/out")
+    [ "$(bases)" = "$(printf '%s\n' "$first" "$second" "$hand" | sort | paste -sd' ')" ] || { cat "$F/out"; echo "its bases: $(bases)"; return 1; }
+
+    # back to the first, which is there; and the second goes, last of all
+    of first first
+    rm -f "$F"/words.*
+    apply --remake --prune-images > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
+    cat "$F/out"
+    planned web1 prune "$second" 'an image that was sent, which no box is of' && grep -qx 'Plan: 2 remake, 1 prune' "$F/out" || bad=1
+    [ "$(tail -n 2 "$F/out")" = "web1: the base $second removed
+Applied: the hosts have the boxes of the file" ] && [ "$(asked | tail -n 1)" = "web1 base rm $second" ] &&
+        [ "$(bases)" = "$(printf '%s\n' "$first" "$hand" | sort | paste -sd' ')" ] || { echo "its bases: $(bases)"; bad=1; }
+    python3 -I -c '
+import json, sys
+a, b = [json.loads(l) for l in open(sys.argv[1])][-2:]
+assert a["event"] == "start" and a["via"] == "fleet" and a["argv"] == ["base", "rm", sys.argv[2]] and a["box"] is None, a
+assert b["event"] == "end" and b["status"] == 0 and b["exec_id"] == a["exec_id"], b
+' "$F/web1/data/audit.log" "$second" || { echo "the audit log does not have it"; bad=1; }
+
+    # the last boxes go, and what they were of with them
+    printf '[host web1]\n' > "$F/file"
+    plan --prune --prune-images > "$F/out" 2>&1 && grep -qx 'Plan: 2 remove, 1 prune' "$F/out" || { cat "$F/out"; bad=1; }
+    plan --prune-images > "$F/out" 2>&1 && grep -qx 'Plan: 2 other' "$F/out" || { cat "$F/out"; echo "boxes that stay were to lose their image"; bad=1; }
+    # but for one that somebody here imported too
+    by_hand first || return 1
+    grep -q ' already, ' "$F/out" && [ ! -e "$F/web1/data/bases/$first/fleet" ] || { echo "it is fleet apply's after an import by hand"; bad=1; }
+    apply --prune --prune-images > "$F/out" 2>&1 && grep -qx 'Plan: 2 remove' "$F/out" || { cat "$F/out"; bad=1; }
+    if on web1 --via fleet base rm "$first" > "$F/out" 2>&1; then echo "an image imported by hand was removed"; bad=1; fi
+    grep -qx "Error: base $first was not brought by fleet apply, which leaves it" "$F/out" || { cat "$F/out"; bad=1; }
+    [ "$(bases)" = "$(printf '%s\n' "$first" "$hand" | sort | paste -sd' ')" ] || { echo "its bases: $(bases)"; bad=1; }
+    return $bad
+}
+
+# What a host says of its bases is read as what it says of its boxes is: a
+# lightbox that does not know the question, and what no base ls says.
+t_fleet_bases_answers() {
+    local bad=0 d
+    d=$(printf 'c%.0s' $(seq 64))
+    fleet_hosts web1
+    printf '[host web1]\n[box app]\nhost = web1\nimage = docker://a.lan/app@sha256:%s\n' "$d" > "$F/file"
+    echo '[]' > "$F/web1/ls"
+    answers() { # what the host says, and whether the plan is made of it; what is said of it
+        printf '%s\n' "$1" > "$F/web1/bases"
+        if plan > "$F/out" 2>&1; then [ "$2" = yes ]; else [ "$2" = no ]; fi && grep -q -- "$3" "$F/out" || { echo "$1:"; cat "$F/out"; bad=1; }
+    }
+    base() { printf '[{"id":"%s","layers":%s,"layer":%s,"from":%s}]' "$@"; }
+    answers '[]' yes 'copy     docker://a.lan/app@sha256:'
+    answers "$(base 0123456789ab '[]' null "[\"docker://b.lan/x@sha256:$d\"]")" yes '^Plan: 1 create'
+    answers "$(base 0123456789ab '["sha256:00"]' '"sha256:00"' '[]')" yes '^Plan: 1 copy, 1 create'
+    no='does not answer with its list of bases'
+    answers '{}' no "$no"
+    answers '[1]' no "$no"
+    answers 'no JSON' no "$no"
+    answers "$(base 0123456789AB '[]' null '[]')" no "$no"
+    answers "$(base ../../../etc '[]' null '[]')" no "$no"
+    answers "$(base 0123456789ab null null '[]')" no "$no"
+    answers "$(base 0123456789ab '[1]' null '[]')" no "$no"
+    answers "$(base 0123456789ab '["\u001b[2J"]' null '[]')" no "$no"
+    answers "$(base 0123456789ab '[]' 7 '[]')" no "$no"
+    answers "$(base 0123456789ab '[]' null null)" no "$no"
+    answers "$(base 0123456789ab '[]' null '["alpine"]')" no "$no"
+    answers "$(python3 -I -c 'print("[" + ",".join("{\"id\":\"%012x\",\"layers\":[],\"layer\":null,\"from\":[]}" % i for i in range(1025)) + "]")')" no 'lists more bases than lightbox reads'
+    # which of them fleet apply brought, and the boxes of those
+    brought() { printf '[{"id":"0123456789ab","layers":[],"layer":null,"from":["docker://b.lan/x@sha256:%s"],"fleet":%s,"containers":%s,"copies":%s}]' "$d" "$@"; }
+    printf '[host web1]\n' > "$F/file"
+    answers "$(brought true '[]' '[]')" yes "^  unused   0123456789ab          docker://b.lan/x@sha256:$d, which no box is of\$"
+    answers "$(brought false '[]' '[]')" yes '^Plan: no box in the file'
+    answers "$(brought true '["theirs"]' '[]')" yes '^Plan: no box in the file'     # made since ls was asked
+    answers "$(brought true '[]' '["theirs"]')" yes '^Plan: no box in the file'
+    answers "$(brought 1 '[]' '[]')" no "$no"
+    answers "$(brought true null '[]')" no "$no"
+    answers "$(brought true '[]' '{}')" no "$no"
+    answers "$(brought true '["../x"]' '[]')" no "$no"
+    answers "$(brought true '["\u001b[2J"]' '[]')" no "$no"
+    # a lightbox that does not say its bases is planned for all the same, where no image is asked of it
+    rm "$F/web1/bases"
+    mkdir -p "$F/pretend"
+    printf '#!/bin/sh\necho "Error: unknown option: --json" >&2\nexit 1\n' > "$F/pretend/lightbox"
+    chmod +x "$F/pretend/lightbox"
+    plan > "$F/out" 2>&1 && grep -qx 'Plan: no box in the file, and none on its hosts' "$F/out" || { cat "$F/out"; bad=1; }
+    printf '[host web1]\n[box app]\nhost = web1\nimage = docker://a.lan/app@sha256:%s\n' "$d" > "$F/file"
+    chmod +x "$F/pretend/lightbox"
+    if plan > "$F/out" 2>&1; then bad=1; fi
+    grep -q '^Error: web1: the lightbox there is older than 0.13.0, and does not say which images it has' "$F/out" || { cat "$F/out"; bad=1; }
+    return $bad
+}
+
+# base import -: an image as a tar archive on standard input is the base that
+# its directory is, and what is cut, no archive, no image, another image than
+# --digest has it or for another machine is refused with nothing left. What a
+# command that was killed left is taken away by the next, and not what one is
+# being sent. --from puts the name on record, and takes no name without digest.
+t_base_import_stdin() {
+    need_python || return 77
+    unshare -r --mount true 2>/dev/null || { echo "user namespaces are not available to this user"; return 77; }
+    local rc d
+    d=$(printf 'd%.0s' $(seq 64))
+    # shellcheck disable=SC2016     # the script is for the shell in the namespace
+    HOME="$W/home" LIGHTBOX_CONFIG="$CONF" unshare -r --mount -- bash -c '
+        W=$1 LB=$2 EDIT=$3 D=$4 B=$1/data/bases
+        fail() { echo "FAILED: $*"; exit 1; }
+        "$LB" create web 10.0.0.2 --copy > /dev/null && "$LB" export web "$W/image" > /dev/null || fail "no image"
+        tar -C "$W/image" -cf "$W/image.tar" . || fail "no archive"
+        digest=$(python3 -I -c "import json, sys; print(json.load(open(sys.argv[1]))[\"manifests\"][0][\"digest\"])" "$W/image/index.json")
+
+        refused() { # what is said; the arguments after base import, and standard input
+            local want=$1 said
+            shift
+            said=$("$LB" base import "$@" 2>&1) && fail "base import $*: it succeeded"
+            case $said in *"$want"*) ;; *) fail "base import $*: $said" ;; esac
+            [ -z "$(ls -A "$B" 2>/dev/null)" ] || fail "base import $* left $(ls -A "$B")"
+        }
+        head -c 3000 "$W/image.tar" | refused "what came on standard input is no archive of an image: " -
+        refused "what came on standard input is no archive of an image: " - < /dev/null
+        refused "what came on standard input is no archive of an image: " - < "$LB"
+        tar -C "$W/base" -c . | refused "what came on standard input is no image that import takes: it has no oci-layout" -
+        refused "Error: the image is $digest, and not sha256:$D as --digest has it" - --digest "sha256:$D" < "$W/image.tar"
+        refused "Error: the image is $digest, and not sha256:$D as --digest has it" "$W/image" --digest "sha256:$D"
+        refused "Error: --digest is sha256:<64 hex digits>, not: latest" - --digest latest
+        refused "Error: --digest needs" - --digest
+        refused "Error: --from needs" - --from
+        refused "Error: unknown option: --form" - --form x
+        refused "Error: base import takes one directory" - "$W/image"
+        refused "it has no @sha256:<digest> of 64 digits" - --from docker://docker.io/library/alpine:3
+        refused "it is docker://<registry>/<name>@sha256:<digest>" - --from "alpine@sha256:$D"
+        refused "it names no registry" - --from "docker://alpine@sha256:$D"
+        refused "it has a tag and a digest" - --from "docker://docker.io/library/alpine:3@sha256:$D"
+        refused "it is docker://<registry>/<name>@sha256:<digest>" - --from "docker://docker.io/\$(id)@sha256:$D"
+        for change in "byte layer" "architecture sparc" "link config"; do
+            rm -rf "$W/other" && cp -r "$W/image" "$W/other" && python3 -I "$EDIT" "$W/other" $change || fail "image_edit $change"
+            tar -C "$W/other" -c . | refused "Error: what came on standard input is" -
+        done
+
+        mkdir -p "$B/.image-1/blobs" "$B/.image-2" "$B/.image-x" "$B/.image-" || fail mkdir
+        exec 9< "$B/.image-2" && flock -x 9 || fail flock
+        "$LB" base import - --digest "$digest" --from "docker://docker.io/library/web@sha256:$D" < "$W/image.tar" > "$W/base.out" 2>&1 || { cat "$W/base.out"; fail "base import -"; }
+        cat "$W/base.out"
+        id=$(sed -n "s/^Base \([0-9a-f]\{12\}\) unpacked from the image $digest, 1 layer\$/\1/p" "$W/base.out")
+        [ -n "$id" ] && [ -e "$B/$id/rootfs/etc/passwd" ] || fail "no snapshot of it"
+        grep -qx "Removed an image that was not received whole, which a command that was killed left: $B/.image-1" "$W/base.out" &&
+            [ "$(ls -A "$B" | LC_ALL=C sort | paste -sd" ")" = ".image- .image-2 .image-x $id" ] || fail "not what a killed command left was taken away: $(ls -A "$B" | paste -sd" ")"
+        exec 9<&-
+
+        # its directory is the same image, and gives the base a second name
+        "$LB" base import "$W/image" --from "docker://b.lan/web@sha256:$D" > "$W/again.out" 2>&1 && grep -q "^Base $id is the image" "$W/again.out" ||
+            { cat "$W/again.out"; fail "the directory is another image than its archive"; }
+        "$LB" base import - --from "docker://b.lan/web@sha256:$D" < "$W/image.tar" > /dev/null || fail "a third time"
+        "$LB" base ls --json > "$W/bases.json" || fail "base ls --json"
+        python3 -I -c "
+import json, sys
+(b,) = json.load(open(sys.argv[1]))
+assert b[\"id\"] == sys.argv[2] and b[\"layers\"] == [b[\"source\"]] and b[\"layer\"] is None and b[\"containers\"] == [], b
+assert b[\"from\"] == [\"docker://docker.io/library/web@sha256:\" + sys.argv[3], \"docker://b.lan/web@sha256:\" + sys.argv[3]], b
+assert len(b[\"taken\"]) == 24 and b[\"taken\"].endswith(\"Z\"), b
+" "$W/bases.json" "$id" "$D" || fail "what base ls --json says: $(cat "$W/bases.json")"
+    ' _ "$W" "$LB" "$IMAGE_EDIT" "$d" > "$W/ns.out" 2>&1
+    rc=$?
+    cat "$W/ns.out"
+    [ $rc -eq 0 ] && ! grep -q '^FAILED: ' "$W/ns.out"
+}
+
+# fleet apply against two hosts: what goes is removed first, the new boxes are
+# made before one is taken down, then the limits, then each box to make again,
+# which its host says it can make before the old one is stopped, and then the
+# starts; host by host. A box made again has the address it had. The boxes are
+# then as the file has them, and each change is in its host's audit log.
+t_fleet_apply() {
+    local bad=0 ip id
+    fleet_hosts web1 web2
+    pretend
+    cat > "$F/file" <<EOF
+[host web1]
+[host web2]
+[box again]
+host = web1
+copy = true
+vol = $F/a b:/data:ro
+[box new]
+host = web1 web2
+copy = true
+ip = 10.0.0.77
+[box low]
+host = web1
+copy = true
+mem = 64M
+pids = 9
+EOF
+    on web1 create first --copy && on web1 create again --copy --restart always && on web1 create low --copy --restart always ||
+        return 1
+    ip=$(on web1 inspect again | sed -n 's/^ip: //p')
+    id=$(on web1 inspect again | grep '^id: ')
+    apply --prune --remake > "$F/out" 2> "$F/err" || { cat "$F/out" "$F/err"; return 1; }
+    cat "$F/out" "$F/err"
+    planned web1 remove first 'not in the file' || bad=1
+    grep -qx 'Plan: 2 create, 1 update, 1 remake, 1 remove' "$F/out" &&
+        grep -qx 'A box to remake is removed with the files of its own, and created again as the file has it' "$F/out" &&
+        grep -qx 'A box to remove goes with the files of its own' "$F/out" || { echo "the plan is not said first"; bad=1; }
+    [ "$(sed '1,/^A box to remove/d' "$F/out")" = 'web1: first removed
+web1: new created
+web1: low updated
+web1: again removed
+web1: again created
+web1: again started
+web1: new started
+web1: low started
+web2: new created
+web2: new started
+Applied: the hosts have the boxes of the file' ] || { echo "not what was to be done, or not in that order"; bad=1; }
+    cat > "$F/wanted" <<EOF
+web1 ls --json
+web1 inspect --json again; inspect --json low; base ls --json
+web2 ls --json
+web2 base ls --json
+web1 rm first -f
+web1 create new 10.0.0.77 --copy --restart always
+web1 update low --mem 64M --pids 9
+web1 --check create again $ip --copy --vol '$F/a b:/data:ro' --restart always
+web1 rm again -f
+web1 create again $ip --copy --vol '$F/a b:/data:ro' --restart always
+web1 start again
+web1 start new
+web1 start low
+web2 create new 10.0.0.77 --copy --restart always
+web2 start new
+EOF
+    # ls names its boxes in no order that is said
+    asked | sed 's/inspect --json low; inspect --json again/inspect --json again; inspect --json low/' | diff "$F/wanted" - ||
+        { echo "the hosts were asked something else"; bad=1; }
+    ! grep -L -e '--via fleet' "$F"/words.* | grep . || { echo "a command was run without --via fleet"; bad=1; }
+    [ ! -e "$F/web1/data/containers/first" ] && [ "$(on web2 inspect new | grep '^ip: ')" = 'ip: 10.0.0.77' ] &&
+        [ "$(on web1 inspect again | grep '^ip: ')" = "ip: $ip" ] && [ "$(on web1 inspect again | grep '^id: ')" != "$id" ] &&
+        [ "$(on web1 inspect again | grep '^volume: ')" = "volume: $F/a b:/data:ro" ] || { echo "the hosts do not have the boxes"; bad=1; }
+    python3 -I -c '
+import json, sys
+lines = [json.loads(l) for l in open(sys.argv[1])]
+words = [["rm", "first", "-f"], ["create", "new", "10.0.0.77", "--copy", "--restart", "always"], ["rm", "again", "-f"],
+         ["create", "again", sys.argv[2], "--copy", "--vol", sys.argv[3] + "/a b:/data:ro", "--restart", "always"]]
+assert len(lines) == 2 * len(words), lines
+for w, a, b in zip(words, lines[::2], lines[1::2]):
+    assert a["event"] == "start" and a["via"] == "fleet" and a["argv"] == w and a["box"] == w[1], a
+    assert b["event"] == "end" and b["status"] == 0 and b["exec_id"] == a["exec_id"] and b["box"] == w[1], b
+    assert len(b["box_id"]) == 16 and (a["box_id"] is None) == (w[0] == "create"), (a, b)
+' "$F/web1/data/audit.log" "$ip" "$F" || { echo "the audit log does not have the changes"; bad=1; }
+    return $bad
+}
+
+# What ends an apply: a host that is not reached or whose lightbox is too old
+# to record a change, before anything is changed on any; a box that its host
+# cannot make again, with the old one as it was; and a start that fails, after
+# which nothing more is done, on that host or the next, and what is left is
+# said.
+t_fleet_apply_stops() {
+    [ "$(id -u)" -ne 0 ] || return 77       # root's start would start the box
+    local bad=0 before
+    fleet_hosts web1 web2
+    stops() { # what is said on stderr
+        if apply --remake > "$F/out" 2> "$F/err"; then echo "fleet apply ended with 0"; bad=1; fi
+        grep -qF -- "$1" "$F/err" || { cat "$F/out" "$F/err"; echo "not said: $1"; bad=1; }
+    }
+    are() { tree_sum "$F/web1"; tree_sum "$F/web2"; }
+    unchanged() { [ "$before" = "$(are)" ] || { echo "$1: a host was changed"; bad=1; }; }
+    printf '[host web1]\n[host web2]\n[box a]\nhost = web1 web2\ncopy = true\n' > "$F/file"
+    echo 255 > "$F/web2/status"
+    before=$(are)
+    stops 'Error: 1 of 2 hosts could not be planned for whole, and nothing was changed on any'
+    unchanged 'a host that is not reached'
+    echo 1 > "$F/web2/status"; printf 'Error: unknown command: --via\n\nUsage: lightbox\n' > "$F/web2/says"
+    before=$(are)
+    stops 'Error: web2: the lightbox there is older than 0.13.0, and does not put a fleet'"'"'s changes in its audit log'
+    ! grep -q Usage "$F/err" || { echo "the usage of the old one was said"; bad=1; }
+    unchanged 'a lightbox that is too old'
+    python3 -I -c 'import os, sys; [os.unlink(p) for p in sys.argv[1:]]' "$F/web2/status" "$F/web2/says"
+
+    # an ordinary user's start is refused, as root's is that fails
+    stops 'Error: web1: lightbox start a there failed:'
+    [ "$(sed -n '/What is left to do/,$p' "$F/err")" = 'Error: fleet apply stops at the first failure. What is left to do:
+  web1: start a
+  web2: create a
+  web2: start a' ] || { cat "$F/err"; echo "what is left is not said"; bad=1; }
+    grep -qx '  web1: Error: lightbox start must be run as root' "$F/err" && grep -qx 'web1: a created' "$F/out" ||
+        { cat "$F/out" "$F/err"; bad=1; }
+    [ -d "$F/web1/data/containers/a" ] && [ ! -e "$F/web2/data/containers/a" ] || { echo "more or less was done"; bad=1; }
+    tail -n 1 "$F/web1/data/audit.log" | grep -q '"event":"end".*"status":1,' || { echo "the start that failed is not in the log"; bad=1; }
+
+    # what the file has wrong takes no box down
+    on web1 create b --copy --restart always >/dev/null || return 1
+    printf '[host web1]\n[host web2]\n[box b]\nhost = web1\ncopy = true\nrootfs = %s\nread-only = true\n' "$F/not-here" > "$F/file"
+    before=$(are)
+    stops 'Error: web1: lightbox --check create b there failed:'
+    grep -qx "  web1: Error: base rootfs does not exist: $F/not-here" "$F/err" && grep -qx '  web1: remake b' "$F/err" ||
+        { cat "$F/err"; bad=1; }
+    unchanged 'a box that cannot be made again'
+    return $bad
+}
+
+# What was written in a box goes when it is made again, so that without
+# --remake an apply that would do it changes nothing at all: not the other
+# boxes of the file either, on that host or another. A box whose create never
+# finished has nothing to lose, and needs no flag.
+t_fleet_remake() {
+    local bad=0 before
+    fleet_hosts web1 web2
+    pretend
+    are() { tree_sum "$F/web1"; tree_sum "$F/web2"; }
+    of() { # the lines of the box old
+        printf '[host web1]\n[host web2]\n[box new]\nhost = web1 web2\ncopy = true\n[box old]\nhost = web2\ncopy = true\n%b' "$1" > "$F/file"
+    }
+    on web2 create old --copy --restart always > /dev/null && echo mine > "$F/web2/data/containers/old/rootfs/mine" || return 1
+    of 'read-only = true\n'
+    before=$(are)
+    plan > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
+    planned web2 remake old 'read-only false -> true' && grep -qx 'Plan: 2 create, 1 remake' "$F/out" &&
+        grep -qx 'fleet apply does that only with --remake' "$F/out" || { cat "$F/out"; echo "the plan does not say what it takes"; bad=1; }
+    rm -f "$F"/words.*
+    if apply > "$F/out" 2> "$F/err"; then echo "a box was made again without --remake"; bad=1; fi
+    cat "$F/out" "$F/err"
+    [ "$(cat "$F/err")" = 'Error: these boxes would be made again, and what was written in them lost, but for their volumes:
+  web2: old
+Nothing was changed on any host. With --remake, fleet apply makes them again' ] && grep -qx 'Plan: 2 create, 1 remake' "$F/out" &&
+        ! grep -q '^fleet apply does that' "$F/out" || { echo "it is not said which"; bad=1; }
+    [ "$before" = "$(are)" ] && ! asked | grep -Ev '^web[12] (ls --json|(inspect --json old; )?base ls --json)$' || { echo "a host was changed, or asked for a change"; bad=1; }
+
+    apply --remake > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
+    grep -qx 'web2: old created' "$F/out" && [ ! -e "$F/web2/data/containers/old/rootfs/mine" ] && [ -d "$F/web1/data/containers/new" ] ||
+        { cat "$F/out"; echo "--remake did not do it"; bad=1; }
+
+    : > "$F/web2/data/containers/old/.creating"
+    plan > "$F/out" 2>&1 && planned web2 remake old 'its create never finished' && ! grep -q -e '--remake' "$F/out" || { cat "$F/out"; bad=1; }
+    apply > "$F/out" 2>&1 && grep -qx 'web2: old created' "$F/out" || { cat "$F/out"; echo "a box that was never whole was not made"; bad=1; }
+    return $bad
+}
+
+# --prune leaves the box of a run, which removes it, one that is being made
+# and one whose name a command takes for an option; without it every box that
+# the file does not name is left.
+t_fleet_prune() {
+    local bad=0 n
+    fleet_hosts web1
+    printf '[host web1]\n' > "$F/file"
+    for n in run-0123456789ab run-0123456789abc run-web gone made; do on web1 create $n --copy >/dev/null || return 1; done
+    : > "$F/web1/data/containers/made/.creating"
+    apply > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
+    grep -qx 'Plan: 5 other' "$F/out" && grep -qx 'Nothing to change: the hosts have the boxes of the file' "$F/out" || { cat "$F/out"; bad=1; }
+    plan --prune > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
+    planned web1 remove gone 'not in the file' && planned web1 other made 'not in the file, and left: its create has not finished' || bad=1
+    [ -d "$F/web1/data/containers/gone" ] || { echo "plan --prune removed a box"; bad=1; }
+    apply --prune > "$F/out" 2>&1 || { cat "$F/out"; return 1; }
+    cat "$F/out"
+    planned web1 other run-0123456789ab 'the box of a run, which removes it' || bad=1
+    [ "$(ls "$F/web1/data/containers")" = 'made
+run-0123456789ab' ] || { ls "$F/web1/data/containers"; echo "not the boxes to leave"; bad=1; }
+    return $bad
+}
+
+# create's --check says what create would, and makes nothing: for a box that
+# is there too, whose own address is not taken for another's. --via fleet is
+# for the commands of a fleet, of one box each, and a change that the audit
+# log cannot take is not made.
+t_check_and_via() {
+    local bad=0 before said
+    fleet_hosts web1
+    on web1 create here 10.0.0.50 --copy >/dev/null || return 1
+    before=$(tree_sum "$F/web1")
+    says() { # what, words...
+        local want=$1
+        shift
+        said=$(on web1 "$@" 2>&1)
+        case $said in "$want"*) ;; *) echo "$*: $said"; bad=1 ;; esac
+    }
+    says "This host can make the container 'here'" --check create here 10.0.0.50 --copy --mem 64M
+    says "This host can make the container 'there'" --via fleet --check create there --copy
+    says 'Error: a container cannot have the address 10.0.0.50: it is the address of' --check create there 10.0.0.50
+    says 'Error: base rootfs does not exist: /not/here' --check create here --rootfs /not/here
+    says 'Error: there is no base snapshot 0123456789ab' --check create here --base 0123456789ab
+    says 'Error: --mem takes' --check create here --mem lots
+    says 'Error: --check is for create, and not for rm' --check rm here
+    says 'Error: --via says what runs the command, which is fleet' --via me ls
+    says 'Error: --via says what runs the command, which is fleet' --via
+    says 'Error: --via fleet is for ls, inspect, create, start, stop, update, rm, base ls, base import and base rm, and not for exec' --via fleet exec here true
+    says 'Error: --via fleet is for ls, inspect, create, start, stop, update, rm, base ls, base import and base rm, and not for base' --via fleet base add /
+    says 'Error: with --via fleet a command is for one base: 0123456789ac' --via fleet base rm 0123456789ab 0123456789ac
+    says 'Error: --via fleet is what fleet apply runs' --via fleet fleet plan x
+    says 'Error: with --via fleet the name of the box comes right after rm' --via fleet rm -f here
+    says 'Error: with --via fleet a command is for one box: too' --via fleet rm here too
+    [ "$before" = "$(tree_sum "$F/web1")" ] || { echo "something was made, or logged"; bad=1; }
+    mkdir "$F/web1/data/audit.log"
+    says 'Error: cannot write to the audit log' --via fleet rm here
+    case $said in *'a change that it does not record is not made') ;; *) echo "$said"; bad=1 ;; esac
+    [ -d "$F/web1/data/containers/here" ] || { echo "a change that was not recorded was made"; bad=1; }
+    return $bad
+}
+
+check 'fleet plan says what each host needs to have the boxes of the file, and changes nothing' t_fleet_plan
+check 'fleet plan asks over ssh with nothing taken on trust, and a host'"'"'s shell reads none of its words' t_fleet_ssh
+check "every option of create is a key of a fleet's box, held to what create takes" t_fleet_options
+check 'base import - takes an image from standard input as it takes a directory, and leaves nothing of one it refuses' t_base_import_stdin
+check 'a box of an image here is made on each host of the image, which is sent once' t_fleet_image
+check "a box of an image in a registry is made of what the host's skopeo copies by its digest" t_fleet_registry_image
+check 'a box is made of an image that skopeo copies from a registry' t_fleet_skopeo
+check 'fleet --prune-images removes the images fleet apply brought that no box is of, and no other' t_fleet_prune_images
+check 'what a host says of its bases is believed only as far as base ls says it' t_fleet_bases_answers
+check 'what is no fleet is refused before a host is asked, with its line' t_fleet_refusals
+check "a host's answer is not trusted, and one that fails does not stop the others" t_fleet_answers
+check 'a host not reached under sudo says that ssh was root'"'"'s, once and with whoever ran sudo' t_fleet_sudo
+check 'inspect says the base and the name servers of a box, which fleet plan compares' t_fleet_base_and_dns
+check 'fleet apply does what the plan says, in an order that takes no box down early, and it is in the audit log' t_fleet_apply
+check 'fleet apply stops at the first failure and says what is left, and a box that cannot be made again stays' t_fleet_apply_stops
+check 'fleet apply makes no box again without --remake, and then changes nothing on any host' t_fleet_remake
+check 'fleet --prune removes the boxes the file does not name, but not one of a run or one being made' t_fleet_prune
+check "create's --check makes nothing, and a change of --via fleet is recorded or not made" t_check_and_via
 
 summary validation

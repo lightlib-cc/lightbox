@@ -445,7 +445,7 @@ Whether a cgroup is empty is read from `cgroup.events`, the kernel's own account
 
 ## Tools and system calls {#tools}
 
-lightbox runs a handful of host tools and no others. Each is looked for at fixed paths, `/usr/sbin`, `/sbin`, `/usr/bin` and `/bin` for the firewall's, with the names of `iptables-nft` taken where the plain names are missing, and `/bin` and `/usr/bin` for the other two. Each runs with an environment of its own, `PATH=/usr/bin:/bin:/usr/sbin:/sbin` and nothing of the caller's.
+lightbox runs a handful of host tools and no others. Each but `ssh` is looked for at fixed paths, `/usr/sbin`, `/sbin`, `/usr/bin` and `/bin` for the firewall's, with the names of `iptables-nft` taken where the plain names are missing, and `/bin` and `/usr/bin` for the other two. Each of these runs with an environment of its own, `PATH=/usr/bin:/bin:/usr/sbin:/sbin` and nothing of the caller's.
 
 {.ref}
 | Tool | Run by | For |
@@ -454,6 +454,7 @@ lightbox runs a handful of host tools and no others. Each is looked for at fixed
 | `iptables-restore` | `setup`, `reload`, and a `start`, `stop` or `rm` of a container with links or with `--net outside` or `--net proxy` | Putting rules in and taking them out, a transaction at a time: once for a start |
 | `ip6tables`, `ip6tables-restore` | The same commands, with `ipv6 = true` | The same for IPv6, in lightbox's chains of ip6tables' `filter` and `nat` tables |
 | `nft` | The same commands, with `firewall_backend = nftables` | The same, in lightbox's tables, `ip lightbox` and `bridge lightbox`, and `ip6 lightbox` with `ipv6 = true`: one `nft list chains` to look, one `nft -f -` to change |
+| `ssh` | `fleet plan`, `fleet apply` | Every question to a host and every change there. It is the one found in the caller's `PATH`, run as the caller, with the caller's environment. For an image of a registry's, the account's shell on the host runs `mktemp`, `skopeo` and `rm` |
 | `cp` | `create`, `base add` | A snapshot of a base, or a container's copy of it: `cp -a --reflink=auto`, then `cp -a` |
 | `rm` | `rm`, `reset`, `base rm`, and `create` | `rm -rf` of a container's directory, of its layers, of a snapshot, of the four directories of `create`'s trial, and of what a `create` that failed had made |
 
@@ -476,6 +477,7 @@ A wrong number does not fail to build; it calls another system call. So `make ch
 | `lightbox_config.c` | `lightbox.conf`: where it is read from, its settings and their built-in values |
 | `lightbox_state.c` | Where a container's files are, the runtime records, the probe that says whether its init is there, the locks and the listing of containers |
 | `lightbox_base.c` | Base snapshots and the `base` command, and the look through an upper directory for what an overlay left |
+| `lightbox_fleet.c` | `fleet`: the reader of its file, the questions to the hosts over `ssh` and the strict reading of their answers, the plan, and the changes one by one |
 | `lightbox_image.c` | `export`, the reading of an image for `import` and `base import`, the inflater and the unpacking of its layers, and generations |
 | `lightbox_tar.c` | The tar writer, which writes one tree one way, or one entry under another name for `cp`, and the reader, which unpacks in a process of its own that is held to what unpacking needs |
 | `lightbox_relay.c` | The relay of a container's published ports: the host's sockets that listen, its confinement, and the copying |

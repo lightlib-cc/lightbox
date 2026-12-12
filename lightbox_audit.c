@@ -3,9 +3,11 @@
 /*
  * The audit log (ROADMAP 8.9): <lightbox_dir>/audit.log. Every exec, and so
  * every run, appends two lines to it: one as the command is about to start
- * and one when it has ended. Each line is one JSON object, written with one
- * write(2) on a descriptor opened with O_APPEND, so that the lines of execs
- * that run at once never mix. The directory is root's alone (mode 0700) and
+ * and one when it has ended; so do a cp, and each change fleet apply makes to
+ * a box here, or each image it brings, whose lines have null for a box
+ * (--via fleet, ROADMAP H.2 and H.3). Each line is one JSON object, written
+ * with one write(2) on a descriptor opened with O_APPEND, so that the lines
+ * of execs that run at once never mix. The directory is root's alone (mode 0700) and
  * no box has it mounted: a box can neither read the log nor change it.
  *
  * It is one file for the host, by the maintainer's decision of 2026-11-21,

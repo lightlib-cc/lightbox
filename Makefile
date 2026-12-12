@@ -99,7 +99,7 @@ LB_LDFLAGS = $(LDFLAGS) -static-pie -Wl,-e,_start_pie -Wl,--build-id=sha1 -Wl,--
              -nostdlib -nostartfiles -nodefaultlibs \
              -fno-lto -T $(LIGHTC)/lightc-pie.ld
 
-SRCS = lightbox.c lightbox_meta.c lightbox_state.c lightbox_container.c lightbox_net.c lightbox_config.c lightbox_util.c lightbox_base.c lightbox_netlink.c lightbox_userns.c lightbox_audit.c lightbox_tar.c lightbox_gpu.c lightbox_json.c lightbox_image.c lightbox_relay.c lightbox_log.c
+SRCS = lightbox.c lightbox_meta.c lightbox_state.c lightbox_container.c lightbox_net.c lightbox_config.c lightbox_util.c lightbox_base.c lightbox_netlink.c lightbox_userns.c lightbox_audit.c lightbox_tar.c lightbox_gpu.c lightbox_json.c lightbox_image.c lightbox_relay.c lightbox_log.c lightbox_fleet.c
 OBJS = $(SRCS:.c=.o)
 DEPS = $(OBJS:.o=.d)
 

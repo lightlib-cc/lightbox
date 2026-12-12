@@ -885,19 +885,9 @@ static size_t image_file_read(const char *dir, int32_t dirfd, const char *name) 
     return (size_t)n;
 }
 
-/*
- * The blob a descriptor names, held to it: a regular file in blobs/sha256,
- * of that size, whose bytes have that SHA-256. With text, a blob that is
- * JSON, its bytes are in image_text and the descriptor is closed again; a
- * layer's stays open, and is given back.
- */
-static int32_t blob_held(const char *dir, int32_t blobs, const char *what, const struct descriptor *d, bool text) {
-    static uint8_t piece[65536];
+/* The blob a descriptor names, open: a regular file in blobs/sha256, of that size */
+static int32_t blob_open(const char *dir, int32_t blobs, const char *what, const struct descriptor *d) {
     lc_file_info st;
-    lc_sha256_context hash;
-    uint8_t digest[LC_SHA256_BYTES];
-    char hex[LC_SHA256_HEX + 1];
-
     lc_sysret fd = lc_kernel_open_file_at(blobs, d->digest, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
     if (fd < 0)
         image_refused(dir, what, " is not among its blobs");
@@ -906,6 +896,21 @@ static int32_t blob_held(const char *dir, int32_t blobs, const char *what, const
         image_refused(dir, what, " is no regular file");
     if (st.size != d->size)
         image_refused(dir, what, " has another size than it is named with");
+    return (int32_t)fd;
+}
+
+/*
+ * The same, held to the descriptor: its bytes have that SHA-256. With text, a
+ * blob that is JSON, its bytes are in image_text and the descriptor is closed
+ * again; a layer's stays open, and is given back.
+ */
+static int32_t blob_held(const char *dir, int32_t blobs, const char *what, const struct descriptor *d, bool text) {
+    static uint8_t piece[65536];
+    lc_sha256_context hash;
+    uint8_t digest[LC_SHA256_BYTES];
+    char hex[LC_SHA256_HEX + 1];
+
+    int32_t fd = blob_open(dir, blobs, what, d);
     if (text && d->size > JSON_TEXT_MAX)
         image_refused(dir, what, " is longer than is read");
 
@@ -913,7 +918,7 @@ static int32_t blob_held(const char *dir, int32_t blobs, const char *what, const
     uint64_t left = d->size;
     while (left) {
         size_t want = left < sizeof(piece) ? (size_t)left : sizeof(piece);
-        lc_sysret n = lc_kernel_read_retry((int32_t)fd, text ? (void *)(image_text + (d->size - left)) : (void *)piece, want);
+        lc_sysret n = lc_kernel_read_retry(fd, text ? (void *)(image_text + (d->size - left)) : (void *)piece, want);
         if (n <= 0)
             image_refused(dir, what, " cannot be read to its end");
         lc_sha256_add(&hash, text ? (const void *)(image_text + (d->size - left)) : (const void *)piece, (size_t)n);
@@ -924,10 +929,10 @@ static int32_t blob_held(const char *dir, int32_t blobs, const char *what, const
     if (!streq(hex, d->digest))
         image_refused(dir, what, " is not what it is named by: its bytes have another SHA-256");
     if (text) {
-        lc_kernel_close_file((int32_t)fd);
+        lc_kernel_close_file(fd);
         return -1;
     }
-    return (int32_t)fd;
+    return fd;
 }
 
 static void note(const char *before, const char *subject, const char *after) {
@@ -1162,14 +1167,16 @@ bool image_layout_at(const char *dir) {
     return true;
 }
 
-void image_open(const char *dir, image *img) {
+/* An image at a path, which messages call dir. With looked, it is for
+ * another machine: see image_look. */
+static void image_read(const char *path, const char *dir, bool looked, image *img) {
     struct descriptor named, config;
     char text[MEDIA_TEXT_MAX];
     uint64_t number;
 
     *img = (image){ 0 };
-    str_copy_or_die(img->dir, dir, sizeof(img->dir), "the image's directory");
-    lc_sysret dirfd = lc_kernel_open_file(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    str_copy_or_die(img->dir, path, sizeof(img->dir), "the image's directory");
+    lc_sysret dirfd = lc_kernel_open_file(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
     if (dirfd < 0)
         die2("Error: there is no directory with an image at ", dir);
     lc_sysret between = lc_kernel_open_file_at((int32_t)dirfd, "blobs", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
@@ -1215,6 +1222,7 @@ void image_open(const char *dir, image *img) {
     descriptor_at(dir, image_at(dir, v, "/config", "the manifest"), "the configuration", &config);
     if (!streq(config.media, MEDIA_CONFIG))
         image_refused(dir, "the configuration is of a type that is not read: ", shown(config.media));
+    lc_bytes_copy(img->config, config.digest, sizeof(img->config));
     json_value layers = image_at(dir, v, "/layers", "the manifest");
     size_t count = json_kind_of(layers) == JSON_ARRAY ? json_count(layers) : 0;
     if (count == 0 || count > IMAGE_LAYERS_MAX)
@@ -1233,7 +1241,8 @@ void image_open(const char *dir, image *img) {
         layer->size = d->size;
         layer->fd = -1;
     }
-    annotations_read(dir, v, img);
+    if (!looked)
+        annotations_read(dir, v, img);
 
     /* the configuration: what the image is for, and each layer as it is unpacked */
     (void)blob_held(dir, (int32_t)blobs, "the configuration", &config, true);
@@ -1242,7 +1251,7 @@ void image_open(const char *dir, image *img) {
     if (!text_at(dir, v, "/os", "the configuration", os, sizeof(os)) ||
         !text_at(dir, v, "/architecture", "the configuration", arch, sizeof(arch)))
         image_refused(dir, "the configuration", " does not say what the image is for");
-    if (!streq(os, "linux") || !streq(arch, OCI_ARCHITECTURE)) {
+    if (!looked && (!streq(os, "linux") || !streq(arch, OCI_ARCHITECTURE))) {
         print_str(STDERR, "Error: ");
         print_str(STDERR, dir);
         print_str(STDERR, " is an image for ");
@@ -1277,9 +1286,99 @@ void image_open(const char *dir, image *img) {
     }
 
     /* and every layer, which stays open */
-    for (int i = 0; i < img->nlayers; i++)
-        img->layers[i].fd = blob_held(dir, (int32_t)blobs, "a layer", &of_layer[i], false);
+    for (int i = 0; i < img->nlayers; i++) {
+        if (looked)
+            lc_kernel_close_file(blob_open(dir, (int32_t)blobs, "a layer", &of_layer[i]));
+        else
+            img->layers[i].fd = blob_held(dir, (int32_t)blobs, "a layer", &of_layer[i], false);
+    }
     lc_kernel_close_file((int32_t)blobs);
+}
+
+void image_open(const char *dir, image *img) {
+    image_read(dir, dir, false, img);
+}
+
+void image_open_received(const char *dir, image *img) {
+    image_read(dir, "what came on standard input", false, img);
+}
+
+void image_look(const char *dir, image *img) {
+    image_read(dir, dir, true, img);
+}
+
+const char *image_reference(const char *text, const char **digest) {
+    static const char scheme[] = "docker://", pin[] = "@" DIGEST_PREFIX;
+    static const char shape[] = "it is docker://<registry>/<name>@sha256:<digest>";
+    size_t len = lc_string_length(text), tail = sizeof(pin) - 1 + LC_SHA256_HEX;
+    size_t from = sizeof(scheme) - 1;
+    if (!lc_string_starts_with(text, len, scheme, from))
+        return shape;
+    if (len > 512)
+        return "it is longer than a name in a registry";
+    if (len <= from + tail || lc_bytes_compare(text + len - tail, pin, sizeof(pin) - 1) != 0 ||
+        !hex_digits(text + len - LC_SHA256_HEX, LC_SHA256_HEX))
+        return "it has no @sha256:<digest> of 64 digits: a name alone is another image on another day";
+    bool slash = false, port = false;
+    for (size_t i = from; i < len - tail; i++) {
+        char c = text[i];
+        bool word = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+        if (!word && (i == from || (c != '.' && c != '_' && c != '-' && c != '/' && c != ':')))
+            return shape;
+        if (c == '/')
+            slash = true;
+        /* a registry's port is before the first slash, a tag after the last */
+        if (c == ':' && (slash || port))
+            return "it has a tag and a digest, of which skopeo takes one";
+        port = port || c == ':';
+    }
+    if (!slash)
+        return "it names no registry: Docker's is docker://docker.io/library/<name>@sha256:<digest>";
+    *digest = text + len - LC_SHA256_HEX;
+    return NULL;
+}
+
+struct send_sink {
+    int32_t fd;
+    bool    failed;
+};
+
+static int send_write(void *to, const void *data, size_t len) {
+    struct send_sink *sink = to;
+    sink->failed = lc_kernel_write_all(sink->fd, data, len) != (lc_sysret)len;
+    return sink->failed ? -1 : 0;
+}
+
+/* A blob may be named twice, as two layers that are one, and is sent once */
+int image_send(const image *img, int32_t fd) {
+    static char blobs[IMAGE_LAYERS_MAX + 2][sizeof("blobs/sha256/") + LC_SHA256_HEX];
+    static const char *names[IMAGE_LAYERS_MAX + 4];
+    static tar_writer w;
+    size_t count = 0, nblobs = 0;
+    names[count++] = OCI_LAYOUT_FILE;
+    names[count++] = OCI_INDEX_FILE;
+    for (int i = -2; i < img->nlayers; i++) {
+        const char *digest = i == -2 ? img->manifest : i == -1 ? img->config : img->layers[i].digest;
+        bool cut = false, sent = false;
+        size_t at = str_append(blobs[nblobs], 0, "blobs/sha256/", sizeof(blobs[0]), &cut);
+        (void)str_append(blobs[nblobs], at, digest, sizeof(blobs[0]), &cut);
+        for (size_t b = 0; b < nblobs && !sent; b++)
+            sent = streq(blobs[b], blobs[nblobs]);
+        if (!sent)
+            names[count++] = blobs[nblobs++];
+    }
+    struct send_sink sink = { .fd = fd };
+    w = (tar_writer){ .sink = send_write, .to = &sink, .plain = true, .owners_root = true, .no_setid = true };
+    lc_sysret dirfd = lc_kernel_open_file(img->dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    if (dirfd < 0) {
+        (void)LC_PRINT_LINE(STDERR, "Error: there is no directory with an image at ", img->dir);
+        return -1;
+    }
+    int rc = tar_write_names(&w, (int32_t)dirfd, names, count);
+    lc_kernel_close_file((int32_t)dirfd);
+    if (rc != 0 && !sink.failed)
+        (void)LC_PRINT_LINE(STDERR, "Error: the image in ", img->dir, " cannot be sent: ", w.failed_at, " ", w.failure);
+    return rc;
 }
 
 void image_layers_text(const image *img, int count, char out[BASE_IMAGE_TEXT_MAX]) {

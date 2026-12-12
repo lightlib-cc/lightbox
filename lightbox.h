@@ -26,7 +26,7 @@
 
 /* What --version says: the release, set when it is tagged, and "-dev" after
  * it on the way to the next one. */
-#define LIGHTBOX_VERSION "0.12.0"
+#define LIGHTBOX_VERSION "0.13.0"
 
 #define MAX_PATH         512
 #define NAME_MAX_LEN     30
@@ -79,6 +79,7 @@ _Static_assert(CONF_MAX > MAX_VOLS * (2 * MAX_PATH + 8) + MAX_DEVICES * (2 * MAX
 #define CPU_PERIOD_US   100000          /* cpu.max: the period a quota is of */
 #define OOM_SCORE_MIN   (-1000)
 #define OOM_SCORE_MAX   1000
+#define OOM_SCORE_UNSET (OOM_SCORE_MAX + 1)     /* not given: lightbox.conf's */
 
 /* Which firewall lightbox puts its rules in, as Docker's firewall-backend. */
 typedef enum { FIREWALL_IPTABLES, FIREWALL_NFTABLES } firewall_backend_kind;
@@ -216,6 +217,7 @@ typedef struct {
     int  ndns;                  /* the name servers create gave it, which outside lets it ask */
     char dns[MAX_DNS][16];
     char base[13];              /* the snapshot it overlays; empty: a copy of its base */
+    char copied[13];            /* the snapshot --base made that copy of, which may be gone; empty: none, or not known */
     char ttl[DURATION_TEXT_MAX];    /* --ttl as given; empty: none */
     char id[BOX_ID_LEN + 1];    /* empty: made before boxes had one */
     int  profile;               /* PROFILE_NONE, or PROFILE_AGENT: made with --profile agent */
@@ -310,6 +312,43 @@ lc_sysret relay_listen(uint32_t addr, uint16_t port);
 int relay_port_of(int32_t fd);
 [[noreturn]] void relay_run(const int32_t *listeners, const uint16_t *box_ports, int n, int32_t netns, int32_t ready);
 
+/*
+ * create's options as they were given (lightbox.c), before anything is asked
+ * of a host: cfg has what they say, with no default of lightbox.conf's and
+ * nothing of --profile agent's agent_* settings. The texts are the
+ * arguments'. create_request_take ends the command on what is no option or
+ * not a value of one, and create_request_settle on options that do not go
+ * together; on_failure's function is run first.
+ */
+typedef struct {
+    container_config cfg;
+    const char *address;        /* the address it is to have, which the caller sets; NULL: any */
+    const char *rootfs;         /* --rootfs; NULL: lightbox.conf's */
+    const char *base_id;        /* --base */
+    const char *workspace;
+    bool net_given;
+    bool agent;                 /* --profile agent */
+    bool full_copy;             /* --copy */
+    int  ndns;
+    char dns[MAX_DNS][16];
+} create_request;
+void create_request_init(create_request *r);
+void create_request_take(create_request *r, int argc, char **argv, int *i);
+void create_request_settle(create_request *r);
+/* create's option of this name without its dashes, "mem" for "--mem", and
+ * whether it takes a value; NULL where create has none */
+const char *create_option_of(const char *name, bool *takes_value);
+/* The name servers a container was made to ask, by the resolv.conf create
+ * kept (ROADMAP H.1): how many */
+int container_name_servers(const char *name, char out[MAX_DNS][16]);
+
+/* run- and 12 hex digits: the name run gives its box */
+bool run_box_name(const char *name);
+
+/* lightbox fleet (lightbox_fleet.c, ROADMAP Track H): boxes on other
+ * machines over SSH. It reads no lightbox.conf: each host has its own. */
+void cmd_fleet(int argc, char **argv, char **envp);
+
 /* A configuration with nothing in it and no limit given yet. */
 void container_config_init(container_config *config);
 /* Give every limit that has not been given the default of lightbox.conf.
@@ -329,6 +368,8 @@ void container_config_init(container_config *config);
 /* the same for text in hand, which it cuts into lines; path is for the message */
 [[nodiscard]] const char *container_config_parse(char *text, const char *path, container_config *config);
 void container_config_load_or_die(const char *name, container_config *config);
+/* Is there one at all? A create that was killed wrote none. */
+[[nodiscard]] bool container_config_exists(const char *name);
 
 /* Write it, replacing the file in one step. NULL, or what went wrong. */
 [[nodiscard]] const char *container_config_save(const char *name, const container_config *config);
@@ -731,6 +772,9 @@ typedef struct {
 /* One entry of a directory, name, and what is in it where it is one, at the
  * archive's top as as, and the archive's end: what lightbox cp sends. */
 [[nodiscard]] int tar_write_one(tar_writer *w, int32_t dirfd, const char *name, const char *as);
+/* Several, each by its path under the directory, which is its name in the
+ * archive too, and the archive's end: what an image is sent as. */
+[[nodiscard]] int tar_write_names(tar_writer *w, int32_t dirfd, const char *const *names, size_t count);
 
 /* Where an archive's bytes come from, in order: how many were put at data,
  * at most len, 0 at the archive's end, or less than 0 to end the reading.
@@ -852,11 +896,23 @@ size_t json_count(json_value v);
  * and no exponent, which is how a size and a version are written. */
 [[nodiscard]] bool json_whole(json_value v, uint64_t *number);
 
+/* ─── JSON, printed (lightbox_meta.c) ───────────────────────────────────── */
+
+void json_string(const char *s);
+/* "key": with the comma that separates it from the member before it */
+void json_key(const char *key, bool first);
+
+/* Is this command one that fleet apply runs here, by --via fleet? (lightbox.c) */
+[[nodiscard]] bool fleet_asks(void);
+
 /* ─── Base snapshots (lightbox_base.c) ──────────────────────────────────── */
 
 #define BASE_ID_LEN  12
 #define BASE_ID_TEXT (BASE_ID_LEN + 1)
 bool base_id_ok(const char *id);
+/* The directory a snapshot was taken of, or the image it was unpacked from:
+ * false where that cannot be read */
+[[nodiscard]] bool base_source_read(const char *id, char source[MAX_PATH]);
 void bases_dir_path(char out[MAX_PATH]);
 /* <bases>/<id>/rootfs: false for an id that is not one */
 bool base_rootfs_path(char out[MAX_PATH], const char *id);
@@ -979,6 +1035,7 @@ typedef struct {
 typedef struct {
     char        dir[MAX_PATH];
     char        manifest[LC_SHA256_HEX + 1];
+    char        config[LC_SHA256_HEX + 1];
     int         nlayers;
     image_layer layers[IMAGE_LAYERS_MAX];
     char        name[NAME_MAX_LEN + 1];     /* what the container was called where it was exported */
@@ -996,6 +1053,24 @@ typedef struct {
  * that import takes ends the process, said; what an image says of its
  * container and import does not take is said too, as a note. */
 void image_open(const char *dir, image *img);
+/* The same for a directory an image was received into, which is the
+ * command's own and is not named: what came is said to be wrong. */
+void image_open_received(const char *dir, image *img);
+/*
+ * An image that is for another machine (ROADMAP H.3): its manifest and its
+ * configuration are held to their digests, and its layers are there and of
+ * their size, but not read, and none is open. What architecture it is for is
+ * for the machine it is sent to. What is no image ends the process, said.
+ */
+void image_look(const char *dir, image *img);
+/* The name of an image in a registry, with its digest: docker://<registry>/
+ * <name>@sha256:<64 hex digits>, of letters, digits and what a shell reads as
+ * no word of its own. NULL, with where the digits begin; or why it is none. */
+[[nodiscard]] const char *image_reference(const char *text, const char **digest);
+/* Such an image as an archive: its two files and the blobs it is made of, and
+ * nothing else that its directory has. 0, or -1 once said, where it is not
+ * the descriptor that failed. */
+[[nodiscard]] int image_send(const image *img, int32_t fd);
 /* The first count layers as base_image_keep and base_of_layers take them */
 void image_layers_text(const image *img, int count, char out[BASE_IMAGE_TEXT_MAX]);
 
@@ -1591,7 +1666,7 @@ size_t log_filter_end(struct log_filter *f, char *out);
 struct audit_start {
     const char *box, *box_id;           /* box_id empty or NULL: a box made before boxes had one */
     const char *exec_id;                /* <pid>-<start time> of the exec, as its cgroup is named */
-    const char *via;                    /* "exec" or "run" */
+    const char *via;                    /* "exec", "run" or "cp"; "fleet" for a change of fleet apply's */
     int64_t     uid, loginuid;          /* loginuid -1: none */
     const char *user, *workdir, *timeout;   /* as given, or NULL */
     const char *const *env;             /* --env KEY=VALUE, of which the keys are recorded */

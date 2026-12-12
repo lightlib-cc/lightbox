@@ -465,6 +465,7 @@ The keys, in the order the file has them:
 | `userns`, `uid_start`, `gid_start` | With `--userns`: `1`, and the uid and the gid of the host's that are 0 in the container, the first of a range of 65536 each |
 | `io` | With `--io-max`: the line `io.max` is given, `<major>:<minor>` and `rbps`, `wbps`, `riops` or `wiops` |
 | `base` | For an overlay: the id of the snapshot the container overlays, 12 hex digits. Without the line the container is a copy of its base |
+| `copied` | For a copy that `create --base` made: the id of the snapshot it is a copy of, since 0.13. The container does not need the snapshot; `fleet plan` compares it |
 | `ttl` | With `--ttl`, or from `agent_ttl`: the lifetime as it was given, such as `8h`. One that 0.11 wrote with a zero in front, as `05m`, is read as the same lifetime |
 | `restart` | With a `--restart` other than `no`: `always`, or `on-failure:<n>`, the count always written, `on-failure:5` where `--restart on-failure` gave none, so that the container keeps the count it was made with |
 | `log_size` | With `--log-size`: the size as it was given, such as `4M`, or `max`. Without the line the container has `log_size` of `lightbox.conf` at each start |

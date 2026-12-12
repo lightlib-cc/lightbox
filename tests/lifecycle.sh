@@ -174,12 +174,23 @@ addr_of()  { cat "$C/$1/.ip"; }
 # shellcheck disable=SC2046  # the address's four numbers, one word each
 mac_of()   { printf '02:6c:%02x:%02x:%02x:%02x\n' $(printf '%s\n' "$1" | tr . ' '); }
 
+# The address after the last one given, from .2 again after .254: there are
+# more boxes in a run than addresses, and those of the cases before are gone
+# with their cases. One that a box of this case has is passed over.
 next_ip() {
-    local last
-    last=$(($(cat "$T/next_ip") + 1))
-    [ "$last" -le 254 ] || { echo "lifecycle: out of addresses" >&2; return 1; }
-    echo "$last" > "$T/next_ip"
-    echo "$NETP.$last"
+    local last tries=0
+    last=$(cat "$T/next_ip")
+    while [ "$tries" -lt 253 ]; do
+        tries=$((tries + 1))
+        last=$((last + 1))
+        [ "$last" -le 254 ] || last=2
+        grep -qsxF -- "$NETP.$last" "$C"/*/.ip && continue
+        echo "$last" > "$T/next_ip"
+        echo "$NETP.$last"
+        return 0
+    done
+    echo "lifecycle: out of addresses" >&2
+    return 1
 }
 
 box() { # name [create options] : create a container on the next free address
@@ -828,11 +839,15 @@ t_exec_status() {
     [ $a -eq 0 ] && [ $b -eq 7 ] && [ $c -eq 143 ] && [ $d -eq 127 ] && [ $e -eq 126 ] && [ $f -eq 126 ] && [ $g -eq 125 ]
 }
 
-# Is a process running with this command line, its words joined by spaces?
+# Is a process running with this command line, its words joined by spaces? No
+# program is started to see it, as one for each process took a second where
+# many run, which is as long as some of those that are looked for do.
 running_cmd() { # words
-    local f
+    local f words
     for f in /proc/[0-9]*/cmdline; do
-        [ "$(tr '\0' ' ' < "$f" 2>/dev/null)" = "$1 " ] && return 0
+        words=()
+        { mapfile -d '' -t words < "$f"; } 2>/dev/null
+        [ "${words[*]}" = "$1" ] && return 0
     done
     return 1
 }
@@ -1278,19 +1293,19 @@ t_exec_timeout_without_its_exec() {
     sh_in exkeep true || return 1
     [ -z "$(exec_cgroups exkeep)" ] || { echo "left: $(exec_cgroups exkeep)"; return 1; }
 
-    "$LB" exec exkeep --timeout 1s /bin/sh -c "exec sleep 1079" >/dev/null 2>"$OUT/exkeep.err" </dev/null &
+    "$LB" exec exkeep --timeout 4s /bin/sh -c "exec sleep 1079" >/dev/null 2>"$OUT/exkeep.err" </dev/null &
     front=$!
     wait_until 5 running_cmd 'sleep 1079' || { echo "the second did not start"; kill -KILL "$front"; return 1; }
     kill -STOP "$front"
     began=$(date +%s%N)
-    wait_until 5 none_running 'sleep 1079' || { kill -KILL "$front"; echo "the command outlived its deadline"; return 1; }
+    wait_until 8 none_running 'sleep 1079' || { kill -KILL "$front"; echo "the command outlived its deadline"; return 1; }
     ms=$(( ($(date +%s%N) - began) / 1000000 ))
     kill -CONT "$front"
     wait "$front"
     rc=$?
     cat "$OUT/exkeep.err"
     echo "with exec stopped, the command ended $ms ms after that; exec returned $rc"
-    [ "$ms" -lt 3000 ] && [ "$rc" = 124 ]
+    [ "$ms" -lt 6000 ] && [ "$rc" = 124 ]
 }
 
 # --ttl (ROADMAP 8.8): a container ends at the end of its lifetime from its
@@ -1497,6 +1512,21 @@ t_start_after_init_died() {
     [ "$(sh_in crash 'echo back')" = back ]
 }
 
+# Init is killed, and its monitor ends once it has cleared away what the
+# container left, within a second. The clock stops at the monitor's end: what
+# looks at all that can be left runs a dozen programs, for longer than that on
+# a slow machine. The kernel may take the interface away a moment later.
+cleared_in_a_second() { # name, its init, its monitor
+    local began ms
+    began=$(date +%s%N)
+    kill -KILL "$2"
+    wait_until 5 gone "$3" || { echo "the monitor did not end"; return 1; }
+    ms=$(( ($(date +%s%N) - began) / 1000000 ))
+    wait_until 3 quietly_cleared "$1" failed || { nothing_left "$1"; echo "state: $(state_of "$1")"; return 1; }
+    echo "the monitor ended $ms ms after init was killed, with no command run, and nothing is left"
+    [ "$ms" -lt 1000 ] || { echo "not within a second"; return 1; }
+}
+
 # A container's monitor clears away what its container leaves, with no
 # command run (ROADMAP M.1). Init is its child, and it holds nothing of the
 # command's but the container's log and /dev/null, with the two pipes of the
@@ -1506,7 +1536,7 @@ t_start_after_init_died() {
 # from inside: exited. At the end of its --ttl: expired. A stop after any of
 # them finds nothing to stop.
 t_monitor_clears_away() {
-    local pid mon fds began ms said
+    local pid mon fds said
     quietly_cleared() { nothing_left "$1" >/dev/null 2>&1 && [ "$(state_of "$1")" = "$2" ]; }    # name, state
     up mon1 || return 1
     pid=$(pid_of mon1)
@@ -1514,15 +1544,9 @@ t_monitor_clears_away() {
     [ "$(cat "/proc/$mon/comm")" = lightbox-mon ] || { echo "the parent of init is $(cat "/proc/$mon/comm")"; return 1; }
     wait_until 2 monitor_holds "$mon" "$C/mon1/console.log" /dev/null /dev/null /dev/null 'anon_inode:[pidfd]' pipe pipe ||
         { echo "the monitor's descriptors: $(monitor_fds "$mon")"; echo "the monitor holds more"; return 1; }
-    began=$(date +%s%N)
-    kill -KILL "$pid"
-    wait_until 3 quietly_cleared mon1 failed || { nothing_left mon1; echo "state: $(state_of mon1)"; return 1; }
-    ms=$(( ($(date +%s%N) - began) / 1000000 ))
-    echo "cleared away $ms ms after init was killed, with no command run"
-    [ "$ms" -lt 1000 ] || { echo "not within a second"; return 1; }
+    cleared_in_a_second mon1 "$pid" "$mon" || return 1
     grep -q 'init was killed by signal 9; its monitor clears away what it left' "$C/mon1/console.log" ||
         { echo "the log does not say what ended init"; return 1; }
-    wait_until 5 gone "$mon" || { echo "the monitor did not end"; return 1; }
     said=$(lb stop mon1 2>&1)
     printf '%s\n' "$said"
     case $said in *"had ended without a stop"*) echo "stop found something to clear away"; return 1 ;; esac
@@ -1544,7 +1568,7 @@ t_monitor_clears_away() {
 # whole and taken away: the monitor and init go on, and the monitor still
 # clears the box away within a second of init's kill -9, with no command run.
 t_monitor_outlives_its_caller() {
-    local caller=$CG/the-caller pid mon was began ms
+    local caller=$CG/the-caller pid mon was
     quietly_cleared() { nothing_left "$1" >/dev/null 2>&1 && [ "$(state_of "$1")" = "$2" ]; }    # name, state
     box monc && mkdir "$caller" || return 1
     ( echo "$BASHPID" > "$caller/cgroup.procs" && exec timeout -k 5 60 "$LB" start monc ) >"$OUT/monc.start" 2>&1 </dev/null ||
@@ -1559,13 +1583,7 @@ t_monitor_outlives_its_caller() {
     # the caller's cgroup, killed whole and taken away, as logind ends a session
     kill_cgroup "$caller" || { echo "the cgroup of what ran start could not be taken away"; return 1; }
     alive "$mon" && alive "$pid" || { echo "the monitor or init ended with the cgroup of what ran start"; return 1; }
-    began=$(date +%s%N)
-    kill -KILL "$pid"
-    wait_until 3 quietly_cleared monc failed || { nothing_left monc; echo "state: $(state_of monc)"; return 1; }
-    ms=$(( ($(date +%s%N) - began) / 1000000 ))
-    echo "cleared away $ms ms after init was killed, with the cgroup of what ran start gone"
-    [ "$ms" -lt 1000 ] || { echo "not within a second"; return 1; }
-    wait_until 5 gone "$mon" || { echo "the monitor did not end"; return 1; }
+    cleared_in_a_second monc "$pid" "$mon"
 }
 
 # A --ttl is kept from the host too (ROADMAP M.1): an init that something
@@ -1593,8 +1611,13 @@ t_monitor_keeps_the_ttl() {
 
 # --restart (ROADMAP M.2): what a box's state is while its monitor waits to
 # start it again, and a box that runs again with an init that is not this one.
+# The pid is read first, and none is no: between a kill and the monitor's
+# clearing away, the state still says running when the pid's file has gone.
 restarting() { [ "$(state_of "$1")" = restarting ]; }                              # name
-again()      { [ "$(state_of "$1")" = running ] && [ "$(pid_of "$1")" != "$2" ]; }  # name, the init before
+again() { # name, the init before
+    local now
+    now=$(pid_of "$1" 2>/dev/null) && [ -n "$now" ] && [ "$now" != "$2" ] && [ "$(state_of "$1")" = running ]
+}
 
 # --restart always: an init that a kill -9 ended is started again by its
 # monitor, with no command run: restarting for a second, and then running,
@@ -1664,8 +1687,9 @@ t_restart_on_failure() {
     sleep 2
     [ "$(state_of rf)" = exited ] || { echo "an end with 0 was followed by a restart: $(state_of rf)"; return 1; }
     # started with --config of a path from where it was run, which its
-    # monitor leaves: its restart reads the same file (ROADMAP M.4)
-    (cd "${LIGHTBOX_CONFIG%/*}" && lb --config "${LIGHTBOX_CONFIG##*/}" start rf >"$OUT/rf.start" 2>&1 </dev/null) ||
+    # monitor leaves: its restart reads the same file (ROADMAP M.4), and
+    # finds it behind another option
+    (cd "${LIGHTBOX_CONFIG%/*}" && lb --via fleet --config "${LIGHTBOX_CONFIG##*/}" start rf >"$OUT/rf.start" 2>&1 </dev/null) ||
         { cat "$OUT/rf.start"; return 1; }
     settled rf || return 1
     pid=$(pid_of rf)
@@ -1755,6 +1779,177 @@ t_boot() {
     done
     said=$(lb boot 2>&1) || { printf '%s\n' "$said"; return 1; }
     [ "$said" = 'No container of --restart always is to be started' ] || { printf '%s\n' "$said"; return 1; }
+}
+
+# The hosts of a fleet's file, in $d: this machine under a configuration of
+# its own each, behind an ssh that runs the command in a shell and a sudo that
+# is asked for no password; with what asks them of a fleet and reads what it said.
+fleet_here() { # the case's own directory below $T, host...
+    local h
+    d=$T/$1
+    shift
+    mkdir "$d" "$d/bin" || return 1
+    cat > "$d/bin/ssh" <<'EOF'
+#!/bin/sh
+while [ "$1" != -- ]; do shift || exit 9; done
+LIGHTBOX_CONFIG="$FLEET/$2/lightbox.conf" exec sh -c "$3"
+EOF
+    printf '#!/bin/sh\n[ "$1" = -n ] || exit 9\nshift\nexec "$@"\n' > "$d/bin/sudo"
+    chmod +x "$d/bin/ssh" "$d/bin/sudo" && ln -s "$LB" "$d/bin/lightbox" || return 1
+    for h in "$@"; do
+        mkdir -p "$d/$h/lb/containers" "$d/$h/run" &&
+            sed -e "s#^lightbox_dir = .*#lightbox_dir = $d/$h/lb#" -e "s#^container_dir = .*#container_dir = $d/$h/lb/containers#" \
+                -e "s#^run_dir = .*#run_dir = $d/$h/run#" "$LIGHTBOX_CONFIG" > "$d/$h/lightbox.conf" || return 1
+    done
+    fleet() { FLEET="$d" PATH="$d/bin:$PATH" env -u LIGHTBOX_CONFIG timeout -k 5 60 "$LB" fleet "$@" >"$OUT/fleet" 2>&1 </dev/null; }
+    on()    { local at=$1; shift; LIGHTBOX_CONFIG="$d/$at/lightbox.conf" C="$d/$at/lb/containers" RUN="$d/$at/run" "$@"; }
+    said()  { grep -qx -- "$1" "$OUT/fleet" || { cat "$OUT/fleet"; echo "not said: $1"; return 1; }; }
+    # the options of the mode the suite is run in, as keys of a box
+    mode_keys() { mode_options | sed -E -e 's/^--([^ ]+)$/\1 = true/' -e 's/^--([^ ]+) (.*)$/\1 = \2/'; }
+}
+
+# fleet apply (ROADMAP H.2) against two hosts. The boxes of the file are
+# made, started, and to start at boot; a second apply changes nothing and
+# starts nothing again; a changed limit is the running box's, with the same
+# init; a changed option stops the box and makes it again, at its address
+# and without the files it had; one that the host cannot make again runs on;
+# a box the file no longer names stays, and goes with --prune with all it
+# had on the host; and each change is in its host's audit log.
+t_fleet_apply() {
+    local d ip1 ip2 pid
+    fleet_here fleet one two || return 1
+    ip1=$(next_ip) && ip2=$(next_ip) || return 1
+    changes() { # host: what was done there, by the words of the log, each with its status
+        python3 -I -c '
+import json, sys
+lines = [json.loads(l) for l in open(sys.argv[1])]
+of_fleet = [l["exec_id"] for l in lines if l.get("via") == "fleet"]       # and not of this case, an exec
+lines = [l for l in lines if l["exec_id"] in of_fleet]
+assert len(lines) == 2 * len(of_fleet), lines
+assert all(b["event"] == "end" and a["exec_id"] == b["exec_id"] for a, b in zip(lines[::2], lines[1::2])), lines
+print(" ".join("%s:%d" % (a["argv"][0], b["status"]) for a, b in zip(lines[::2], lines[1::2])))' "$d/$1/lb/audit.log"
+    }
+    file() { # the options of fla, and whether flb is in it
+        printf '[host one]\n[host two]\n'
+        printf '[box fla]\nhost = one\nip = %s\n%s\n' "$ip1" "$1"
+        mode_keys
+        [ -n "${2:-}" ] || return 0
+        printf '[box flb]\nhost = two\nip = %s\n' "$ip2"
+        mode_keys
+    }
+
+    file 'mem = 64M' both > "$d/file"
+    cat "$d/file"
+    fleet apply "$d/file" || { cat "$OUT/fleet"; return 1; }
+    cat "$OUT/fleet"
+    said 'Plan: 2 create' && said 'Applied: the hosts have the boxes of the file' || return 1
+    on one settled fla && on two settled flb || return 1
+    [ "$(on one sh_in fla 'echo of the fleet')" = 'of the fleet' ] || { echo "nothing can be run in fla"; return 1; }
+    [ -e "$d/one/lb/containers/fla/.boot" ] && [ -e "$d/two/lb/containers/flb/.boot" ] || { echo "they are not started at boot"; return 1; }
+    on one sh_in fla 'echo its own > /root-file' || return 1
+
+    pid=$(on one pid_of fla)
+    fleet apply "$d/file" || { cat "$OUT/fleet"; return 1; }
+    said 'Plan: 2 same' && said 'Nothing to change: the hosts have the boxes of the file' || return 1
+    [ "$(on one pid_of fla)" = "$pid" ] && [ "$(changes one)" = 'create:0 start:0' ] || { changes one; echo "the second apply did something"; return 1; }
+
+    file 'mem = 96M' both > "$d/file"
+    fleet apply "$d/file" || { cat "$OUT/fleet"; return 1; }
+    said 'Plan: 1 update, 1 same' || return 1
+    [ "$(on one pid_of fla)" = "$pid" ] && [ "$(cat "$CG/fla/memory.max")" = 100663296 ] ||
+        { echo "memory.max $(cat "$CG/fla/memory.max"), init $(on one pid_of fla), which was $pid"; return 1; }
+
+    # what the host does not have takes no box down
+    file "$(printf 'mem = 96M\nrootfs = %s/nowhere\nread-only = true' "$d")" both > "$d/file"
+    ! fleet apply "$d/file" --remake || { cat "$OUT/fleet"; echo "a box of no rootfs was made"; return 1; }
+    said 'Error: one: lightbox --check create fla there failed:' && said '  one: remake fla' || return 1
+    [ "$(on one pid_of fla)" = "$pid" ] && [ "$(on one sh_in fla 'cat /root-file')" = 'its own' ] || { echo "the box was touched"; return 1; }
+
+    # nor is one taken down for a line of the file that changed, unless that is asked for
+    file "$(printf 'mem = 96M\nread-only = true')" > "$d/file"
+    ! fleet apply "$d/file" || { cat "$OUT/fleet"; echo "a box was made again without --remake"; return 1; }
+    said 'Nothing was changed on any host. With --remake, fleet apply makes them again' && said '  one: fla' || return 1
+    [ "$(on one pid_of fla)" = "$pid" ] && [ "$(on one sh_in fla 'cat /root-file')" = 'its own' ] || { echo "the box was touched"; return 1; }
+    fleet apply "$d/file" --remake || { cat "$OUT/fleet"; return 1; }
+    cat "$OUT/fleet"
+    said 'Plan: 1 remake, 1 other' && said 'one: fla stopped' && said 'one: fla removed' && said 'one: fla started' || return 1
+    on one settled fla || return 1
+    [ "$(on one pid_of fla)" != "$pid" ] && [ "$(on one addr_of fla)" = "$ip1" ] &&
+        on one refused sh_in fla 'cat /root-file 2>/dev/null' && on one refused sh_in fla ': > /new 2>/dev/null' ||
+        { echo "fla is not a new box of --read-only at its address"; return 1; }
+    [ "$(changes one)" = 'create:0 start:0 update:0 stop:0 rm:0 create:0 start:0' ] || { changes one; echo "the log has something else"; return 1; }
+    on one lb logs --audit fla | grep -q '"via":"fleet"' || { echo "logs --audit does not show them"; return 1; }
+    [ "$(on two state_of flb)" = running ] || { echo "a box the file does not name was touched"; return 1; }
+
+    pid=$(on two pid_of flb)
+    on two port_of flb >/dev/null
+    fleet apply "$d/file" --prune || { cat "$OUT/fleet"; return 1; }
+    cat "$OUT/fleet"
+    said 'Plan: 1 remove, 1 same' && said 'two: flb stopped' && said 'two: flb removed' || return 1
+    [ ! -e "$d/two/lb/containers/flb" ] && wait_until 5 gone "$pid" && on two nothing_left flb || { echo "flb is not gone"; return 1; }
+    [ "$(changes two)" = 'create:0 start:0 stop:0 rm:0' ] || { changes two; return 1; }
+
+    on one port_of fla >/dev/null
+    printf '[host one]\n' > "$d/file"
+    fleet apply "$d/file" --prune || { cat "$OUT/fleet"; return 1; }
+    on one nothing_left fla
+}
+
+# A box of an image that is in a directory of the caller's (ROADMAP H.3): the
+# image a container was exported as is sent to the host, is a base there with
+# nothing else left of it, and the box runs on it; a second apply sends
+# nothing, and the box runs on; of another image the box is made again, at its
+# address, without the files it had; and the image before goes, with
+# --prune-images, from under a box that runs.
+t_fleet_image() {
+    local d ip pid id other
+    OVERLAY=1
+    fleet_here fleet-image one || return 1
+    up flsrc || return 1
+    sh_in flsrc 'echo first > /made-here' && lb stop flsrc >/dev/null && lb export flsrc "$d/first" >/dev/null </dev/null &&
+        start flsrc && sh_in flsrc 'echo second > /made-here' && lb stop flsrc >/dev/null && lb export flsrc "$d/second" >/dev/null </dev/null ||
+        { echo "no images"; return 1; }
+    ip=$(next_ip) || return 1
+    file() { printf '[host one]\n[box flc]\nhost = one\nip = %s\nimage = %s\n' "$ip" "$1"; mode_keys; }
+    bases() { LC_ALL=C ls -A "$d/one/lb/bases" | paste -sd' '; }
+
+    file first > "$d/file"
+    cat "$d/file"
+    fleet apply "$d/file" || { cat "$OUT/fleet"; return 1; }
+    cat "$OUT/fleet"
+    said 'Plan: 1 copy, 1 create' || return 1
+    id=$(sed -n 's/^one: first copied, as the base \([0-9a-f]\{12\}\)$/\1/p' "$OUT/fleet")
+    [ -n "$id" ] && [ "$(bases)" = "$id" ] || { echo "its bases: $(bases)"; return 1; }
+    on one settled flc || return 1
+    [ "$(on one base_of flc)" = "$id" ] && [ "$(on one sh_in flc 'cat /made-here')" = first ] || { echo "flc is not of the image"; return 1; }
+    on one lb base ls | grep -q "^$id  .*  flc\$" || { on one lb base ls; return 1; }
+    on one sh_in flc 'echo its own > /root-file' || return 1
+
+    pid=$(on one pid_of flc)
+    fleet apply "$d/file" || { cat "$OUT/fleet"; return 1; }
+    said 'Plan: 1 same' && ! grep -q copying "$OUT/fleet" && [ "$(on one pid_of flc)" = "$pid" ] && [ "$(bases)" = "$id" ] ||
+        { cat "$OUT/fleet"; echo "the second apply did something"; return 1; }
+
+    file second > "$d/file"
+    fleet apply "$d/file" --remake || { cat "$OUT/fleet"; return 1; }
+    cat "$OUT/fleet"
+    said 'Plan: 1 copy, 1 remake, 1 unused' && grep -q "^  remake   flc .* image $id -> second\$" "$OUT/fleet" || return 1
+    on one settled flc || return 1
+    other=$(on one base_of flc)
+    [ -n "$other" ] && [ "$other" != "$id" ] && [ "$(on one sh_in flc 'cat /made-here; test -e /root-file || echo gone' | paste -sd' ')" = 'second gone' ] &&
+        [ "$(on one addr_of flc)" = "$ip" ] || { echo "flc is not a new box of the second image at its address"; return 1; }
+    # the image before stays until it is asked to go, and then the box runs on
+    [ "$(bases)" = "$(printf '%s\n' "$id" "$other" | LC_ALL=C sort | paste -sd' ')" ] || { echo "its bases: $(bases)"; return 1; }
+    pid=$(on one pid_of flc)
+    fleet apply "$d/file" --prune-images || { cat "$OUT/fleet"; return 1; }
+    said 'Plan: 1 prune, 1 same' && said "one: the base $id removed" && [ "$(bases)" = "$other" ] && [ "$(on one pid_of flc)" = "$pid" ] &&
+        [ "$(on one sh_in flc 'cat /made-here')" = second ] || { cat "$OUT/fleet"; echo "its bases: $(bases)"; return 1; }
+
+    on one port_of flc >/dev/null
+    printf '[host one]\n' > "$d/file"
+    fleet apply "$d/file" --prune --prune-images || { cat "$OUT/fleet"; return 1; }
+    said 'Plan: 1 remove, 1 prune' && [ -z "$(bases)" ] || { cat "$OUT/fleet"; echo "its bases: $(bases)"; return 1; }
+    on one nothing_left flc
 }
 
 # stop is a command that changes a container, so it is where the record of a
@@ -5954,6 +6149,8 @@ if [ "$MODE" = inside ]; then
     check 'a box of --restart on-failure:2 whose hook fails is started again twice, and then stays failed' t_restart_on_failure_gives_up
     check 'a start of a box whose monitor waits to start it ends the wait, and starts it once' t_restart_wait_taken_over
     check 'boot starts the boxes of --restart always that ran and no stop stopped' t_boot
+    check 'fleet apply makes, updates and makes again the boxes of a file on two hosts, and --prune removes' t_fleet_apply
+    check 'fleet apply sends an image to a host once, and the box runs on it' t_fleet_image
     check 'a container stopped from inside is exited, and cleared away by the next command' t_stopped_from_inside_is_exited
     check 'after a reboot containers are stopped, and start'              t_after_a_reboot
     check 'a container started before the upgrade is seen, and stopped'   t_container_started_before_the_upgrade

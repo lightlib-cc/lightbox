@@ -472,7 +472,7 @@ lightbox keeps what runs in a container away from the host and from the other co
 - **Containers from each other.** Each is on an isolated port of the bridge, and with `--link` is kept to its links by firewall rules that lightbox owns and takes away with the container. Each has its own PID and IPC namespace and its own files: containers of one base share a snapshot that none of them writes to.
 - **The host, its networks and the clouds' metadata from a container's traffic.** With `--net outside`, the default, a container reaches the internet and its name servers and nothing of the host's, of a private network or of the metadata services; with `--net proxy:<port>`, its proxy's port and nothing else; with `--net none`, nothing.
 - **The host's terminal and the installed binary from a container.** `exec` gives a command a terminal of the container's, not yours, and enters from a sealed copy of itself.
-- **The record from the container.** What `exec`, `run` and `cp` asked of a container is in the audit log of the host, mode 0600 in a directory that no container has mounted.
+- **The record from the container.** What `exec`, `run` and `cp` asked of a container, and what `fleet apply` changed, is in the audit log of the host, mode 0600 in a directory that no container has mounted.
 
 A container has no time namespace of its own: it sees the host's clocks, and can change none of them ([Its cgroup](#cgroup-ns) says why).
 
@@ -486,7 +486,7 @@ A container has no time namespace of its own: it sees the host's clocks, and can
 - **Disk is not limited.** A container's files, the audit log, and what an image unpacks to take what the disk has; a container's log is kept to its cap, but with `--log-size max`. Keep `lightbox_dir` and `container_dir` on a filesystem of their own if a full disk there must not be a full disk for the host.
 - **A lifetime is kept inside the container, and its monitor's from the host.** `--ttl` ends a container that is forgotten, and its monitor ends one whose init does not; neither holds a container that has got past its sandbox (see [Limits](#limits)).
 - **A published port is a way in.** `-p 0.0.0.0:...` makes a container's service reachable by whoever reaches the host, and what it serves is what they get. Keep a port on `127.0.0.1` unless others need it.
-- **Whoever runs lightbox is root.** lightbox does not decide who may use it: giving someone `sudo lightbox` is giving them root, as a volume can be any directory of the host.
+- **Whoever runs lightbox is root.** lightbox does not decide who may use it: giving someone `sudo lightbox` is giving them root, as a volume can be any directory of the host. That holds for the account that [`lightbox fleet`](fleet.html#account) reaches a host with: its key is as good as root's there.
 - **Images are trusted as files.** `create` takes a base as it is, and `import` an image as its digests say. What either contains runs in the sandbox, with the container's root, and no signature is checked: take a base or an image from where you trust, and check what you download (see [What an import trusts](#import)).
 - **The network rules are the firewall's.** A reload or flush of the host's firewall takes them until `lightbox reload` or the next `start` puts them back (see [After a firewall's reload](networking.html#reload)).
 

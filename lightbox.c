@@ -116,7 +116,7 @@ static void parse_volume_spec_or_die(const char *spec, volume_spec *vol) {
         print_str(STDERR, ": ");
         print_str(STDERR, spec);
         lc_print_char(STDERR, '\n');
-        lc_kernel_exit(failure_status);
+        fail_now();
     }
 }
 
@@ -899,7 +899,7 @@ static const char *option_value(int argc, char **argv, int *i) {
         print_str(STDERR, "Error: option ");
         print_str(STDERR, argv[*i]);
         print_str(STDERR, " requires a value\n");
-        lc_kernel_exit(failure_status);
+        fail_now();
     }
     return argv[++*i];
 }
@@ -911,7 +911,7 @@ static const char *option_value(int argc, char **argv, int *i) {
     print_str(STDERR, ": ");
     print_str(STDERR, what);
     lc_print_char(STDERR, '\n');
-    lc_kernel_exit(failure_status);
+    fail_now();
 }
 
 /* ─── cmd_create ────────────────────────────────────────────────────────── */
@@ -943,11 +943,13 @@ static const char *io_disk_problem(const char *limit) {
 
 /*
  * The address of a new container: the one asked for, when no container has
- * it, or with none asked for the lowest of the subnet that is free. Decided
+ * it, or with none asked for the lowest of the subnet that is free. One of
+ * its own name, which --check may find, is the one it takes the place of,
+ * and leaves it its address. Decided
  * with the store locked, so that no other create decides at the same time,
  * and from what every container has on record, running or not.
  */
-static void choose_address(const container_network *net, const uint32_t *asked, char out[IPV4_TEXT_MAX]) {
+static void choose_address(const container_network *net, const char *name, const uint32_t *asked, char out[IPV4_TEXT_MAX]) {
     static char names[MAX_LISTED][NAME_MAX_LEN + 1];
     static uint32_t taken[MAX_LISTED];
     static int holder[MAX_LISTED];
@@ -959,7 +961,8 @@ static void choose_address(const container_network *net, const uint32_t *asked, 
     int ntaken = 0;
     for (int i = 0; i < count; i++) {
         char text[IPV4_TEXT_MAX];
-        if (read_container_ip(names[i], text, sizeof(text)) == 0 && parse_ipv4(text, &taken[ntaken]))
+        if (!streq(names[i], name) && read_container_ip(names[i], text, sizeof(text)) == 0 &&
+            parse_ipv4(text, &taken[ntaken]))
             holder[ntaken++] = i;
     }
 
@@ -1365,6 +1368,8 @@ static const char *const create_flag_options[] = { "--userns", "--read-only", "-
  * that no option gives, from the agent_* settings. What would undo it is
  * refused, by its name; what tightens it further, such as --read-only, is
  * taken. Each setting goes in .conf under its own key, beside profile=agent.
+ * agent_profile is what holds on every host, agent_limits what this host's
+ * lightbox.conf gives.
  */
 static void agent_profile(container_config *cfg, bool net_given, bool full_copy) {
     if (cfg->privileged)
@@ -1390,7 +1395,9 @@ static void agent_profile(container_config *cfg, bool net_given, bool full_copy)
     cfg->userns = true;
     if (!net_given)
         cfg->net = NET_NONE;
+}
 
+static void agent_limits(container_config *cfg) {
     static const char *const why = "this setting of lightbox.conf cannot be used, and no option gave the box of --profile agent that limit";
     struct { char *field; size_t size; const char *value; const char *key; } limits[] = {
         { cfg->mem,  sizeof(cfg->mem),  cfg_global.agent_mem,  "agent_mem" },
@@ -1423,8 +1430,6 @@ static void add_workspace(container_config *cfg, const char *dir) {
         if (*c == ':')
             die2("Error: --workspace takes a directory whose path has no ':', as a volume's has none: ", dir);
     }
-    if (!lc_file_is_directory(dir).value)
-        die2("Error: --workspace takes a directory that is there: ", dir);
     char spec[MAX_PATH + sizeof(WORKSPACE_DIR) + 1];
     size_t at = 0;
     bool cut = false;
@@ -1572,8 +1577,186 @@ static void take_image_limits(const image *img, container_config *cfg) {
         str_copy_or_die(cfg->ttl, img->ttl, sizeof(cfg->ttl), "the lifetime of the image's");
 }
 
+/*
+ * create's options (ROADMAP H.1: a fleet's file gives a box the same ones,
+ * on a machine that is not the one the box is for). create_request_take
+ * takes the one at argv[*i], with its value; create_request_settle, once all
+ * are taken, what of them does not go together. Neither asks anything of
+ * this host, which cmd_create does after them. A value is what its option
+ * takes or the command ends here, with the option named: none is cut to fit
+ * and none is stored to be found wrong when the container is started.
+ */
+void create_request_init(create_request *r) {
+    *r = (create_request){0};
+    container_config_init(&r->cfg);
+    /* A new container has the allow-list unless it asks for the deny-list
+     * (ROADMAP 8.3). A .conf without the line is a container made before
+     * 0.8, which keeps the deny-list it was made with. */
+    r->cfg.seccomp_allow = true;
+    /* and reaches the internet and its name servers only, unless it asks
+     * for more or for nothing (ROADMAP 8.5); a .conf without the line is of
+     * a container made before 0.8, which has today's network */
+    r->cfg.net = NET_OUTSIDE;
+}
+
+void create_request_take(create_request *r, int argc, char **argv, int *i) {
+    container_config *cfg = &r->cfg;
+    const char *opt = argv[*i];
+    if (limit_option(argc, argv, i, cfg)) {
+        /* --mem, --pids or --cpu */
+    } else if (streq(opt, "--swap")) {
+        const char *value = option_value(argc, argv, i);
+        if (!swap_limit_ok(value) || !str_copy(cfg->swap, value, sizeof(cfg->swap)))
+            die2("Error: --swap takes 0, <number>[K|M|G|T] or max, not: ", value);
+    } else if (streq(opt, "--io-max")) {
+        const char *value = option_value(argc, argv, i);
+        if (cfg->io[0])
+            die("Error: --io-max is given once: a container has an I/O limit for one disk");
+        if (!io_limit_ok(value) || !str_copy(cfg->io, value, sizeof(cfg->io)))
+            die2("Error: --io-max takes \"<major>:<minor> <key>=<value> ...\", each key one of rbps, wbps, "
+                 "riops and wiops and each value a number or max, not: ", value);
+    } else if (streq(opt, "--userns")) {
+        cfg->userns = true;
+    } else if (streq(opt, "--privileged")) {
+        cfg->privileged = true;
+    } else if (streq(opt, "--seccomp")) {
+        const char *value = option_value(argc, argv, i);
+        if (!parse_seccomp_profile(value, &cfg->seccomp_allow))
+            die2("Error: --seccomp takes allow or deny, not: ", value);
+    } else if (streq(opt, "--net")) {
+        const char *value = option_value(argc, argv, i);
+        if (!parse_net_mode(value, &cfg->net, &cfg->proxy_port))
+            die2("Error: --net takes nat, outside, none or proxy:<port>, not: ", value);
+        r->net_given = true;
+    } else if (streq(opt, "--profile")) {
+        const char *value = option_value(argc, argv, i);
+        if (!streq(value, "agent"))
+            die2("Error: --profile takes agent, not: ", value);
+        r->agent = true;
+    } else if (streq(opt, "--workspace")) {
+        const char *value = option_value(argc, argv, i);
+        if (r->workspace)
+            die("Error: --workspace is given once: a box has one workspace");
+        r->workspace = value;
+    } else if (streq(opt, "--rootfs")) {
+        if (create_image)
+            die("Error: import makes a container of an image, which is all the base it has: no --rootfs");
+        r->rootfs = option_value(argc, argv, i);
+        if (lc_string_length(r->rootfs) >= MAX_PATH)
+            die2("Error: --rootfs is too long: ", r->rootfs);
+    } else if (streq(opt, "--base")) {
+        const char *value = option_value(argc, argv, i);
+        if (create_image)
+            die("Error: import makes a container of an image, which is all the base it has: no --base");
+        if (r->base_id)
+            die("Error: --base is given once: a container has one base");
+        if (!base_id_ok(value))
+            die2("Error: --base takes the id of a base snapshot, as base ls shows it, not: ", value);
+        r->base_id = value;
+    } else if (streq(opt, "--copy")) {
+        r->full_copy = true;
+    } else if (streq(opt, "--read-only")) {
+        cfg->read_only = true;
+    } else if (streq(opt, "--gpu")) {
+        cfg->gpu = true;
+    } else if (streq(opt, "--ipv6")) {
+        cfg->ipv6 = true;
+    } else if (streq(opt, "--oom-score")) {
+        const char *value = option_value(argc, argv, i);
+        if (!parse_oom_score(value, &cfg->oom_score))
+            die2("Error: --oom-score takes a number from -1000 to 1000, not: ", value);
+    } else if (streq(opt, "--ttl")) {
+        const char *value = option_value(argc, argv, i);
+        if (!parse_duration_ms(value, &cfg->ttl_ms) || !str_copy(cfg->ttl, value, sizeof(cfg->ttl)))
+            die2("Error: --ttl takes a duration above 0 and up to 365d, such as 30m or 8h: ", value);
+    } else if (streq(opt, "--log-size")) {
+        const char *value = option_value(argc, argv, i);
+        uint64_t bytes;
+        if (!parse_log_size(value, &bytes) || !str_copy(cfg->log_size, value, sizeof(cfg->log_size)))
+            die2("Error: --log-size takes a size of " LOG_SIZE_MIN_TEXT " or more, such as 16M, or max: ", value);
+    } else if (streq(opt, "--restart")) {
+        const char *value = option_value(argc, argv, i);
+        if (!parse_restart_policy(value, &cfg->restart, &cfg->restart_tries))
+            die2("Error: --restart takes no, always, on-failure or on-failure:<n> of 1 to "
+                 STRINGIFY(RESTART_TRIES_MAX) ": ", value);
+    } else if (streq(opt, "--vol")) {
+        const char *value = option_value(argc, argv, i);
+        volume_spec vol = {0};
+        parse_volume_spec_or_die(value, &vol);
+        const char *wrong = config_add_volume(cfg, &vol);
+        if (wrong)
+            die_about("Error: --vol: ", wrong, value);
+    } else if (streq(opt, "--device")) {
+        const char *value = option_value(argc, argv, i);
+        device_spec dev;
+        const char *wrong = parse_device_spec(value, &dev);
+        if (!wrong)
+            wrong = config_add_device(cfg, &dev);
+        if (wrong)
+            die_about("Error: --device: ", wrong, value);
+    } else if (streq(opt, "-p") || streq(opt, "--publish")) {
+        const char *value = option_value(argc, argv, i);
+        port_spec port;
+        const char *wrong = parse_port_spec(value, &port);
+        if (!wrong)
+            wrong = config_add_port(cfg, &port);
+        if (wrong)
+            die_about("Error: -p: ", wrong, value);
+    } else if (streq(opt, "--dns")) {
+        const char *value = option_value(argc, argv, i);
+        if (r->ndns >= MAX_DNS) die("Error: more than " STRINGIFY(MAX_DNS) " --dns options: a resolver reads no more");
+        if (!usable_name_server(value) || !str_copy(r->dns[r->ndns], value, sizeof(r->dns[0])))
+            die2("Error: --dns takes an IPv4 address that a container can reach: ", value);
+        r->ndns++;
+    } else if (streq(opt, "--link")) {
+        const char *value = option_value(argc, argv, i);
+        if (cfg->nlinks >= MAX_LINKS) die("Error: too many links");
+        validate_name(value);
+        str_copy_or_die(cfg->links[cfg->nlinks++], value, sizeof(cfg->links[0]), "--link");
+    } else {
+        die2(opt[0] == '-' ? "Error: unknown option: " : "Error: unexpected argument: ", opt);
+    }
+}
+
+void create_request_settle(create_request *r) {
+    container_config *cfg = &r->cfg;
+    if (r->base_id && r->rootfs)
+        die("Error: --rootfs names a base and --base a snapshot of one: a container is made of one of the two");
+    if (r->agent)
+        agent_profile(cfg, r->net_given, r->full_copy);
+    if (r->workspace)
+        add_workspace(cfg, r->workspace);
+    /* --net none: loopback, and no address, link or rule to have */
+    if (cfg->net == NET_NONE) {
+        if (r->address)
+            die2("Error: a container with --net none has no address: ", r->address);
+        if (cfg->nlinks > 0)
+            die("Error: a container with --net none has no network for --link");
+    }
+    /* --net proxy: one port of the gateway, and no link or name server to
+     * reach besides; its names are the proxy's to look up (ROADMAP 8.6) */
+    if (cfg->net == NET_PROXY) {
+        if (cfg->nlinks > 0)
+            die("Error: a container with --net proxy reaches its proxy and nothing else: no --link");
+        if (r->ndns > 0)
+            die("Error: a container with --net proxy has its proxy look up names: no --dns");
+    }
+    /* --ipv6 (ROADMAP N.3): with nat and outside */
+    if (cfg->ipv6) {
+        if (cfg->net == NET_NONE)
+            die("Error: a container with --net none has no network for --ipv6");
+        if (cfg->net == NET_PROXY)
+            die("Error: a container with --net proxy reaches its proxy over IPv4 and nothing else: no --ipv6");
+    }
+}
+
+/* --check before create (ROADMAP H.2): it ends once the host was found to
+ * have what the options need, with nothing made. One of that name may be
+ * there, for which the new one is then the next: fleet apply asks before it
+ * removes the old one. */
+static bool create_checked;
+
 static void cmd_create(int argc, char **argv) {
-    bool full_copy = false;     /* --copy: the container is a copy of its base, not an overlay */
     if (!create_image)
         require_tool("cp", tool_path_cp());
     if (argc < 1)
@@ -1597,208 +1780,68 @@ static void cmd_create(int argc, char **argv) {
             die_about_address(argv[1], why);
     }
 
-    /* The options. A value is what its option takes or the command ends
-     * here, with the option named: none is cut to fit and none is stored to
-     * be found wrong when the container is started. */
-    static container_config cfg;
-    container_config_init(&cfg);
-    /* A new container has the allow-list unless it asks for the deny-list
-     * (ROADMAP 8.3). A .conf without the line is a container made before
-     * 0.8, which keeps the deny-list it was made with. */
-    cfg.seccomp_allow = true;
-    /* and reaches the internet and its name servers only, unless it asks
-     * for more or for nothing (ROADMAP 8.5); a .conf without the line is of
-     * a container made before 0.8, which has today's network */
-    cfg.net = NET_OUTSIDE;
-    char dns[MAX_DNS][16];
-    int ndns = 0;
-    bool net_given = false, agent = false, rootfs_given = false;
-    const char *workspace = NULL;
-    const char *base_id = NULL;     /* --base: the snapshot it is made of, and no base directory */
+    /* The options, and what of them does not go together. */
+    static create_request given;
+    create_request_init(&given);
+    if (address_given)
+        given.address = argv[1];
+    for (int i = address_given ? 2 : 1; i < argc; i++)
+        create_request_take(&given, argc, argv, &i);
+    create_request_settle(&given);
+    container_config *const cfg = &given.cfg;
+    const char *const base_id = given.base_id;     /* --base: the snapshot it is made of, and no base directory */
+    const bool full_copy = given.full_copy;        /* --copy: a copy of its base, not an overlay */
 
-    for (int i = address_given ? 2 : 1; i < argc; i++) {
-        const char *opt = argv[i];
-        if (limit_option(argc, argv, &i, &cfg)) {
-            /* --mem, --pids or --cpu */
-        } else if (streq(opt, "--swap")) {
-            const char *value = option_value(argc, argv, &i);
-            if (!swap_limit_ok(value) || !str_copy(cfg.swap, value, sizeof(cfg.swap)))
-                die2("Error: --swap takes 0, <number>[K|M|G|T] or max, not: ", value);
-        } else if (streq(opt, "--io-max")) {
-            const char *value = option_value(argc, argv, &i);
-            if (cfg.io[0])
-                die("Error: --io-max is given once: a container has an I/O limit for one disk");
-            if (!io_limit_ok(value) || !str_copy(cfg.io, value, sizeof(cfg.io)))
-                die2("Error: --io-max takes \"<major>:<minor> <key>=<value> ...\", each key one of rbps, wbps, "
-                     "riops and wiops and each value a number or max, not: ", value);
-            const char *why = io_disk_problem(value);
-            if (why)
-                die_about("Error: --io-max: ", why, value);
-        } else if (streq(opt, "--userns")) {
-            cfg.userns = true;
-        } else if (streq(opt, "--privileged")) {
-            cfg.privileged = true;
-        } else if (streq(opt, "--seccomp")) {
-            const char *value = option_value(argc, argv, &i);
-            if (!parse_seccomp_profile(value, &cfg.seccomp_allow))
-                die2("Error: --seccomp takes allow or deny, not: ", value);
-        } else if (streq(opt, "--net")) {
-            const char *value = option_value(argc, argv, &i);
-            if (!parse_net_mode(value, &cfg.net, &cfg.proxy_port))
-                die2("Error: --net takes nat, outside, none or proxy:<port>, not: ", value);
-            net_given = true;
-        } else if (streq(opt, "--profile")) {
-            const char *value = option_value(argc, argv, &i);
-            if (!streq(value, "agent"))
-                die2("Error: --profile takes agent, not: ", value);
-            agent = true;
-        } else if (streq(opt, "--workspace")) {
-            const char *value = option_value(argc, argv, &i);
-            if (workspace)
-                die("Error: --workspace is given once: a box has one workspace");
-            workspace = value;
-        } else if (streq(opt, "--rootfs")) {
-            if (create_image)
-                die("Error: import makes a container of an image, which is all the base it has: no --rootfs");
-            str_copy_or_die(cfg_global.rootfs, option_value(argc, argv, &i), MAX_PATH, "--rootfs");
-            rootfs_given = true;
-        } else if (streq(opt, "--base")) {
-            const char *value = option_value(argc, argv, &i);
-            if (create_image)
-                die("Error: import makes a container of an image, which is all the base it has: no --base");
-            if (base_id)
-                die("Error: --base is given once: a container has one base");
-            if (!base_id_ok(value))
-                die2("Error: --base takes the id of a base snapshot, as base ls shows it, not: ", value);
-            base_id = value;
-        } else if (streq(opt, "--copy")) {
-            full_copy = true;
-        } else if (streq(opt, "--read-only")) {
-            cfg.read_only = true;
-        } else if (streq(opt, "--gpu")) {
-            cfg.gpu = true;
-        } else if (streq(opt, "--ipv6")) {
-            cfg.ipv6 = true;
-        } else if (streq(opt, "--oom-score")) {
-            const char *value = option_value(argc, argv, &i);
-            if (!parse_oom_score(value, &cfg.oom_score))
-                die2("Error: --oom-score takes a number from -1000 to 1000, not: ", value);
-        } else if (streq(opt, "--ttl")) {
-            const char *value = option_value(argc, argv, &i);
-            if (!parse_duration_ms(value, &cfg.ttl_ms) || !str_copy(cfg.ttl, value, sizeof(cfg.ttl)))
-                die2("Error: --ttl takes a duration above 0 and up to 365d, such as 30m or 8h: ", value);
-        } else if (streq(opt, "--log-size")) {
-            const char *value = option_value(argc, argv, &i);
-            uint64_t bytes;
-            if (!parse_log_size(value, &bytes) || !str_copy(cfg.log_size, value, sizeof(cfg.log_size)))
-                die2("Error: --log-size takes a size of " LOG_SIZE_MIN_TEXT " or more, such as 16M, or max: ", value);
-        } else if (streq(opt, "--restart")) {
-            const char *value = option_value(argc, argv, &i);
-            if (!parse_restart_policy(value, &cfg.restart, &cfg.restart_tries))
-                die2("Error: --restart takes no, always, on-failure or on-failure:<n> of 1 to "
-                     STRINGIFY(RESTART_TRIES_MAX) ": ", value);
-        } else if (streq(opt, "--vol")) {
-            const char *value = option_value(argc, argv, &i);
-            volume_spec vol = {0};
-            parse_volume_spec_or_die(value, &vol);
-            const char *wrong = config_add_volume(&cfg, &vol);
-            if (wrong)
-                die_about("Error: --vol: ", wrong, value);
-        } else if (streq(opt, "--device")) {
-            const char *value = option_value(argc, argv, &i);
-            device_spec dev;
-            const char *wrong = parse_device_spec(value, &dev);
-            if (!wrong)
-                wrong = config_add_device(&cfg, &dev);
-            if (wrong)
-                die_about("Error: --device: ", wrong, value);
-        } else if (streq(opt, "-p") || streq(opt, "--publish")) {
-            const char *value = option_value(argc, argv, &i);
-            port_spec port;
-            const char *wrong = parse_port_spec(value, &port);
-            if (!wrong)
-                wrong = config_add_port(&cfg, &port);
-            if (wrong)
-                die_about("Error: -p: ", wrong, value);
-        } else if (streq(opt, "--dns")) {
-            const char *value = option_value(argc, argv, &i);
-            if (ndns >= MAX_DNS) die("Error: more than " STRINGIFY(MAX_DNS) " --dns options: a resolver reads no more");
-            if (!usable_name_server(value) || !str_copy(dns[ndns], value, sizeof(dns[0])))
-                die2("Error: --dns takes an IPv4 address that a container can reach: ", value);
-            ndns++;
-        } else if (streq(opt, "--link")) {
-            const char *value = option_value(argc, argv, &i);
-            if (cfg.nlinks >= MAX_LINKS) die("Error: too many links");
-            validate_name(value);
-            str_copy_or_die(cfg.links[cfg.nlinks++], value, sizeof(cfg.links[0]), "--link");
-        } else {
-            die2(opt[0] == '-' ? "Error: unknown option: " : "Error: unexpected argument: ", opt);
-        }
+    /* What of them this host has to have. */
+    if (given.rootfs)
+        str_copy_or_die(cfg_global.rootfs, given.rootfs, MAX_PATH, "--rootfs");
+    if (cfg->io[0]) {
+        const char *why = io_disk_problem(cfg->io);
+        if (why)
+            die_about("Error: --io-max: ", why, cfg->io);
     }
-
-    if (base_id && rootfs_given)
-        die("Error: --rootfs names a base and --base a snapshot of one: a container is made of one of the two");
-    if (agent)
-        agent_profile(&cfg, net_given, full_copy);
-    if (workspace)
-        add_workspace(&cfg, workspace);
+    if (given.agent)
+        agent_limits(cfg);
+    if (given.workspace && !lc_file_is_directory(given.workspace).value)
+        die2("Error: --workspace takes a directory that is there: ", given.workspace);
     /* each device as the host has it now, which start looks at again
      * (ROADMAP G.1): never one that gives the host away, and to a box of
      * --profile agent a GPU's compute nodes alone */
-    for (int d = 0; d < cfg.ndevs; d++) {
+    for (int d = 0; d < cfg->ndevs; d++) {
         uint32_t major, minor, group;
-        const char *refused = device_check(&cfg.devs[d], cfg.profile == PROFILE_AGENT, &major, &minor);
+        const char *refused = device_check(&cfg->devs[d], cfg->profile == PROFILE_AGENT, &major, &minor);
         /* and with --userns, one that it could open (ROADMAP G.2) */
         lc_file_info stx;
-        if (!refused && cfg.userns &&
-            !lc_file_stat_at(AT_FDCWD, cfg.devs[d].host, 0, &stx).error)
-            refused = device_userns_group(cfg.devs[d].host, &stx, cfg.devs[d].ro, &group);
+        if (!refused && cfg->userns &&
+            !lc_file_stat_at(AT_FDCWD, cfg->devs[d].host, 0, &stx).error)
+            refused = device_userns_group(cfg->devs[d].host, &stx, cfg->devs[d].ro, &group);
         if (refused)
             die2("Error: --device: ", refused);
     }
     if (create_image)
-        take_image_limits(create_image, &cfg);
+        take_image_limits(create_image, cfg);
 
     /* what no option gave comes from lightbox.conf */
     {
-        const char *unusable = container_config_fill_defaults(&cfg);
+        const char *unusable = container_config_fill_defaults(cfg);
         if (unusable)
             die_about("Error: ", "this setting of lightbox.conf cannot be used, and no option gave the container that limit",
                       unusable);
     }
 
     /* its own ids, and the right to give them out, which only root has */
-    if (cfg.userns)
-        require_root(agent ? "create --profile agent" : "create --userns");
+    if (cfg->userns)
+        require_root(given.agent ? "create --profile agent" : "create --userns");
 
-    /* --net none: loopback, and no address, link or rule to have */
-    if (cfg.net == NET_NONE) {
-        if (address_given)
-            die2("Error: a container with --net none has no address: ", argv[1]);
-        if (cfg.nlinks > 0)
-            die("Error: a container with --net none has no network for --link");
-    }
-    /* --net proxy: one port of the gateway, and no link or name server to
-     * reach besides; its names are the proxy's to look up (ROADMAP 8.6) */
-    if (cfg.net == NET_PROXY) {
-        if (cfg.nlinks > 0)
-            die("Error: a container with --net proxy reaches its proxy and nothing else: no --link");
-        if (ndns > 0)
-            die("Error: a container with --net proxy has its proxy look up names: no --dns");
-    }
     /* --net outside and proxy are lightbox's firewall rules: without them
      * each would be nat */
-    if (cfg.net == NET_OUTSIDE && !cfg_global.firewall)
+    if (cfg->net == NET_OUTSIDE && !cfg_global.firewall)
         die("Error: --net outside, the default, needs lightbox's firewall rules, and lightbox.conf has\n"
             "firewall = false; create the container with --net nat or --net none");
-    if (cfg.net == NET_PROXY && !cfg_global.firewall)
+    if (cfg->net == NET_PROXY && !cfg_global.firewall)
         die("Error: --net proxy needs lightbox's firewall rules, and lightbox.conf has firewall = false");
-    /* --ipv6 (ROADMAP N.3): with nat and outside, on a host that opted in */
-    if (cfg.ipv6) {
-        if (cfg.net == NET_NONE)
-            die("Error: a container with --net none has no network for --ipv6");
-        if (cfg.net == NET_PROXY)
-            die("Error: a container with --net proxy reaches its proxy over IPv4 and nothing else: no --ipv6");
+    /* --ipv6 (ROADMAP N.3): on a host that opted in */
+    if (cfg->ipv6) {
         const char *wrong = ipv6_unusable();
         if (wrong)
             die2("Error: --ipv6 cannot be given here: ", wrong);
@@ -1808,7 +1851,7 @@ static void cmd_create(int argc, char **argv) {
     char cdir[MAX_PATH], root[MAX_PATH];
     container_dir_path(cdir, name);
     container_root(root, name);
-    if (lc_file_exists(cdir).value) die2("Error: container already exists: ", name);
+    if (!create_checked && lc_file_exists(cdir).value) die2("Error: container already exists: ", name);
 
     /* The base must be a directory with something in it. A link to one is
      * followed. Checked before anything is created, so a refusal leaves
@@ -1846,19 +1889,25 @@ static void cmd_create(int argc, char **argv) {
     /* A link to a container of --net proxy would be a way out of it. The
      * firewall drops what the bridge would switch to or from one, whatever
      * links name it; one that is there already is refused here. */
-    for (int i = 0; i < cfg.nlinks; i++) {
+    for (int i = 0; i < cfg->nlinks; i++) {
         static container_config peer;
         char peer_dir[MAX_PATH];
-        container_dir_path(peer_dir, cfg.links[i]);
-        if (lc_file_exists(peer_dir).value && container_config_load(cfg.links[i], &peer) == NULL && peer.net == NET_PROXY)
+        container_dir_path(peer_dir, cfg->links[i]);
+        if (lc_file_exists(peer_dir).value && container_config_load(cfg->links[i], &peer) == NULL && peer.net == NET_PROXY)
             die2("Error: --link names a container of --net proxy, which reaches its proxy and nothing else: ",
-                 cfg.links[i]);
+                 cfg->links[i]);
     }
     char ip[IPV4_TEXT_MAX] = "";
-    if (cfg.net != NET_NONE)
-        choose_address(&net, address_given ? &asked : NULL, ip);
-    if (cfg.userns) {
-        const char *why = userns_allocate(&cfg.uid_start, &cfg.gid_start);
+    if (cfg->net != NET_NONE)
+        choose_address(&net, name, address_given ? &asked : NULL, ip);
+    if (create_checked) {
+        print_str(STDOUT, "This host can make the container '");
+        print_str(STDOUT, name);
+        print_str(STDOUT, "'\n");
+        return;
+    }
+    if (cfg->userns) {
+        const char *why = userns_allocate(&cfg->uid_start, &cfg->gid_start);
         if (why) {
             print_str(STDERR, "Error: no range of host ids for the container's user namespace: ");
             print_str(STDERR, why);
@@ -1915,7 +1964,7 @@ static void cmd_create(int argc, char **argv) {
         }
     }
     static char resolv[RESOLV_TEXT_MAX];
-    create_err = make_resolv(&cfg, dns, ndns, resolv);
+    create_err = make_resolv(cfg, given.dns, given.ndns, resolv);
     if (create_err)
         goto fail_create;
 
@@ -1925,8 +1974,8 @@ static void cmd_create(int argc, char **argv) {
      * snapshot is shared by every container of that base. Where an overlay
      * cannot be mounted, and with --copy, a copy of the base.
      */
-    bool overlay_here = !full_copy && overlay_mounts_here(name, cfg.userns ? &cfg : NULL);
-    if (!full_copy && cfg.userns && !overlay_here)
+    bool overlay_here = !full_copy && overlay_mounts_here(name, cfg->userns ? cfg : NULL);
+    if (!full_copy && cfg->userns && !overlay_here)
         goto fail_create;           /* said: nothing falls back to a copy */
     if (overlay_here && create_image) {
         /*
@@ -1940,24 +1989,24 @@ static void cmd_create(int argc, char **argv) {
         int own = create_image->lightbox && create_image->nlayers == 2 ? 1 : 0;
         int under = create_image->nlayers - own;
         bool took = false;
-        if (image_base(create_image, under, cfg.base, &took, &unpacked) != 0) {
+        if (image_base(create_image, under, cfg->base, &took, &unpacked) != 0) {
             create_err = "the image's base was not unpacked, and no snapshot of it is kept";
             goto fail_create;
         }
         if (took)
-            lc_bytes_copy(taken_base, cfg.base, sizeof(taken_base));
+            lc_bytes_copy(taken_base, cfg->base, sizeof(taken_base));
         /* its own files are its root's on the host, as the overlay has them */
         if (own && (lc_kernel_mkdirat(AT_FDCWD, root, 0755) < 0 ||
-                    (cfg.userns && lc_kernel_fchownat(AT_FDCWD, root, cfg.uid_start, cfg.gid_start, 0) < 0) ||
-                    image_unpack(create_image, under, own, root, TAR_INTO_UPPER, cfg.userns ? cfg.uid_start : 0,
-                                 cfg.userns ? cfg.gid_start : 0, &unpacked) != 0)) {
+                    (cfg->userns && lc_kernel_fchownat(AT_FDCWD, root, cfg->uid_start, cfg->gid_start, 0) < 0) ||
+                    image_unpack(create_image, under, own, root, TAR_INTO_UPPER, cfg->userns ? cfg->uid_start : 0,
+                                 cfg->userns ? cfg->gid_start : 0, &unpacked) != 0)) {
             create_err = "the container's own files were not unpacked";
             goto fail_create;
         }
-        int written = overlay_etc(name, &cfg, ip, resolv, former);
+        int written = overlay_etc(name, cfg, ip, resolv, former);
         if (written == OVERLAY_CANNOT_MOUNT) {
             /* a copy after all, as said: of the image, with no snapshot */
-            cfg.base[0] = '\0';
+            cfg->base[0] = '\0';
             unpacked = (image_unpacked){ 0 };
             if (taken_base[0])
                 base_discard(taken_base);
@@ -1969,20 +2018,20 @@ static void cmd_create(int argc, char **argv) {
     } else if (overlay_here) {
         bool took = false;
         if (base_id) {
-            lc_bytes_copy(cfg.base, base_id, BASE_ID_TEXT);
-        } else if (base_snapshot_for(cfg_global.rootfs, cfg.base, &took) != 0) {
+            lc_bytes_copy(cfg->base, base_id, BASE_ID_TEXT);
+        } else if (base_snapshot_for(cfg_global.rootfs, cfg->base, &took) != 0) {
             create_err = "failed to take a snapshot of the base";
             goto fail_create;
         }
-        int written = overlay_etc(name, &cfg, ip, resolv, NULL);
+        int written = overlay_etc(name, cfg, ip, resolv, NULL);
         if (written == OVERLAY_CANNOT_MOUNT) {
-            cfg.base[0] = '\0';
+            cfg->base[0] = '\0';
         } else if (written != 0) {
             create_err = "failed to write the container's files in /etc";
             goto fail_create;
         }
     }
-    if (!cfg.base[0]) {
+    if (!cfg->base[0]) {
         /* Copy what is in the base ("<base>/."), not the path itself: given a
          * link to the base, copying the path would make the container's rootfs
          * that link, and everything written to it would land in the base. A
@@ -1997,12 +2046,12 @@ static void cmd_create(int argc, char **argv) {
         /* a copy for a container with --userns is idmapped when it starts:
          * the filesystem has to have idmapped mounts, which is looked at
          * before anything is copied */
-        if (cfg.userns) {
+        if (cfg->userns) {
             lc_sysret pid = lc_kernel_fork();
             if (pid == 0)
                 lc_kernel_exit(lc_kernel_unshare(CLONE_NEWNS) == 0 &&
                                lc_kernel_mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) == 0 &&
-                               idmap_in_place(cdir, cfg.uid_start, cfg.gid_start, false) == 0 ? 0 : 1);
+                               idmap_in_place(cdir, cfg->uid_start, cfg->gid_start, false) == 0 ? 0 : 1);
             lc_wait_status status;
             if (pid < 0 || wait_child((int32_t)pid, &status) < 0 || lc_wait_status_exit_code(&status) != 0)
                 goto fail_create;   /* said */
@@ -2029,6 +2078,10 @@ static void cmd_create(int argc, char **argv) {
         create_err = write_etc_files(root, name, ip, resolv, former);
         if (create_err)
             goto fail_create;
+        /* what it is of, for fleet plan to compare: nothing holds the
+         * snapshot for a copy, and base rm takes it */
+        if (base_id)
+            lc_bytes_copy(cfg->copied, base_id, BASE_ID_TEXT);
     }
 
     /* store IP: none for --net none */
@@ -2048,12 +2101,12 @@ static void cmd_create(int argc, char **argv) {
     }
 
     /* write config, with the id the audit log knows the box by */
-    if (lc_random_hex(cfg.id, BOX_ID_LEN).error) {
+    if (lc_random_hex(cfg->id, BOX_ID_LEN).error) {
         create_err = "cannot draw an id for the container";
         goto fail_create;
     }
-    cfg.id[BOX_ID_LEN] = '\0';
-    create_err = container_config_save(name, &cfg);
+    cfg->id[BOX_ID_LEN] = '\0';
+    create_err = container_config_save(name, cfg);
     if (create_err)
         goto fail_create;
     /* the generation the image is, of its line, is the container's: an image
@@ -2064,7 +2117,7 @@ static void cmd_create(int argc, char **argv) {
     }
 
     /* a new upper directory, which lightbox's overlay alone ever wrote into */
-    if (cfg.base[0] && upper_whole_keep(name) != 0) {
+    if (cfg->base[0] && upper_whole_keep(name) != 0) {
         create_err = "failed to record that the container's own files are whole";
         goto fail_create;
     }
@@ -2085,7 +2138,7 @@ static void cmd_create(int argc, char **argv) {
         print_str(STDOUT, " (no network)\n");
     }
     if (create_image)
-        say_imported(create_image, &cfg, &unpacked, taken_base);
+        say_imported(create_image, cfg, &unpacked, taken_base);
     return;
 
 fail_create:
@@ -3386,6 +3439,9 @@ static bool term_is_plain(const char *term) {
 /* what main was given: exec passes it on when it executes itself again */
 static char **caller_argv;
 static char **caller_env;
+/* --config's path among them, wherever it stood before the command, or NULL:
+ * what a monitor starts its box again with */
+static char *caller_config;
 
 /* Does this process run from a file that cannot be written to? */
 static bool runs_sealed(void) {
@@ -4382,8 +4438,7 @@ static char restart_config_env[sizeof("LIGHTBOX_CONFIG=") + MAX_PATH];
  * from /, by the directory it leaves. One that cannot be is left as it was
  * given, and the restart then says it cannot read the settings. */
 static void monitor_settings_from_root(void) {
-    const char *given = caller_argv && caller_argv[0] && caller_argv[1] && streq(caller_argv[1], "--config")
-                        ? caller_argv[2] : NULL;
+    const char *given = caller_config;
     const char *from_env = env_get(caller_env, "LIGHTBOX_CONFIG");
     if ((!given || given[0] == '/') && (!from_env || !from_env[0] || from_env[0] == '/'))
         return;
@@ -4408,9 +4463,9 @@ static void monitor_settings_from_root(void) {
     int self = lc_kernel_get_process_id();
     int a = 0;
     argv[a++] = lightbox;
-    if (caller_argv && caller_argv[0] && caller_argv[1] && streq(caller_argv[1], "--config") && caller_argv[2]) {
+    if (caller_config) {
         argv[a++] = config_option;
-        argv[a++] = restart_config[0] ? restart_config : caller_argv[2];
+        argv[a++] = restart_config[0] ? restart_config : caller_config;
     }
     argv[a++] = start;
     argv[a++] = (char *)(uintptr_t)end->name;
@@ -7129,11 +7184,12 @@ static void import_replace(const image *img, const char *name, bool force) {
             require_rm_rf(dirs[i]);
     if (lc_kernel_renameat2(AT_FDCWD, root, AT_FDCWD, old, 0) < 0 || lc_kernel_renameat2(AT_FDCWD, fresh, AT_FDCWD, root, 0) < 0)
         replace_failed("failed to put the image's files in the place of the container's", name);
-    if (overlay && !streq(cfg.base, base)) {
+    if (overlay ? !streq(cfg.base, base) : cfg.copied[0] != '\0') {
         lc_bytes_copy(cfg.base, base, sizeof(cfg.base));
+        cfg.copied[0] = '\0';       /* a copy of this image, and of that snapshot no more */
         const char *wrong = container_config_save(name, &cfg);
         if (wrong)
-            replace_failed("failed to write which snapshot the container overlays", name);
+            replace_failed("failed to write which snapshot the container is of", name);
     }
     if (overlay ? overlay_etc(name, &cfg, ip, resolv, img->name) != 0
                 : write_etc_files(root, name, ip, resolv, img->name) != NULL)
@@ -7398,7 +7454,7 @@ static void request_term(struct exec_request *req) {
  * writes too. An exec whose start cannot be recorded does not run; one whose
  * end cannot be says so and exits as it would have.
  */
-static const char *exec_via = "exec";       /* "run" in the exec of a run */
+static const char *exec_via = "exec";       /* "run" in the exec of a run, "cp", "fleet" */
 static struct audit_end exec_audit;
 static int64_t exec_audit_started;
 
@@ -7420,7 +7476,8 @@ static void exec_audit_end(int status, bool timed_out) {
     exec_audit.timed_out = timed_out;
     int rc = audit_record_end(&exec_audit);
     if (rc < 0) {
-        audit_failed("Warning: the end of this exec is not in the audit log ", rc);
+        audit_failed(streq(exec_via, "fleet") ? "Warning: the end of this change is not in the audit log "
+                                              : "Warning: the end of this exec is not in the audit log ", rc);
         lc_print_char(STDERR, '\n');
     }
 }
@@ -7450,7 +7507,8 @@ static bool exec_audit_start(const char *name, const container_config *config, c
     int rc = audit_record_start(&a);
     if (rc < 0) {
         audit_failed("Error: cannot write to the audit log ", rc);
-        print_str(STDERR, ", and an exec that it does not record is not run\n");
+        print_str(STDERR, streq(exec_via, "fleet") ? ", and a change that it does not record is not made\n"
+                                                   : ", and an exec that it does not record is not run\n");
         return false;
     }
     exec_audit = (struct audit_end){ .box = name, .box_id = config->id, .exec_id = exec_id };
@@ -8197,11 +8255,40 @@ struct run_box {
     int32_t sfd;
 };
 
+bool run_box_name(const char *name) {
+    const size_t at = sizeof(RUN_NAME_PREFIX) - 1;
+    if (!lc_string_starts_with(name, lc_string_length(name), RUN_NAME_PREFIX, at))
+        return false;
+    size_t digits = 0;
+    while ((name[at + digits] >= '0' && name[at + digits] <= '9') || (name[at + digits] >= 'a' && name[at + digits] <= 'f'))
+        digits++;
+    return digits == 12 && !name[at + digits];
+}
+
 static bool in_list(const char *arg, const char *const *list, size_t n) {
     for (size_t i = 0; i < n; i++)
         if (streq(arg, list[i]))
             return true;
     return false;
+}
+
+const char *create_option_of(const char *name, bool *takes_value) {
+    const size_t nvalue = sizeof(create_value_options) / sizeof(create_value_options[0]);
+    const size_t nflag = sizeof(create_flag_options) / sizeof(create_flag_options[0]);
+    for (size_t i = 0; i < nvalue + nflag; i++) {
+        const char *option = i < nvalue ? create_value_options[i] : create_flag_options[i - nvalue];
+        if (option[1] != '-' || !streq(option + 2, name))
+            continue;
+        *takes_value = i < nvalue;
+        return option;
+    }
+    return NULL;
+}
+
+int container_name_servers(const char *name, char out[MAX_DNS][16]) {
+    char path[MAX_PATH];
+    container_resolv_path(path, name);
+    return name_servers_of(path, out);
 }
 
 /*
@@ -8692,10 +8779,14 @@ static const struct { const char *name; const char *text; const char *more; } co
         "                                digest it is named by first. The limits no option gives are the\n"
         "                                image's, where they are no more than lightbox.conf's; as root\n", NULL },
     { "base",
-        "  base ls                       List the snapshots of bases that containers overlay\n"
+        "  base ls [--json]              List the snapshots of bases that containers overlay\n"
         "  base add <dir>                Take a new snapshot of a base, for the containers made after it\n"
         "  base import <dir>             Unpack the image in <dir>, an OCI image layout as skopeo copies\n"
         "                                one from a registry, into a snapshot, for create --base; as root\n"
+        "  base import -                 The same of a tar archive of such a directory on standard input\n"
+        "         --digest sha256:<hex>  Refuse an image whose manifest has another digest\n"
+        "         --from <name>          The name it has in its registry, for base ls to show:\n"
+        "                                docker://<registry>/<name>@sha256:<digest>\n"
         "  base rm <id>...               Remove snapshots that no container uses\n", NULL },
     { "setup",
         "  setup                         Setup host networking\n"
@@ -8706,6 +8797,15 @@ static const struct { const char *name; const char *text; const char *more; } co
     { "boot",
         "  boot                          Start the containers of --restart always that ran and that no\n"
         "                                stop stopped, as a host's init system asks at boot\n", NULL },
+    { "fleet",
+        "  fleet plan <file>             Say what would make the hosts in <file> have the boxes it names,\n"
+        "                                each asked over ssh as you reach it, and change nothing\n"
+        "  fleet apply <file>            Say it and do it, a box at a time, up to the first failure\n"
+        "         --remake               Make a box again where the plan says so, without the files written\n"
+        "                                in it; nothing is changed on any host without this\n"
+        "         --prune                Remove the boxes of those hosts that <file> does not name\n"
+        "         --prune-images         Remove the images that fleet apply brought to those hosts and\n"
+        "                                that no box there is of any more\n", NULL },
 };
 #define COMMANDS (sizeof(command_help) / sizeof(command_help[0]))
 
@@ -8740,6 +8840,10 @@ static void print_usage(int32_t fd, const char *command) {
         "\n"
         "  --config <path>                              The lightbox.conf to read (default:\n"
         "                                               $LIGHTBOX_CONFIG, else " CONFIG_ETC_FILE ")\n"
+        "  --check                                      Before create: say whether this host can make\n"
+        "                                               the container, and make nothing\n"
+        "  --via fleet                                  What fleet apply runs a host's lightbox with:\n"
+        "                                               a change is then in the audit log\n"
         "  --help, help [<command>], <command> --help   This text, or a command's part of it\n"
         "  --version                                    The version of lightbox, and of lightc\n");
 }
@@ -8771,6 +8875,63 @@ static void print_usage(int32_t fd, const char *command) {
     lc_kernel_exit(0);
 }
 
+/* ─── --via fleet ───────────────────────────────────────────────────────── */
+
+bool fleet_asks(void) {
+    return streq(exec_via, "fleet");
+}
+
+/*
+ * A command that fleet apply runs on a host (ROADMAP H.2): what changes a
+ * box is in the host's audit log, a line before it is done and one with its
+ * status after, as an exec's is, with via "fleet" and the command's words. A
+ * change that cannot be recorded is not made. The command runs in a child,
+ * which this returns in, as it may end its process wherever it stands.
+ */
+static void via_fleet(char **args, int nargs) {
+    static const char *const asks[] = { "ls", "inspect" };
+    static const char *const bases[] = { "ls", "import", "rm" };
+    static const char *const changes[] = { "create", "start", "stop", "update", "rm" };
+    /* a base is of no box: its lines have null for one */
+    bool base = streq(args[0], "base") && nargs > 1 && in_list(args[1], bases, sizeof(bases) / sizeof(bases[0]));
+    if (in_list(args[0], asks, sizeof(asks) / sizeof(asks[0])) || create_checked || (base && streq(args[1], "ls")))
+        return;
+    if (!base && !in_list(args[0], changes, sizeof(changes) / sizeof(changes[0])))
+        die2("Error: --via fleet is for ls, inspect, create, start, stop, update, rm, base ls, base import and base rm, and not for ",
+             args[0]);
+    if (!base && (nargs < 2 || !name_is_valid(args[1]) || args[1][0] == '-'))
+        die2("Error: with --via fleet the name of the box comes right after ", args[0]);
+    /* one box a command, as a line of the log names one */
+    if (!base && !streq(args[0], "create") && !streq(args[0], "update") && nargs > 2 && args[2][0] != '-')
+        die2("Error: with --via fleet a command is for one box: ", args[2]);
+    if (base && streq(args[1], "rm") && nargs > 3)
+        die2("Error: with --via fleet a command is for one base: ", args[3]);
+    const char *name = base ? NULL : args[1];
+    static container_config config;
+    if (base || container_config_load(name, &config) != NULL)
+        config.id[0] = '\0';        /* not created yet, or not readable */
+
+    static char entry[MAX_PATH];
+    exec_entry_name(entry);
+    exec_via = "fleet";
+    struct exec_request req = { .argv = (const char *const *)(uintptr_t)args };
+    if (!exec_audit_start(name, &config, entry, &req, lc_time_monotonic_ms()))
+        lc_kernel_exit(failure_status);
+    lc_sysret pid = lc_kernel_fork();
+    if (pid < 0)
+        die("Error: cannot make a process for the change");
+    if (pid == 0) {
+        on_failure(NULL);
+        return;
+    }
+    lc_wait_status status;
+    int code = wait_child((int32_t)pid, &status) == 0 ? lc_wait_status_exit_code(&status) : failure_status;
+    if (!base && !config.id[0] && container_config_load(name, &config) != NULL)
+        config.id[0] = '\0';
+    exec_audit_end(code, false);
+    lc_kernel_exit(code);
+}
+
 /* ─── main ──────────────────────────────────────────────────────────────── */
 
 /*
@@ -8796,14 +8957,25 @@ int main(int argc, char **argv, char **envp) {
     caller_argv = argv;
     caller_env = envp;
 
-    /* lightbox [--config <path>] <command> [args] */
+    /* lightbox [--config <path>] [--via fleet] [--check] <command> [args] */
     const char *config = NULL;
+    bool via = false;
     int first = 1;
-    if (argc > 1 && streq(argv[1], "--config")) {
-        if (argc < 3 || !argv[2][0])
-            die("Error: --config needs the path of a lightbox.conf");
-        config = argv[2];
-        first = 3;
+    for (; first < argc; first++) {
+        if (!config && streq(argv[first], "--config")) {
+            if (first + 1 >= argc || !argv[first + 1][0])
+                die("Error: --config needs the path of a lightbox.conf");
+            config = caller_config = argv[++first];
+        } else if (!via && streq(argv[first], "--via")) {
+            if (first + 1 >= argc || !streq(argv[first + 1], "fleet"))
+                die("Error: --via says what runs the command, which is fleet");
+            via = true;
+            first++;
+        } else if (!create_checked && streq(argv[first], "--check")) {
+            create_checked = true;
+        } else {
+            break;
+        }
     }
     if (argc <= first) usage();
     char **args = argv + first;
@@ -8829,9 +9001,27 @@ int main(int argc, char **argv, char **envp) {
     if (nargs > 1 && asks_for_help(args[1]) && help_index(args[0]) >= 0)
         help(args[0]);
 
+    if (create_checked && !streq(args[0], "create"))
+        die2("Error: --check is for create, and not for ", args[0]);
+
+    /* boxes on other machines, each with a lightbox.conf of its own: the one
+     * of this machine, if there is one, says nothing about them */
+    if (streq(args[0], "fleet")) {
+        if (config)
+            die("Error: fleet reads no lightbox.conf, as each of its hosts has its own: no --config");
+        if (via)
+            die("Error: --via fleet is what fleet apply runs a host's lightbox with, and not for fleet itself");
+        cfg_global_init();
+        cmd_fleet(nargs - 1, args + 1, envp);
+        return 0;
+    }
+
     /* load configuration: built-in defaults → lightbox.conf → env vars */
     cfg_global_init();
     cfg_global_load(envp, config);
+
+    if (via)
+        via_fleet(args, nargs);
 
     const char *cmd = args[0];
     int sub_argc = nargs - 1;
