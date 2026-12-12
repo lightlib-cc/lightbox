@@ -60,7 +60,7 @@ The release has `SHA256SUMS` too, with the SHA-256 of each of its files. Check w
 sha256sum --check --ignore-missing SHA256SUMS
 ```
 
-GitHub also keeps a signed record of the run that built each file, and its command line checks a download against it: `gh attestation verify <file> --repo OzkrAC/lightbox`. The record names the repository as it was when the file was built, and lightbox moved to the organization lightlib-cc after 0.12.0: a file of a later release takes `--repo lightlib-cc/lightbox`.
+GitHub also keeps a signed record of the run that built each file, and its command line checks a download against it: `gh attestation verify <file> --repo lightlib-cc/lightbox`. The record names the repository as it was when the file was built: a file of 0.9.0 to 0.12.0, built before lightbox moved to the organization lightlib-cc, takes `--repo OzkrAC/lightbox`.
 
 On Debian and Ubuntu, `apt` installs the file, and `iptables` with it where neither that nor `nftables` is installed:
 

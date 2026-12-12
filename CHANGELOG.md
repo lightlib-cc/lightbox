@@ -4,7 +4,7 @@ What changed for someone who uses lightbox, newest first. `ROADMAP.md` has the r
 
 ## 0.13.0
 
-Not tagged yet: what is written of the next release so far.
+Boxes on other machines, over SSH. `lightbox fleet plan <file>` says what would make the hosts a file names have the boxes it names, and `lightbox fleet apply <file>` makes them so: over your own `ssh`, with `sudo -n lightbox` on each host, and with no daemon, no agent and nothing that listens on a host. A box can be of an image on your machine, which `apply` copies to each host that does not have it, or of a registry's, by its digest. Nothing is taken without being asked for: a box that only a new one can be is made again only with `--remake`, one that the file does not name is removed only with `--prune`, and an image that no box is of any more only with `--prune-images`. Each change is in the host's audit log, with the account that made it. The binary is 579,336 bytes on x86_64, where 0.12.0's was 516,912. One change may need you: `base rm` removes nothing while a container's configuration cannot be read.
 
 The repository is at [github.com/lightlib-cc/lightbox](https://github.com/lightlib-cc/lightbox) since 2026-12-06, and lightc's at `lightlib-cc/lightc`; the pages are at [lightlib-cc.github.io/lightbox](https://lightlib-cc.github.io/lightbox/). A clone made before has `git submodule sync` to run once. A file of 0.9.0 to 0.12.0 is checked with `gh attestation verify <file> --repo OzkrAC/lightbox`, as it was built there.
 
