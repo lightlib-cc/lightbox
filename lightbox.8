@@ -682,6 +682,10 @@ as the caller reaches it, and runs its own lightbox with
 .BR "sudo \-n" .
 It is run as the caller and not as root, and no password is asked for; a
 host whose key is not in the caller's known_hosts is refused.
+Under
+.BR sudo ,
+.B ssh
+is root's, with root's keys, and a host that is not reached says so.
 .TP
 .BI "fleet apply" " file \fR[\fB\-\-remake\fR] [\fB\-\-prune\fR] [\fB\-\-prune\-images\fR]"
 Say it and do it, host by host and a box at a time, up to the first failure.

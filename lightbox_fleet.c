@@ -582,6 +582,20 @@ static void print_said(const struct fleet_host *host, const struct answer *a) {
     }
 }
 
+/* Under sudo, ssh is root's, with root's keys and known_hosts and not those
+ * of whoever ran sudo, which a host is likely to refuse: a host that is not
+ * reached says so, once, for root alone, as sudo -u <user> is chosen. */
+static void say_sudo(void) {
+    static bool said;
+    const char *user = env_get(fleet_env, "SUDO_USER");
+    if (said || lc_kernel_geteuid() != 0 || !user || !user[0] || streq(user, "root"))
+        return;
+    said = true;
+    print_str(STDERR, "  Under sudo, ssh ran as root, with root's keys and known_hosts and not those of ");
+    print_safe(STDERR, user, lc_string_length(user));
+    print_str(STDERR, ": run lightbox fleet without sudo, as it needs no root on this machine\n");
+}
+
 /*
  * One command on a host. ssh asks nothing and takes nothing on trust,
  * whatever ssh_config says: no password or passphrase is asked for, a host
@@ -710,6 +724,7 @@ static bool host_ask(const struct fleet_host *host, const char *command, const i
     if (a->status == 255) {
         (void)LC_PRINT_LINE(STDERR, "Error: ", host->name, " was not reached over ssh, as ", host->target, ":");
         print_said(host, a);
+        say_sudo();
         return false;
     }
     return true;

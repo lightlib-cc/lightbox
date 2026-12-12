@@ -342,6 +342,15 @@ No key that `ssh` offers is one the account takes. A key with a passphrase has t
 
 :::member
 ```text
+Error: web2 was not reached over ssh, as deploy@web2.lan:
+  web2: deploy@web2.lan: Permission denied (publickey).
+  Under sudo, ssh ran as root, with root's keys and known_hosts and not those of alice: run lightbox fleet without sudo, as it needs no root on this machine
+```
+`fleet` was run with `sudo`, as the other commands are. `ssh` then runs as root, with root's `~/.ssh`, and a host that does not know root's key refuses it, or one that root's `known_hosts` does not have is refused. Run `fleet` as yourself: it gets root on each host by the account's `sudo -n` there. The line is said once, with the first host that is not reached, and only when `fleet` runs as root under the `sudo` of another user.
+:::
+
+:::member
+```text
 Error: web1: lightbox ls there failed:
 ```
 The host answered, and lightbox did not run there. What the host said is on the lines below it. `sudo: a password is required` is an account without its [line of sudoers](#account), or one whose line names another path than the lightbox that is run. Where lightbox is not found, name it with [`lightbox = <path>`](#file-host).

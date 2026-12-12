@@ -4237,6 +4237,47 @@ t_fleet_answers() {
     return $bad
 }
 
+# Under sudo, ssh is root's, with root's keys and known_hosts: a host that is
+# not reached says so, once however many are not, with whoever ran sudo, and
+# nothing of that name that a terminal would obey (ROADMAP H.5). Not for a
+# root that sudo did not start, nor root's own sudo, nor sudo -u <user>, nor
+# where every host was reached. Root here is a user namespace's.
+t_fleet_sudo() {
+    unshare -r true 2>/dev/null || { echo "user namespaces are not available to this user"; return 77; }
+    local bad=0 esc hint h
+    esc=$(printf '\033')
+    hint="  Under sudo, ssh ran as root, with root's keys and known_hosts and not those of alice: run lightbox fleet without sudo, as it needs no root on this machine"
+    fleet_hosts down1 down2 up
+    for h in down1 down2; do
+        echo 255 > "$F/$h/status"; echo "alice@$h: Permission denied (publickey)." > "$F/$h/says"
+    done
+    echo '[]' > "$F/up/ls"; echo '[]' > "$F/up/bases"
+    printf '[host down1]\n[host down2]\n' > "$F/file"
+    as_root() { # env's words: what sudo leaves
+        HOME="$W/nobody" PATH="$F/bin:$PATH" unshare -r -- env -u LIGHTBOX_CONFIG -u SUDO_USER "$@" "$LB" fleet plan "$F/file"
+    }
+    if as_root SUDO_USER=alice > "$F/out" 2> "$F/err"; then echo "a fleet of hosts not reached ended with 0"; bad=1; fi
+    grep -qx '  down2: alice@down2: Permission denied (publickey).' "$F/err" || { cat "$F/err"; echo "what ssh said is not there"; bad=1; }
+    [ "$(grep -cxF -- "$hint" "$F/err")" = 1 ] || { cat "$F/err"; echo "sudo is not said once for two hosts"; bad=1; }
+    [ "$(sed -n 3p "$F/err")" = "$hint" ] || { cat "$F/err"; echo "sudo is not said with the first host"; bad=1; }
+    as_root "SUDO_USER=al${esc}[31mice" > "$F/out" 2> "$F/err"
+    grep -qF "not those of al?[31mice:" "$F/err" || { cat "$F/err"; echo "sudo's user with an escape is not said"; bad=1; }
+    ! grep -q "$esc" "$F/err" || { echo "an escape of SUDO_USER went to the terminal"; bad=1; }
+    for h in '' SUDO_USER=root SUDO_USER=; do
+        # shellcheck disable=SC2086     # no word at all for the first
+        as_root $h > "$F/out" 2> "$F/err"
+        ! grep -q 'Under sudo' "$F/err" || { cat "$F/err"; echo "sudo is said with ${h:-no SUDO_USER}"; bad=1; }
+    done
+    if [ "$(id -u)" -ne 0 ]; then
+        HOME="$W/nobody" PATH="$F/bin:$PATH" env -u LIGHTBOX_CONFIG SUDO_USER=alice "$LB" fleet plan "$F/file" > "$F/out" 2> "$F/err"
+        ! grep -q 'Under sudo' "$F/err" || { cat "$F/err"; echo "sudo is said for a user that is not root"; bad=1; }
+    fi
+    printf '[host up]\n' > "$F/file"
+    as_root SUDO_USER=alice > "$F/out" 2> "$F/err" || { cat "$F/out" "$F/err"; echo "a host that was reached under sudo is not planned"; bad=1; }
+    ! grep -q 'Under sudo' "$F/err" || { cat "$F/err"; echo "sudo is said where every host was reached"; bad=1; }
+    return $bad
+}
+
 # inspect says the base a box's snapshot was taken of, and the name servers it
 # was made to ask: what fleet plan holds a box's rootfs and dns to.
 t_fleet_base_and_dns() {
@@ -4972,6 +5013,7 @@ check 'fleet --prune-images removes the images fleet apply brought that no box i
 check 'what a host says of its bases is believed only as far as base ls says it' t_fleet_bases_answers
 check 'what is no fleet is refused before a host is asked, with its line' t_fleet_refusals
 check "a host's answer is not trusted, and one that fails does not stop the others" t_fleet_answers
+check 'a host not reached under sudo says that ssh was root'"'"'s, once and with whoever ran sudo' t_fleet_sudo
 check 'inspect says the base and the name servers of a box, which fleet plan compares' t_fleet_base_and_dns
 check 'fleet apply does what the plan says, in an order that takes no box down early, and it is in the audit log' t_fleet_apply
 check 'fleet apply stops at the first failure and says what is left, and a box that cannot be made again stays' t_fleet_apply_stops
