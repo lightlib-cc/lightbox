@@ -484,6 +484,8 @@ Commands:
                                 root; it refuses --privileged, --link, --net nat, --seccomp deny,
                                 -p, --ipv6 and --copy
          --workspace <dir>      The directory at /workspace, where every exec runs
+         --env <KEY=VALUE>      A variable for its hook and every exec, whose own --env wins
+                                (repeatable, up to 32; run's --env is its command's)
   start  <name>... [-t <seconds>]  Start stopped containers, one after the other
          -t <seconds>            How long to wait for /init.sh (default: 30, 0: do not wait)
   stop   <name>... [-t <seconds>]  Stop running containers, one after the other

@@ -283,6 +283,16 @@ where every
 .B exec
 then runs.
 .TP
+.BR \-\-env ", " \-e " \fIKEY\fB=\fIVALUE\fR"
+A variable of the box's own, for its init hook and every
+.BR exec ,
+whose own
+.B \-\-env
+replaces it.
+Repeatable, up to 32.
+.B inspect
+names it and never shows its value; every program in the box can read it.
+.TP
 .B \-\-read\-only
 A root filesystem that cannot be written to.
 .TP
@@ -429,7 +439,9 @@ Who the command runs as.
 The default is root.
 .TP
 .BR \-\-env ", " \-e " \fIKEY\fB=\fIVALUE\fR"
-Set a variable in the command's environment.
+Set a variable in the command's environment, in the place of the box's own of
+.B create \-\-env
+that it names.
 Repeatable.
 .TP
 .BR \-\-workdir ", " \-w " \fIdir\fR"

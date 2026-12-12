@@ -177,7 +177,8 @@ A file has at most 64 hosts, 512 boxes and 64 images, and 256 KB.
 
 - **What it is made of** is one of `image`, `rootfs` and `base`, the last two as `create` has them. Without any, it is the host's own default base.
 - **Paths are the host's,** in `rootfs`, `vol` and every other option. `image` alone is a path here.
-- **`vol`, `device`, `link`, `dns` and `publish` can be there several times,** a line for each. Any other key twice is an error.
+- **`vol`, `device`, `link`, `dns`, `publish` and `env` can be there several times,** a line for each. Any other key twice is an error.
+- **`env = KEY=VALUE`** is a variable of the box's own, since 0.14 ([Its variables](commands.html#create-env)). The host says each by its name and the SHA-256 of `KEY=VALUE`, never by its value, and the plan says one that differs by its name alone: `env ~HTTPS_PROXY` for another value, `+` and `-` for one that is new and one that goes. A value is a word that a shell reads as it is: no quote, backslash, `!` or character that is not ASCII.
 - **`restart` is `always`** unless the file says otherwise, so that a box that ends by itself is started again. For the host's boot to start it too, [enable `lightbox boot`](guide.html#boot) there.
 - **One name is one box on a host.** Two sections may have the same name where they have no host in common, as for a box whose settings differ from host to host.
 

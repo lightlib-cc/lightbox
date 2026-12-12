@@ -256,7 +256,8 @@ static void host_setting(struct fleet_host *host, const char *key, const char *v
 
 /* Several of these go in one section, one a line */
 static bool key_repeats(const char *key) {
-    return streq(key, "vol") || streq(key, "device") || streq(key, "link") || streq(key, "dns") || streq(key, "publish");
+    return streq(key, "vol") || streq(key, "device") || streq(key, "link") || streq(key, "dns") || streq(key, "publish") ||
+           streq(key, "env");
 }
 
 /* What the file gives a box for a key, or NULL */
@@ -942,6 +943,22 @@ static const char *box_read(json_value v, struct box_there *b) {
             c->ndns++;
         }
     }
+    /* since 0.14: each variable of its create --env by its name and the
+     * SHA-256 of its KEY=VALUE, kept here as KEY=<hex> (ROADMAP N.6) */
+    if (json_at(v, "/env", &list) == 1) {
+        if (json_kind_of(list) != JSON_ARRAY) return "env";
+        for (bool more = json_first(list, &item); more; more = json_next(&item)) {
+            char key[BOX_ENV_MAX], hex[LC_SHA256_HEX + 2];
+            if (member_text(item.value, "/key", key, sizeof(key)) != 1 ||
+                member_text(item.value, "/sha256", hex, sizeof(hex)) != 1 ||
+                !lc_sha256_hex_valid(hex, lc_string_length(hex))) return "env";
+            bool cut = false;
+            size_t at = str_append(text, 0, key, sizeof(text), &cut);
+            at = str_append(text, at, "=", sizeof(text), &cut);
+            (void)str_append(text, at, hex, sizeof(text), &cut);
+            if (cut || config_add_env(c, text)) return "env";
+        }
+    }
     return NULL;
 }
 
@@ -995,6 +1012,61 @@ static void size_differs(struct difference *d, const char *what, const char *had
  * and "-" for the other way round. ordered: the same items in another order
  * are another list, as volumes are mounted in theirs. */
 typedef void (*item_text)(char *out, size_t max, const container_config *c, int i);
+
+/* The length of a variable's name, up to its = */
+static size_t env_key_length(const char *text) {
+    size_t key = 0;
+    while (text[key] && text[key] != '=') key++;
+    return key;
+}
+
+/*
+ * The variables of create --env (ROADMAP N.6): the host says each as KEY=<the
+ * SHA-256 of KEY=VALUE in hex>, and never its value, so the file's are held
+ * to it by that. A variable is "+" where the file has it and the box has not,
+ * "-" the other way round, and "~" where its value is another; by its name
+ * alone, in any order, as their order means nothing.
+ */
+static void env_differs(struct difference *d, const container_config *had, const container_config *wanted) {
+    bool said = false;
+    for (int side = 0; side < 2; side++) {
+        const container_config *these = side ? had : wanted, *those = side ? wanted : had;
+        for (int i = 0; i < these->nenv; i++) {
+            const char *a = these->env[i];
+            size_t key = env_key_length(a);
+            int j = 0;
+            for (; j < those->nenv; j++) {
+                if (env_key_length(those->env[j]) == key && lc_bytes_compare(those->env[j], a, key) == 0)
+                    break;
+            }
+            char sign = j < those->nenv ? '~' : side ? '-' : '+';
+            if (sign == '~') {
+                if (side)
+                    continue;       /* said from the file's side */
+                lc_sha256_context context;
+                uint8_t digest[LC_SHA256_BYTES];
+                char hex[LC_SHA256_HEX + 1];
+                lc_sha256_start(&context);
+                lc_sha256_add(&context, a, lc_string_length(a));
+                lc_sha256_finish(&context, digest);
+                lc_sha256_hex(digest, hex);
+                if (streq(those->env[j] + key + 1, hex))
+                    continue;
+            }
+            d->remake = true;
+            if (d->at)
+                why_add(d, said ? ", " : "; ");
+            if (!said)
+                why_add(d, "env ");
+            said = true;
+            char name[BOX_ENV_MAX + 1];
+            name[0] = sign;
+            lc_bytes_copy(name + 1, a, key);
+            name[key + 1] = '\0';
+            why_add(d, name);
+        }
+    }
+}
 
 static void list_differs(struct difference *d, const char *what, const container_config *had, int nhad,
                          const container_config *wanted, int nwanted, item_text text_of, bool ordered) {
@@ -1149,6 +1221,7 @@ static void box_compare(const struct box_there *there, create_request *wanted, s
         lc_bytes_copy(asked.dns, wanted->dns, sizeof(asked.dns));
         list_differs(d, "dns", h, h->ndns, &asked, asked.ndns, dns_text, true);
     }
+    env_differs(d, h, w);
     if (d->cut)
         (void)str_append(d->why, d->at, "...", sizeof(d->why), &(bool){ false });
 }

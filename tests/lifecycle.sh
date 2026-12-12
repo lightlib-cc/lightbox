@@ -4600,6 +4600,30 @@ t_overlay_root() {
 # create made it, and its volume as the container left it. A container
 # marked as half made, as a reset cut short leaves it, is not started, and
 # reset makes it whole. A copy of its base is refused, and runs on.
+# create --env (ROADMAP N.6): the hook and every exec have the box's own
+# variables, which replace lightbox's own, as HOME here; exec's --env replaces
+# them in turn; and a reset keeps them, as they are the box's and not of its
+# files.
+t_box_env() {
+    local said
+    box benv --env A=box --env 'B=two words' --env HOME=/srv || return 1
+    hook benv <<'EOF'
+env > /hook.env
+EOF
+    start benv || return 1
+    said=$(sh_in benv 'cat /hook.env')
+    printf '%s\n' "$said" | grep -qx 'A=box' && printf '%s\n' "$said" | grep -qx 'B=two words' &&
+        printf '%s\n' "$said" | grep -qx 'HOME=/srv' || { echo "the hook had: $said"; return 1; }
+    said=$(sh_in benv env)
+    printf '%s\n' "$said" | grep -qx 'A=box' && printf '%s\n' "$said" | grep -qx 'B=two words' &&
+        [ "$(printf '%s\n' "$said" | grep '^HOME=')" = HOME=/srv ] || { echo "exec had: $said"; return 1; }
+    said=$(lb exec benv --env A=command -- env </dev/null | grep '^A=')
+    [ "$said" = A=command ] || { echo "--env did not replace it: $said"; return 1; }
+    lb stop benv >/dev/null && lb reset benv >/dev/null && start benv || return 1
+    sh_in benv env | grep -qx 'A=box' || { echo "a reset took it"; return 1; }
+    lb stop benv >/dev/null && nothing_left benv
+}
+
 t_reset() {
     local said etc own owner
     OVERLAY=1
@@ -6299,6 +6323,7 @@ if [ "$MODE" = inside ]; then
     check 'a container overlays a snapshot of its base, and keeps its own files apart' t_overlay_root
     check '--copy makes a container a copy of its base'                   t_copy_root
     check "reset makes a container's root its base's again, and keeps its volume" t_reset
+    check "a box's create --env is its hook's and every exec's, under exec's own, and a reset keeps it" t_box_env
     check 'base ls, base rm and base add manage the snapshots'            t_base_commands
     check 'export writes a container that ran as an image: its snapshot, and its own files and marks' t_export
     check 'import makes a container of an image that shows what the exported one showed' t_import

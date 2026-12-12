@@ -1357,7 +1357,7 @@ static const char *make_resolv(container_config *cfg, char dns[MAX_DNS][16], int
 static const char *const create_value_options[] = {
     "--mem", "--swap", "--pids", "--cpu", "--io-max", "--vol", "--rootfs", "--base", "--seccomp", "--net",
     "--oom-score", "--ttl", "--link", "--dns", "--profile", "--workspace", "--device", "-p", "--publish",
-    "--restart", "--log-size",
+    "--restart", "--log-size", "--env", "-e",
 };
 static const char *const create_flag_options[] = { "--userns", "--read-only", "--copy", "--privileged", "--gpu", "--ipv6" };
 
@@ -1708,6 +1708,18 @@ void create_request_take(create_request *r, int argc, char **argv, int *i) {
         if (!usable_name_server(value) || !str_copy(r->dns[r->ndns], value, sizeof(r->dns[0])))
             die2("Error: --dns takes an IPv4 address that a container can reach: ", value);
         r->ndns++;
+    } else if (streq(opt, "--env") || streq(opt, "-e")) {
+        const char *value = option_value(argc, argv, i);
+        const char *wrong = config_add_env(cfg, value);
+        if (wrong) {
+            /* its name alone: a value is often a password */
+            static char key[BOX_ENV_MAX];
+            size_t len = 0;
+            while (value[len] && value[len] != '=' && len + 1 < sizeof(key)) len++;
+            lc_bytes_copy(key, value, len);
+            key[len] = '\0';
+            die_about("Error: --env: ", wrong, key);
+        }
     } else if (streq(opt, "--link")) {
         const char *value = option_value(argc, argv, i);
         if (cfg->nlinks >= MAX_LINKS) die("Error: too many links");
@@ -2490,6 +2502,8 @@ static bool nvidia_given(bool gpu) {
  * it. Its environment is PATH, HOME and TERM, and where the proxy of a
  * container of --net proxy is.
  */
+static bool same_variable(const char *a, const char *b);
+
 static int32_t start_hook(const char *script, const container_config *config, uint32_t gateway) {
     lc_sysret pid = lc_kernel_fork();
     if (pid < 0) {
@@ -2503,13 +2517,29 @@ static int32_t start_hook(const char *script, const container_config *config, ui
         const char *a[] = { "/bin/sh", script, NULL };
         static char proxy[PROXY_ENV_COUNT][PROXY_VAR_MAX];
         bool nvidia = nvidia_given(config && config->gpu);
-        const char *e[4 + PROXY_ENV_COUNT + 1] = { nvidia ? NVIDIA_PATH_ENV : BOX_PATH_ENV, "HOME=/root", "TERM=xterm" };
-        int n = 3;
+        const char *own[4 + PROXY_ENV_COUNT] = { nvidia ? NVIDIA_PATH_ENV : BOX_PATH_ENV, "HOME=/root", "TERM=xterm" };
+        int nown = 3;
         if (nvidia)
-            e[n++] = NVIDIA_LIB_ENV;
+            own[nown++] = NVIDIA_LIB_ENV;
         int nproxy = proxy_environment(config, gateway, proxy);
         for (int i = 0; i < nproxy; i++)
-            e[n++] = proxy[i];
+            own[nown++] = proxy[i];
+        /* lightbox's, but for what the box's create --env replaces, and
+         * then the box's (ROADMAP N.6) */
+        const char *e[4 + PROXY_ENV_COUNT + MAX_BOX_ENV + 1];
+        int n = 0;
+        int nbox = config ? config->nenv : 0;
+        for (int i = 0; i < nown; i++) {
+            bool replaced = false;
+            for (int j = 0; j < nbox; j++) {
+                if (same_variable(own[i], config->env[j]))
+                    replaced = true;
+            }
+            if (!replaced)
+                e[n++] = own[i];
+        }
+        for (int i = 0; i < nbox; i++)
+            e[n++] = config->env[i];
         e[n] = NULL;
         lc_sysret failed = exec_program("/bin/sh", a, e);
         say_with_number("Error: cannot execute /bin/sh for the init hook (errno ", (int)-failed, ")\n");
@@ -2899,6 +2929,8 @@ struct exec_request {
     const char  *term;                  /* the caller's TERM, or NULL */
     const char  *proxy[PROXY_ENV_COUNT];    /* --net proxy: where its proxy is */
     int          nproxy;
+    const char  *box_env[MAX_BOX_ENV];      /* create's --env: the box's own, which --env replaces */
+    int          nbox_env;
     bool         gpu;                       /* --gpu: NVIDIA's libraries named where the start gave them */
     const char *const *argv;            /* the command, NULL at its end */
 };
@@ -3319,16 +3351,31 @@ static bool same_variable(const char *a, const char *b) {
     for (int i = 0; i < req->nproxy; i++)
         base[nbase++] = req->proxy[i];
 
-    const char *envp[6 + PROXY_ENV_COUNT + MAX_EXEC_ENV + 1];
+    /* lightbox's own, then the box's of create --env, then this exec's
+     * --env: a later one of a variable replaces an earlier (ROADMAP N.6) */
+    const char *envp[6 + PROXY_ENV_COUNT + MAX_BOX_ENV + MAX_EXEC_ENV + 1];
     int n = 0;
     for (int i = 0; i < nbase; i++) {
         bool replaced = false;
+        for (int j = 0; j < req->nbox_env; j++) {
+            if (same_variable(base[i], req->box_env[j]))
+                replaced = true;
+        }
         for (int j = 0; j < req->nenv; j++) {
             if (same_variable(base[i], req->env[j]))
                 replaced = true;
         }
         if (!replaced)
             envp[n++] = base[i];
+    }
+    for (int i = 0; i < req->nbox_env; i++) {
+        bool replaced = false;
+        for (int j = 0; j < req->nenv; j++) {
+            if (same_variable(req->box_env[i], req->env[j]))
+                replaced = true;
+        }
+        if (!replaced)
+            envp[n++] = req->box_env[i];
     }
     for (int i = 0; i < req->nenv; i++) {
         bool replaced = false;
@@ -7560,6 +7607,9 @@ static void cmd_exec(int argc, char **argv) {
         for (int i = 0; i < req.nproxy; i++)
             req.proxy[i] = proxy[i];
     }
+    for (int i = 0; i < config.nenv; i++)
+        req.box_env[i] = config.env[i];
+    req.nbox_env = config.nenv;
 
     /* The terminal's modes as they are now. The worker makes the terminal
      * raw while a command has a terminal of its own, and puts the modes back;
@@ -8702,7 +8752,9 @@ static const struct { const char *name; const char *text; const char *more; } co
         "                                given, with the limits and lifetime of the agent_* settings. As\n"
         "                                root; it refuses --privileged, --link, --net nat, --seccomp deny,\n"
         "                                -p, --ipv6 and --copy\n"
-        "         --workspace <dir>      The directory at /workspace, where every exec runs\n" },
+        "         --workspace <dir>      The directory at /workspace, where every exec runs\n"
+        "         --env <KEY=VALUE>      A variable for its hook and every exec, whose own --env wins\n"
+        "                                (repeatable, up to 32; run's --env is its command's)\n" },
     { "start",
         "  start  <name>... [-t <seconds>]  Start stopped containers, one after the other\n"
         "         -t <seconds>            How long to wait for /init.sh (default: 30, 0: do not wait)\n", NULL },
@@ -8914,7 +8966,30 @@ static void via_fleet(char **args, int nargs) {
     static char entry[MAX_PATH];
     exec_entry_name(entry);
     exec_via = "fleet";
-    struct exec_request req = { .argv = (const char *const *)(uintptr_t)args };
+    /* as exec's --env is: a variable of create's by its name alone, as its
+     * value is often a password, and the log is read by more than the box
+     * is (ROADMAP N.6) */
+    enum { LOGGED_MAX = 1024 };
+    if (nargs > LOGGED_MAX)
+        die("Error: with --via fleet a command has at most 1024 words");
+    static const char *logged[LOGGED_MAX + 1];
+    static char keys[MAX_BOX_ENV][BOX_ENV_MAX];
+    int nkeys = 0;
+    for (int i = 0; i < nargs; i++) {
+        logged[i] = args[i];
+        bool value = i > 0 && (streq(args[i - 1], "--env") || streq(args[i - 1], "-e"));
+        if (value && streq(args[0], "create") && nkeys == MAX_BOX_ENV) {
+            logged[i] = "";         /* one too many, which create refuses */
+        } else if (value && streq(args[0], "create")) {
+            size_t len = 0;
+            while (args[i][len] && args[i][len] != '=' && len + 1 < BOX_ENV_MAX) len++;
+            lc_bytes_copy(keys[nkeys], args[i], len);
+            keys[nkeys][len] = '\0';
+            logged[i] = keys[nkeys++];
+        }
+    }
+    logged[nargs] = NULL;
+    struct exec_request req = { .argv = logged };
     if (!exec_audit_start(name, &config, entry, &req, lc_time_monotonic_ms()))
         lc_kernel_exit(failure_status);
     lc_sysret pid = lc_kernel_fork();

@@ -26,7 +26,7 @@
 
 /* What --version says: the release, set when it is tagged, and "-dev" after
  * it on the way to the next one. */
-#define LIGHTBOX_VERSION "0.13.0"
+#define LIGHTBOX_VERSION "0.14.0-dev"
 
 #define MAX_PATH         512
 #define NAME_MAX_LEN     30
@@ -36,6 +36,8 @@
 #define MAX_DNS          3       /* as many as a resolver reads from resolv.conf */
 #define MAX_PORTS        16      /* -p of create (ROADMAP N.1) */
 #define PORT_TEXT_MAX    24      /* "255.255.255.255:65535:65535" and its NUL */
+#define MAX_BOX_ENV      32      /* --env of create (ROADMAP N.6) */
+#define BOX_ENV_MAX      1024    /* one KEY=VALUE of it, and its NUL */
 
 /* What a container may reach (ROADMAP 8.5, 8.6): today's network, the
  * internet and its name servers only, nothing at all, or one port of the
@@ -239,6 +241,8 @@ typedef struct {
     port_spec ports[MAX_PORTS];
     int  nlinks;
     char links[MAX_LINKS][NAME_MAX_LEN + 1];
+    int  nenv;                  /* --env of create: KEY=VALUE for the hook and every exec (ROADMAP N.6) */
+    char env[MAX_BOX_ENV][BOX_ENV_MAX];
 } container_config;
 
 #define CONTAINER_CONFIG_VERSION 1
@@ -295,6 +299,8 @@ void restart_policy_text(char out[RESTART_TEXT_MAX], int policy, int tries);
 [[nodiscard]] const char *parse_port_spec(const char *spec, port_spec *port);
 void port_spec_text(char out[PORT_TEXT_MAX], const port_spec *port);
 [[nodiscard]] const char *config_add_port(container_config *config, const port_spec *port);
+/* A KEY=VALUE of create's --env, held to what a .conf line can be (ROADMAP N.6). */
+[[nodiscard]] const char *config_add_env(container_config *config, const char *text);
 
 /* nobody's uid and gid, which a host tool and the relay of a box's ports run as */
 #define NOBODY_ID 65534u

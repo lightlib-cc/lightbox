@@ -133,6 +133,38 @@ t_create_stores_options() {
     lb inspect web | grep -x 'privileged: 0' && lb inspect web | grep -x 'readonly: 0'
 }
 
+# create --env (ROADMAP N.6): each KEY=VALUE is a line of the box's .conf, in
+# its order; inspect says their names and never a value, and in JSON the
+# SHA-256 of each. What is no variable a shell can have, does not fit a line,
+# is given twice or once too often is refused, by its name and never with its
+# value, and makes nothing.
+t_create_env() {
+    local bad=0 msg sum v i words=()
+    lb create e 10.0.0.2 --env A=1 -e 'B=two words' --env C=x=y || return 1
+    [ "$(grep '^env=' "$C/e/.conf")" = "$(printf 'env=A=1\nenv=B=two words\nenv=C=x=y')" ] ||
+        { cat "$C/e/.conf"; echo "not kept, or not in its order"; bad=1; }
+    [ "$(lb inspect e | grep '^env:')" = "$(printf 'env: A\nenv: B\nenv: C')" ] || { lb inspect e; echo "inspect does not say the names"; bad=1; }
+    ! lb inspect e | grep -q 'two words' || { echo "inspect says a value"; bad=1; }
+    sum=$(printf 'B=two words' | sha256sum | cut -d' ' -f1)
+    lb inspect e --json | python3 -I -c 'import json, sys
+c = json.load(sys.stdin)[0]
+assert [v["key"] for v in c["env"]] == ["A", "B", "C"] and c["env"][1]["sha256"] == sys.argv[1], c["env"]' "$sum" ||
+        { echo "inspect --json does not say each name with its SHA-256"; bad=1; }
+    lb create none 10.0.0.3 >/dev/null && lb inspect none | grep -qx 'env: -' || { echo "no variable is not said"; bad=1; }
+    for v in A =secret 1A=secret A-B=secret "A=se$(printf '\t')cret" "A=$(head -c 1030 /dev/zero | tr '\0' s)"; do
+        msg=$(lb create r 10.0.0.4 --env "$v" 2>&1) && { echo "taken: $v"; bad=1; }
+        case $msg in 'Error: --env: '*) ;; *) echo "${v%%=*}: $msg"; bad=1 ;; esac
+        ! printf '%s' "$msg" | grep -q 'secret\|sss' || { echo "a value is said: $msg"; bad=1; }
+    done
+    msg=$(lb create r 10.0.0.4 --env A=1 --env A=2 2>&1)
+    [ "$msg" = 'Error: --env: A: a variable is given twice' ] || { echo "twice: $msg"; bad=1; }
+    for i in $(seq 1 33); do words+=(--env "V$i=1"); done
+    msg=$(lb create r 10.0.0.4 "${words[@]}" 2>&1)
+    [ "$msg" = 'Error: --env: V33: the box already has the maximum of 32 variables' ] || { echo "33: $msg"; bad=1; }
+    [ ! -e "$C/r" ] || { echo "a refused --env made a box"; bad=1; }
+    return $bad
+}
+
 t_create_copies_base() {
     lb create web 10.0.0.2 || return 1
     [ -f "$C/web/rootfs/bin/placeholder" ] && [ -f "$C/web/rootfs/etc/passwd" ]
@@ -301,7 +333,9 @@ t_run_options() {
     root='Error: lightbox run must be run as root'
     while read -r opt kind; do
         count=$((count + 1))
-        if [ "$kind" = value ]; then
+        if [ "$opt" = --env ]; then
+            msg=$(lb run "$opt" A=x -- /bin/true 2>&1)      # exec's, in run
+        elif [ "$kind" = value ]; then
             msg=$(lb run "$opt" x -- /bin/true 2>&1)
         else
             msg=$(lb run "$opt" -- /bin/true 2>&1)
@@ -2725,6 +2759,7 @@ t_storage_is_private() {
 # ─── The list ───────────────────────────────────────────────────────────────
 
 check 'create stores the options it was given'              t_create_stores_options
+check "create --env keeps a box's variables, which inspect names and never shows" t_create_env
 check 'create copies the base rootfs'                       t_create_copies_base
 check 'create refuses a name that exists'                   t_create_refuses_existing_name
 check 'create refuses malformed names'                      t_create_refuses_bad_names
@@ -4076,6 +4111,7 @@ t_fleet_options() {
                 --dns) value=9.9.9.9 ;;
                 --publish) value=8080:80 ;;
                 --profile) value=agent ;;
+                --env) value=A=1 ;;
                 *) echo "$opt: the case has no value for it"; bad=1; continue ;;
             esac
         fi
@@ -4234,6 +4270,31 @@ t_fleet_answers() {
     # a create that was killed left its directory
     echo '[{"name":"a","ip":"-","status":"creating","pid":null}]' > "$F/down/ls"; : > "$F/down/inspect"
     plan > "$F/out" 2>&1 && planned down remake a 'its create never finished' || { cat "$F/out"; bad=1; }
+    return $bad
+}
+
+# A box's create --env in a fleet's file (ROADMAP N.6): the host says each by
+# its name and the SHA-256 of KEY=VALUE, and the plan holds the file's to it,
+# in any order, saying a name and never a value; and a change of --via fleet
+# puts create's --env in the host's audit log by its name alone.
+t_fleet_env() {
+    local bad=0
+    fleet_hosts up
+    on up create a --copy --restart always --env A=1 --env 'B=two words' >/dev/null || return 1
+    envs() { printf '[host up]\n[box a]\nhost = up\ncopy = true\n'; printf 'env = %s\n' "$@"; }
+    envs 'B=two words' A=1 > "$F/file"
+    plan > "$F/out" 2>&1; planned up start a 'it is stopped' || { cat "$F/out"; bad=1; }
+    envs A=1 'B=three words' C=3 > "$F/file"
+    plan > "$F/out" 2>&1; planned up remake a 'env ~B, +C' || { cat "$F/out"; bad=1; }
+    envs A=1 > "$F/file"
+    plan > "$F/out" 2>&1; planned up remake a 'env -B' || { cat "$F/out"; bad=1; }
+    ! grep -q 'words' "$F/out" || { echo "the plan says a value"; bad=1; }
+    printf '[host up]\n[box a]\nhost = up\ncopy = true\nenv = 1A=x\n' > "$F/file"
+    if plan > "$F/out" 2>&1; then echo "a variable create refuses was taken"; bad=1; fi
+    grep -q -- '--env' "$F/out" || { cat "$F/out"; echo "not refused as create refuses it"; bad=1; }
+    on up --via fleet create b --copy --env SECRET=hunter2 -e OTHER=x >/dev/null 2>&1 || { echo "--via fleet create"; bad=1; }
+    grep -q '"--env","SECRET","-e","OTHER"' "$F/up/data/audit.log" || { cat "$F/up/data/audit.log"; echo "not logged by its name"; bad=1; }
+    ! grep -q 'hunter2' "$F/up/data/audit.log" || { echo "a value is in the audit log"; bad=1; }
     return $bad
 }
 
@@ -5013,6 +5074,7 @@ check 'fleet --prune-images removes the images fleet apply brought that no box i
 check 'what a host says of its bases is believed only as far as base ls says it' t_fleet_bases_answers
 check 'what is no fleet is refused before a host is asked, with its line' t_fleet_refusals
 check "a host's answer is not trusted, and one that fails does not stop the others" t_fleet_answers
+check "a box's variables are held to the file by their hashes, and logged by their names" t_fleet_env
 check 'a host not reached under sudo says that ssh was root'"'"'s, once and with whoever ran sudo' t_fleet_sudo
 check 'inspect says the base and the name servers of a box, which fleet plan compares' t_fleet_base_and_dns
 check 'fleet apply does what the plan says, in an order that takes no box down early, and it is in the audit log' t_fleet_apply

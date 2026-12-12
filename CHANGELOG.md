@@ -2,9 +2,17 @@
 
 What changed for someone who uses lightbox, newest first. `ROADMAP.md` has the reasons and the finding each change closes.
 
+## 0.14.0
+
+Not tagged yet: what is written of the next release so far.
+
+### Added
+
+- **`create --env KEY=VALUE` gives a box variables of its own,** for its init hook and every `exec`, kept in its `.conf` and through a `reset`. They replace lightbox's own that they name, `HOME` or the proxy's `HTTPS_PROXY`, and an `exec`'s own `--env` replaces them; up to 32, each with its name up to 1023 bytes. A proxy's URL with a login is `--env HTTPS_PROXY=http://name:password@10.0.0.1:3128`, and needs no launcher in the box any more. `inspect` names each and never shows its value; `inspect --json` gives the SHA-256 of each `KEY=VALUE` in its place, by which `fleet plan` holds a fleet's `env =` to the host's, and the audit log has a `create --env` of `fleet apply` by its names alone. Every program in the box can read them. `run`'s `--env` is still the command's.
+
 ## 0.13.0
 
-Boxes on other machines, over SSH. `lightbox fleet plan <file>` says what would make the hosts a file names have the boxes it names, and `lightbox fleet apply <file>` makes them so: over your own `ssh`, with `sudo -n lightbox` on each host, and with no daemon, no agent and nothing that listens on a host. A box can be of an image on your machine, which `apply` copies to each host that does not have it, or of a registry's, by its digest. Nothing is taken without being asked for: a box that only a new one can be is made again only with `--remake`, one that the file does not name is removed only with `--prune`, and an image that no box is of any more only with `--prune-images`. Each change is in the host's audit log, with the account that made it. The binary is 579,336 bytes on x86_64, where 0.12.0's was 516,912. One change may need you: `base rm` removes nothing while a container's configuration cannot be read.
+Tagged `v0.13.0`, at `f9e4102`, the merge of pull request 12. Boxes on other machines, over SSH. `lightbox fleet plan <file>` says what would make the hosts a file names have the boxes it names, and `lightbox fleet apply <file>` makes them so: over your own `ssh`, with `sudo -n lightbox` on each host, and with no daemon, no agent and nothing that listens on a host. A box can be of an image on your machine, which `apply` copies to each host that does not have it, or of a registry's, by its digest. Nothing is taken without being asked for: a box that only a new one can be is made again only with `--remake`, one that the file does not name is removed only with `--prune`, and an image that no box is of any more only with `--prune-images`. Each change is in the host's audit log, with the account that made it. The binary is 579,336 bytes on x86_64, where 0.12.0's was 516,912. One change may need you: `base rm` removes nothing while a container's configuration cannot be read.
 
 The repository is at [github.com/lightlib-cc/lightbox](https://github.com/lightlib-cc/lightbox) since 2026-12-06, and lightc's at `lightlib-cc/lightc`; the pages are at [lightlib-cc.github.io/lightbox](https://lightlib-cc.github.io/lightbox/). A clone made before has `git submodule sync` to run once. A file of 0.9.0 to 0.12.0 is checked with `gh attestation verify <file> --repo OzkrAC/lightbox`, as it was built there.
 

@@ -25,6 +25,7 @@
  *                           riops or wiops, each at most once
  *   vol=/src:/dst[:ro]      once for each volume, in the order they are mounted
  *   link=name               once for each link
+ *   env=KEY=VALUE           once for each variable of create's --env, in its order
  */
 
 #include "lightbox.h"
@@ -570,6 +571,40 @@ const char *config_add_port(container_config *config, const port_spec *port) {
 }
 
 /*
+ * A variable of the box's own, as create's --env gives it (ROADMAP N.6): its
+ * hook and every exec have it. KEY is a name that a shell can export, a
+ * letter or an underscore and then letters, digits and underscores; VALUE has
+ * no control character, as it is a line of the .conf, and a NUL ends it in
+ * any case. A key is given once.
+ */
+const char *config_add_env(container_config *config, const char *text) {
+    size_t key = 0;
+    while (text[key] && text[key] != '=')
+        key++;
+    if (text[key] != '=' || key == 0)
+        return "--env takes KEY=VALUE";
+    bool name = (text[0] >= 'A' && text[0] <= 'Z') || (text[0] >= 'a' && text[0] <= 'z') || text[0] == '_';
+    for (size_t i = 1; i < key && name; i++)
+        name = (text[i] >= 'A' && text[i] <= 'Z') || (text[i] >= 'a' && text[i] <= 'z') ||
+               (text[i] >= '0' && text[i] <= '9') || text[i] == '_';
+    if (!name)
+        return "a variable's name is a letter or _, then letters, digits and _";
+    size_t len = lc_string_length(text);
+    if (lc_string_has_control(text, len))
+        return "a variable's value has no control character";
+    if (len >= BOX_ENV_MAX)
+        return "a variable is longer than " STRINGIFY(BOX_ENV_MAX) " bytes with its name";
+    for (int i = 0; i < config->nenv; i++) {
+        if (lc_bytes_compare(config->env[i], text, key + 1) == 0)
+            return "a variable is given twice";
+    }
+    if (config->nenv >= MAX_BOX_ENV)
+        return "the box already has the maximum of " STRINGIFY(MAX_BOX_ENV) " variables";
+    (void)str_copy(config->env[config->nenv++], text, BOX_ENV_MAX);
+    return NULL;
+}
+
+/*
  * The devices whose use is the host's (ROADMAP G.1, by the maintainer's word
  * of 2026-11-23), by their numbers (Documentation/admin-guide/devices.txt):
  * no container is given one, whatever its path.
@@ -919,6 +954,9 @@ static const char *config_line(container_config *config, char *line, unsigned *s
         return wrong ? wrong : config_add_port(config, &port);
     }
 
+    if (streq(key, "env"))
+        return config_add_env(config, value);
+
     if (streq(key, "link")) {
         if (config->nlinks >= MAX_LINKS)
             return "more than " STRINGIFY(MAX_LINKS) " links";
@@ -1131,8 +1169,13 @@ static bool same_config(const container_config *a, const container_config *b) {
         a->ndns != b->ndns || !streq(a->ttl, b->ttl) || a->ttl_ms != b->ttl_ms || !streq(a->id, b->id) ||
         a->restart != b->restart || a->restart_tries != b->restart_tries || !streq(a->log_size, b->log_size) ||
         a->profile != b->profile || !streq(a->workdir, b->workdir) || a->gpu != b->gpu ||
-        a->nvols != b->nvols || a->ndevs != b->ndevs || a->nports != b->nports || a->nlinks != b->nlinks)
+        a->nvols != b->nvols || a->ndevs != b->ndevs || a->nports != b->nports || a->nlinks != b->nlinks ||
+        a->nenv != b->nenv)
         return false;
+    for (int i = 0; i < a->nenv; i++) {
+        if (!streq(a->env[i], b->env[i]))
+            return false;
+    }
     for (int i = 0; i < a->ndns; i++) {
         if (!streq(a->dns[i], b->dns[i]))
             return false;
@@ -1248,6 +1291,8 @@ const char *container_config_save(const char *name, const container_config *conf
     }
     for (int i = 0; i < config->nlinks; i++)
         put_line(&out, "link", config->links[i]);
+    for (int i = 0; i < config->nenv; i++)
+        put_line(&out, "env", config->env[i]);
 
     /* never a file that lost part of itself */
     if (out.cut)

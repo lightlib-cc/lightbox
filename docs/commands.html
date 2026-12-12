@@ -124,6 +124,7 @@ A container with `--net none` has no address, and `create` says `created (no net
 | `--log-size <size>` | `log_size`, `16M` | How much of its log is kept, `console.log` and `console.log.1` together: `1M` or more, or `max` for all of it ([logs](#logs)) |
 | `--vol <src>:<dst>[:ro]` | | A directory or a file of the host's in the container. Repeatable, up to 16, one at a destination ([Storage](storage.html#volumes)) |
 | `--workspace <dir>` | none | A directory of the host's at `/workspace`, where every `exec` then runs ([Agent boxes](agents.html#workspace)) |
+| `--env <KEY=VALUE>`, `-e` | | A variable of the box's own, in the environment of its init hook and of every `exec`, since 0.14. Repeatable, up to 32, a name once, each with its name up to 1023 bytes; the name a letter or `_`, then letters, digits and `_`; no control character. `inspect` names it and never shows its value ([Its variables](#create-env)) |
 | `--device <host>[:<path>][:ro]` | | A character device of the host's, at its own path under `/dev` or at `<path>`, for reading alone with `:ro`. Repeatable, up to 16. Never a block device, nor one that gives the host away ([devices](#create-devices)) |
 | `--gpu` | off | The host's GPUs, for compute, found at each start, each given as `--device` gives one; and NVIDIA's libraries where its kernel module is loaded ([devices](#create-devices)) |
 | `--read-only` | off | A root filesystem that cannot be written to. `/tmp`, `/run` and, in such a container, `/var/tmp` are filesystems in memory, and they and the volumes still can |
@@ -167,6 +168,21 @@ An end at the end of its `--ttl` is its lifetime run out, and is never followed 
 The restart is a `start` of the container, under its lock and with every check a `start` makes, and what it says goes into the container's log. It is run from a sealed copy of the binary that started the container, which the monitor keeps: what runs as root later is what root ran then, whatever became of the installed file meanwhile. The copy is about 450 KB of memory for each container with a policy, as long as it runs, and an upgrade of lightbox reaches the container at its next `start` by hand, or at boot. Where the kernel refuses to execute a copy in memory (`vm.memfd_noexec = 2`), `start` warns that this start is not followed by a restart, and the container runs without.
 
 A `stop`, `rm`, `reset`, `start` or `restart` of a container that is `restarting` ends the wait. `run` refuses `--restart`, as its box goes when its command ends; `update` does not change it. [How it works](internals.html#monitor) follows the monitor.
+
+#### Its variables {#create-env}
+
+`--env KEY=VALUE` gives the box a variable of its own, since 0.14: its init hook has it, and so has every `exec`, as the box's and not the command's. It replaces a variable of lightbox's that it names, `HOME` or the proxy's `HTTPS_PROXY`, and an `exec`'s own `--env` replaces it in turn ([Its environment](#exec-environment)). `reset` keeps it, as it is the box's and not one of its files. Another value is another box: [`fleet`](fleet.html) makes it again.
+
+```sh
+lightbox create agent --profile agent --net proxy:3128 \
+  --env HTTPS_PROXY=http://agent1:secret@10.0.0.1:3128 --env HTTP_PROXY=http://agent1:secret@10.0.0.1:3128
+```
+
+- **The box has the value.** Every program in it can read it, so a password in it is the box's: what runs there can use it elsewhere too.
+- **The host keeps it** in the box's `.conf`, which root alone reads, and nowhere else. `inspect` names each variable and never shows its value, and its JSON gives the SHA-256 of each `KEY=VALUE` in its place. The audit log has `create --env` of `fleet apply` by its names alone, as it has `exec --env`.
+- **A word on the command line** shows in `ps` to every user of the host for as long as `create` runs.
+
+`run`'s `--env` is the command's, as `exec` takes it.
 
 #### Devices and GPUs {#create-devices}
 
@@ -481,9 +497,10 @@ The command is found as a shell finds it: a name without a slash is looked for i
 | `USER`, `LOGNAME` | The name of that user; neither is set for a uid that has no account |
 | `TERM` | The `TERM` that `exec` was run with, when it is a plain name of up to 64 letters, digits, `-`, `_`, `.` and `+`; `xterm` otherwise |
 | `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, and the same in lower case | In a container with `--net proxy:<port>`: where its proxy is ([Networking](networking.html#net-proxy)) |
+| Whatever the box's `create --env` set | As given, since 0.14 |
 | Whatever `--env` sets | As given |
 
-`--env` adds to these and replaces the ones it names. Nothing else of your environment goes into the container. The command's groups are the ones that the container's `/etc/group` lists for its user, and none for a uid that the container has no account for. In a container with `--userns`, `exec` joins the user namespace first, so the command's user is one of the container's range on the host.
+The box's own variables of `create --env` replace the ones above that they name, and `--env` replaces both. Nothing else of your environment goes into the container. The command's groups are the ones that the container's `/etc/group` lists for its user, and none for a uid that the container has no account for. In a container with `--userns`, `exec` joins the user namespace first, so the command's user is one of the container's range on the host.
 
 #### Its exit status {#exec-status}
 
@@ -503,7 +520,7 @@ Every `exec` is written to the [audit log](#audit-log), as it starts and as it e
 lightbox run [create options] [exec options] [--] [cmd [args...]]
 ```
 
-A box for one command: `run` creates a container under a name of its own, `run-` and 12 hex digits, starts it, runs the command in it as `exec` runs it, and removes it, whatever the command did. Every option of `create` and of `exec` goes before the command, `--timeout` among them. Without a command, `run` runs `/bin/sh`.
+A box for one command: `run` creates a container under a name of its own, `run-` and 12 hex digits, starts it, runs the command in it as `exec` runs it, and removes it, whatever the command did. Every option of `create` and of `exec` goes before the command, `--timeout` among them. `--env` is `exec`'s, the command's, and not the box's. Without a command, `run` runs `/bin/sh`.
 
 ```sh
 lightbox run --net none --timeout 10m -- /bin/sh -c 'make test'
@@ -651,6 +668,7 @@ link: -
 | `volume` | A line for each volume, as `<src>:<dst>[:ro]` |
 | `device` | A line for each device of `--device`, as `<host>:<path>[:ro]` |
 | `port` | A line for each port of `-p`, as `<address>:<host port>:<box port>` |
+| `env` | A line for each variable of `create --env`, by its name alone, since 0.14. `inspect --json` gives each as `{"key":…,"sha256":…}`, with the SHA-256 of its whole `KEY=VALUE` in hex, which `fleet plan` holds a fleet's file to |
 
 When a container's configuration cannot be used, `inspect` shows what it can and ends with an error that says what is wrong with it; `inspect --json` gives the error alone.
 
