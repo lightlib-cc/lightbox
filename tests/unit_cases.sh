@@ -354,33 +354,55 @@ t_sandbox_fails_closed() {
     [ $rc -ne 0 ] && case $out in *'the program ran'*) false ;; *'Error: failed to drop a capability'*) true ;; *) false ;; esac
 }
 
+# The masks of /proc and /sys (ROADMAP U.9). A file's cover is an empty
+# file of mode 0 on a read-only mount, which takes no write: /proc/keys is
+# written to, which has nothing to take a write either way, and never
+# sysrq-trigger. A directory's is empty. The place the cover was made in is
+# gone, and its tmpfs with it.
 t_paths_are_masked() {
     unshare -r --mount --pid --fork --mount-proc true 2>/dev/null ||
         { echo "user namespaces are not available to this user"; return 77; }
+    local dir rc
+    dir=$(mktemp -d) || return 1
     unshare -r --mount --pid --fork --mount-proc -- bash -c '
         is_mount() { awk -v m="$1" '"'"'$5 == m { found = 1 } END { exit !found }'"'"' /proc/self/mountinfo; }
         opts()     { awk -v m="$1" '"'"'$5 == m { o = $6 } END { print o }'"'"' /proc/self/mountinfo; }
-        said=$("$1" maskproc 2>&1) || { echo "mask_proc_paths ended the process: $said"; exit 1; }
+        closed()   { case ",$(opts "$1")," in *,ro,*nosuid,*nodev,*noexec,*) ;; *) return 1 ;; esac; }
+        said=$("$1" maskproc "$2" 2>&1) || { echo "mask_proc_paths ended the process: $said"; exit 1; }
         bad=0 seen=""
-        for p in /proc/acpi /proc/asound /proc/interrupts /proc/kcore /proc/keys /proc/latency_stats \
-                 /proc/sched_debug /proc/scsi /proc/sysrq-trigger /proc/timer_list /proc/timer_stats \
+        for p in /proc/acpi /proc/asound /proc/dynamic_debug /proc/interrupts /proc/kcore /proc/key-users \
+                 /proc/keys /proc/kpagecgroup /proc/kpagecount /proc/kpageflags /proc/latency_stats \
+                 /proc/pagetypeinfo /proc/sched_debug /proc/scsi /proc/slabinfo /proc/sysrq-trigger \
+                 /proc/timer_list /proc/timer_stats /proc/tty/driver /proc/vmallocinfo \
                  /sys/devices/virtual/powercap /sys/firmware; do
             [ -e "$p" ] || continue
-            seen="$seen ${p##*/}"
+            seen="$seen ${p#/*/}"
             is_mount "$p" || { echo "$p is not covered"; bad=1; continue; }
             if [ -d "$p" ]; then
                 [ -z "$(ls -A "$p")" ] || { echo "$p is not empty"; bad=1; }
             else
+                what=$(stat -c "%F %a %s" "$p")
+                [ "$what" = "regular empty file 0 0" ] || { echo "$p is covered by: $what"; bad=1; }
+                closed "$p" || { echo "$p is covered by a mount of: $(opts "$p")"; bad=1; }
                 [ -z "$(head -c 1 "$p" 2>/dev/null)" ] || { echo "$p can be read"; bad=1; }
             fi
         done
-        for p in /proc/bus /proc/fs /proc/irq /proc/sys; do
+        if [ -e /proc/keys ]; then
+            wrote=$( { printf x >> /proc/keys; } 2>&1 ) && { echo "a write to /proc/keys was taken"; bad=1; }
+            case $wrote in *"Read-only file system"*) ;; *) echo "a write to /proc/keys: $wrote"; bad=1 ;; esac
+        fi
+        for p in /proc/bus /proc/driver /proc/fs /proc/irq /proc/sys; do
             [ -d "$p" ] || continue
             seen="$seen ${p##*/}"
-            case ",$(opts "$p")," in *,ro,*) ;; *) echo "$p is not read-only: $(opts "$p")"; bad=1 ;; esac
+            closed "$p" || { echo "$p is not read-only, nosuid, nodev and noexec: $(opts "$p")"; bad=1; }
         done
+        [ ! -e "$2" ] || { echo "the place of the cover is still there"; bad=1; }
+        ! is_mount "$2" || { echo "the tmpfs of the cover is still mounted"; bad=1; }
         echo "covered here:$seen"
-        exit $bad' _ "$UNIT"
+        exit $bad' _ "$UNIT" "$dir/place"
+    rc=$?
+    rm -rf -- "$dir"
+    return $rc
 }
 
 # ─── netns_disable_ipv6 ─────────────────────────────────────────────────────

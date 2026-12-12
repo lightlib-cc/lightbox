@@ -3822,15 +3822,34 @@ done
 EOF
 }
 
+# The masks of a box (ROADMAP U.9): a file of /proc that shows or changes
+# the host reads as an empty file of mode 0, which takes no write, where it
+# was /dev/null; /proc/keys is the one written to, which has nothing to take
+# a write either way, and never sysrq-trigger. The kernel's dynamic debug and
+# the serial ports' counts are empty, /proc/driver is read-only, and the
+# place the cover was made in is not left in /dev.
 t_proc_is_masked() {
     up masked || return 1
     script_in masked <<'EOF'
-bad=0
-for f in kcore sysrq-trigger timer_list keys sched_debug; do
+bad=0 seen=""
+for f in kcore sysrq-trigger timer_list keys key-users sched_debug kpageflags slabinfo pagetypeinfo vmallocinfo; do
     [ -e "/proc/$f" ] || continue
-    [ -c "/proc/$f" ] || { echo "/proc/$f is not masked"; bad=1; }
+    seen="$seen $f"
+    what=$(ls -ln "/proc/$f" | awk '{ print $1, $5 }')
+    [ "$what" = "---------- 0" ] || { echo "/proc/$f is not covered by an empty file of mode 0: $what"; bad=1; }
 done
-for d in bus fs irq sys; do
+if [ -e /proc/keys ]; then
+    wrote=$( { printf x >> /proc/keys; } 2>&1 ) && { echo "a write to /proc/keys was taken"; bad=1; }
+    case $wrote in *"Read-only file system"*) ;; *) echo "a write to /proc/keys: $wrote"; bad=1 ;; esac
+fi
+for d in dynamic_debug tty/driver; do
+    [ -d "/proc/$d" ] || continue
+    seen="$seen $d"
+    [ -z "$(ls -A "/proc/$d")" ] || { echo "/proc/$d is not empty"; bad=1; }
+done
+[ ! -e /dev/.lightbox-cover ] || { echo "the place of the cover is left in /dev"; bad=1; }
+echo "covered here:$seen"
+for d in bus driver fs irq sys; do
     [ -d "/proc/$d" ] || continue
     awk -v m="/proc/$d" '$5 == m { found = 1; if ($6 !~ /(^|,)ro(,|$)/) open = 1 } END { exit !found || open }' /proc/self/mountinfo ||
         { echo "/proc/$d is not a read-only mount"; bad=1; }

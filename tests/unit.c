@@ -85,7 +85,7 @@
  *   unit loopback                             loopback_up
  *   unit caps                                 drop_capabilities, then this process's own sets
  *   unit sandbox <program> [args...]          apply_sandbox, then the program in its place
- *   unit maskproc                             mask_proc_paths
+ *   unit maskproc <place>                     mask_proc_paths
  *   unit noipv6  <pid>                        netns_ipv6, off
  *   unit ipv6on  <pid>                        netns_ipv6, on
  *   unit seconds <text>                       parse_seconds
@@ -2006,8 +2006,8 @@ int main(int argc, char **argv, char **envp) {
         exec_program(argv[2], (const char *const *)(argv + 2), TOOL_ENV);
         die2("unit: cannot execute ", argv[2]);
     }
-    if (argc == 2 && streq(argv[1], "maskproc")) {
-        mask_proc_paths();
+    if (argc == 3 && streq(argv[1], "maskproc")) {
+        mask_proc_paths(argv[2]);
         put_result(0);
         return 0;
     }
@@ -3219,7 +3219,7 @@ int main(int argc, char **argv, char **envp) {
     }
     die("usage: unit run|quiet <program> [args...] | unit capture <size> <program> [args...]\n"
         "       unit mount <source> <target> <fstype> <flags> <data> | unit mkdirs <path> | unit loopback\n"
-        "       unit caps | unit sandbox <program> [args...] | unit maskproc | unit noipv6 <pid>\n"
+        "       unit caps | unit sandbox <program> [args...] | unit maskproc <place> | unit noipv6 <pid>\n"
         "       unit seconds <text> | unit streams <file> | unit init <how> confined|open <seconds> <hook script | -> <log file | -> [<grace>]\n"
         "       unit stop <pid> <seconds> | unit pids <file> | unit userspec <text>\n"
         "       unit volspec <spec> | unit volumes <root> <spec>... [-- <probe>...]\n"

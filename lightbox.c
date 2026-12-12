@@ -847,9 +847,15 @@ static void apply_sandbox(bool allow_list) {
 
 /* ─── Security: /proc masking ───────────────────────────────────────────── */
 
+/* Where init makes the cover of a file: in the container's /dev, lightbox's
+ * own tmpfs, which no volume may be under, a directory that is not there
+ * before and is gone after. */
+#define MASK_PLACE "/dev/.lightbox-cover"
+
 /* Cover a path: a directory with an empty read-only tmpfs, anything else
- * with /dev/null. What this kernel does not have is left out. */
-static void mask_path(const char *path) {
+ * with a read-only bind of cover. What this kernel does not have is left
+ * out. */
+static void mask_path(const char *path, const char *cover) {
     lc_file_info stx;
     lc_sysret rc = -lc_file_stat_at(AT_FDCWD, path, 0, &stx).error;
     if (rc == -LC_ERR_NOENT)
@@ -857,36 +863,65 @@ static void mask_path(const char *path) {
     if (rc < 0)
         die2("Error: cannot examine a path that must be masked: ", path);
 
-    if (stx.type == LC_DT_DIR)
+    if (stx.type == LC_DT_DIR) {
         require_mount("tmpfs", path, "tmpfs", MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, "mode=555");
-    else
-        require_mount("/dev/null", path, NULL, MS_BIND, NULL);
+    } else {
+        require_mount(cover, path, NULL, MS_BIND, NULL);
+        require_mount(NULL, path, NULL, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL);
+    }
 }
 
 /*
  * Keep a non-privileged container away from the parts of /proc and /sys that
  * show or change the host: the paths Docker masks or makes read-only by
- * default, with sysrq-trigger masked where Docker makes it read-only. A mount
- * that fails ends the start; a container must not run with a path left open.
+ * default, with sysrq-trigger masked where Docker makes it read-only, and
+ * those that the host's uid 0, which is a container's root without --userns,
+ * reads or writes with no capability (ROADMAP U.9): the kernel's dynamic
+ * debug, the users of the keyrings, the pages of physical memory, the slab
+ * allocator, vmalloc's areas and the counts of the serial ports. /proc/driver
+ * is read-only. A mount that fails ends the start; a container must not run
+ * with a path left open.
+ *
+ * A file's cover is an empty file of mode 0 and root's, on a tmpfs of its own
+ * whose superblock is read-only, bound read-only: a write is refused, and
+ * what reads it reads nothing, where /dev/null, the cover before, took a
+ * write and said it was done, and showed crw-rw-rw-. place is a directory
+ * that is not there, in a directory that only init writes; the tmpfs is
+ * mounted there for the covers to be bound from, and taken away with it.
  */
-static void mask_proc_paths(void) {
+static void mask_proc_paths(const char *place) {
+    char cover[MAX_PATH];
+    path_join_or_die(cover, sizeof(cover), place, "cover");
+    if (lc_kernel_mkdirat(AT_FDCWD, place, 0700) < 0)
+        die2("Error: cannot make the place of the cover of /proc's masked files: ", place);
+    require_mount("tmpfs", place, "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "size=4k,nr_inodes=4,mode=700");
+    lc_sysret fd = lc_kernel_open_file(cover, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0);
+    if (fd < 0)
+        die2("Error: cannot make the cover of /proc's masked files: ", cover);
+    lc_kernel_close_file((int32_t)fd);
+    require_mount(NULL, place, NULL, MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL);
+
     static const char *const masked[] = {
-        "/proc/acpi", "/proc/asound", "/proc/interrupts", "/proc/kcore",
-        "/proc/keys", "/proc/latency_stats", "/proc/sched_debug", "/proc/scsi",
-        "/proc/sysrq-trigger", "/proc/timer_list", "/proc/timer_stats",
+        "/proc/acpi", "/proc/asound", "/proc/dynamic_debug", "/proc/interrupts", "/proc/kcore",
+        "/proc/key-users", "/proc/keys", "/proc/kpagecgroup", "/proc/kpagecount", "/proc/kpageflags",
+        "/proc/latency_stats", "/proc/pagetypeinfo", "/proc/sched_debug", "/proc/scsi", "/proc/slabinfo",
+        "/proc/sysrq-trigger", "/proc/timer_list", "/proc/timer_stats", "/proc/tty/driver", "/proc/vmallocinfo",
         "/sys/devices/virtual/powercap", "/sys/firmware",
     };
     for (size_t i = 0; i < sizeof(masked) / sizeof(masked[0]); i++)
-        mask_path(masked[i]);
+        mask_path(masked[i], cover);
+
+    if (lc_kernel_umount(place, MNT_DETACH) < 0 || lc_kernel_unlinkat(AT_FDCWD, place, AT_REMOVEDIR) < 0)
+        die2("Error: cannot take away the place of the cover of /proc's masked files: ", place);
 
     static const char *const read_only[] = {
-        "/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys",
+        "/proc/bus", "/proc/driver", "/proc/fs", "/proc/irq", "/proc/sys",
     };
     for (size_t i = 0; i < sizeof(read_only) / sizeof(read_only[0]); i++) {
         if (!lc_file_exists(read_only[i]).value)
             continue;
         require_mount(read_only[i], read_only[i], NULL, MS_BIND, NULL);
-        require_mount(NULL, read_only[i], NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL);
+        require_mount(NULL, read_only[i], NULL, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL);
     }
 }
 
@@ -5790,7 +5825,7 @@ static void build_container(const struct child_args *ca) {
 
     /* mask sensitive /proc paths (unless privileged) */
     if (!ca->privileged) {
-        mask_proc_paths();
+        mask_proc_paths(MASK_PLACE);
     }
 
     /* read-only rootfs */

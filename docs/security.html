@@ -199,24 +199,29 @@ Init and every command of `exec` set `no_new_privs` before the filter goes on, a
 
 ## /proc and /sys {#proc}
 
-A container has a `/proc` of its own PID namespace, which shows its processes and no other, mounted `nosuid`, `nodev` and `noexec`, and a `/sys` that is read-only. Parts of both show or change the host itself, whatever the namespace. In a container that is not privileged they are covered: the paths that Docker masks or makes read-only by default, with `sysrq-trigger` masked where Docker makes it read-only.
+A container has a `/proc` of its own PID namespace, which shows its processes and no other, mounted `nosuid`, `nodev` and `noexec`, and a `/sys` that is read-only. Parts of both show or change the host itself, whatever the namespace. In a container that is not privileged they are covered: the paths that Docker masks or makes read-only by default, with `sysrq-trigger` masked where Docker makes it read-only, and since 0.14 those that the host's uid 0 reads or writes with no capability, as a container's root is without `--userns`.
 
 {.ref}
 | Path | What it is | How it is covered |
 |---|---|---|
-| `/proc/kcore` | The memory of the kernel, as a core file | `/dev/null` is bound over it |
-| `/proc/keys` | The keys of the kernel's keyrings | `/dev/null` |
-| `/proc/interrupts` | Every interrupt of the host, by processor and device | `/dev/null` |
-| `/proc/timer_list`, `/proc/timer_stats` | The host's timers, and who set them | `/dev/null` |
-| `/proc/sched_debug` | The scheduler's view of every process of the host | `/dev/null` |
-| `/proc/latency_stats` | Where the host's processes wait | `/dev/null` |
-| `/proc/sysrq-trigger` | A file that, written to, makes the kernel reboot, crash or kill | `/dev/null` |
+| `/proc/kcore` | The memory of the kernel, as a core file | An empty file of mode 0 is bound over it, read-only |
+| `/proc/keys`, `/proc/key-users` | The keys of the kernel's keyrings, and how many each user of the host has | The empty file; `key-users` since 0.14 |
+| `/proc/interrupts` | Every interrupt of the host, by processor and device | The empty file |
+| `/proc/timer_list`, `/proc/timer_stats` | The host's timers, and who set them | The empty file |
+| `/proc/sched_debug` | The scheduler's view of every process of the host | The empty file |
+| `/proc/latency_stats` | Where the host's processes wait | The empty file |
+| `/proc/sysrq-trigger` | A file that, written to, makes the kernel reboot, crash or kill | The empty file |
+| `/proc/kpagecount`, `/proc/kpageflags`, `/proc/kpagecgroup` | Every page of the host's physical memory: how often it is mapped, its flags and its cgroup | The empty file, since 0.14 |
+| `/proc/slabinfo`, `/proc/vmallocinfo`, `/proc/pagetypeinfo` | The kernel's own memory: its slab caches, its areas of vmalloc with physical addresses, and the free pages of each zone, which are read with the zone locked | The empty file, since 0.14 |
 | `/proc/acpi`, `/proc/asound`, `/proc/scsi` | The host's power management, sound cards and disks | An empty read-only tmpfs is mounted over each |
+| `/proc/dynamic_debug` | The kernel's debug messages, which a write to its `control` turns on for the whole host | An empty read-only tmpfs, since 0.14 |
+| `/proc/tty/driver` | What each serial port of the host sent and took in | An empty read-only tmpfs, since 0.14 |
 | `/sys/firmware` | The firmware's tables: ACPI, DMI, EFI | An empty read-only tmpfs |
 | `/sys/devices/virtual/powercap` | Energy counters of the processor | An empty read-only tmpfs |
-| `/proc/bus`, `/proc/fs`, `/proc/irq`, `/proc/sys` | The kernel's settings, and its buses, filesystems and interrupts | Bound onto themselves read-only |
+| `/proc/bus`, `/proc/driver`, `/proc/fs`, `/proc/irq`, `/proc/sys` | The kernel's settings, and its buses, drivers, filesystems and interrupts | Bound onto themselves read-only, `nosuid`, `nodev` and `noexec`; `/proc/driver` since 0.14 |
 
-- **A file is covered with `/dev/null`** and reads as empty; a directory with a tmpfs of mode 555 that is read-only, `nosuid`, `nodev` and `noexec`, and shows nothing.
+- **A file is covered with an empty file of mode 0,** since 0.14: root's, on a tmpfs of its own whose superblock is read-only, and bound read-only, `nosuid`, `nodev` and `noexec`. `ls -l` shows `----------` and a size of 0, a write is refused with `Read-only file system`, root reads nothing, and another user is refused. The tmpfs is made in `/dev/.lightbox-cover`, which is gone before anything of the container runs. Before 0.14 the cover was `/dev/null`, which showed `crw-rw-rw-` and took a write as done, though nothing reached the file it covered. The cost: a program that reads one of these files as another user than root is refused, where it read nothing.
+- **A directory is covered with a tmpfs** of mode 555 that is read-only, `nosuid`, `nodev` and `noexec`, and shows nothing.
 - **A path that the host's kernel does not have is passed over.**
 - **A cover that cannot be made ends the start.** A container does not run with one of these paths left open.
 - **`/proc/sys` is read-only,** so nothing in a container changes a kernel setting, the ones of its own network namespace included.
