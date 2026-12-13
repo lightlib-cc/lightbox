@@ -461,7 +461,8 @@ Commands:
          --net <mode>           What it may reach: outside, the internet and its name servers
                                 only (the default); nat, the network as before 0.8; none,
                                 nothing; proxy:<port>, that port of the gateway, where a
-                                proxy listens, and nothing else
+                                proxy listens, and nothing else; proxy:<address>:<port>, of a
+                                proxy on another machine, reached as the host
          --ipv6                 IPv6 too, with --net outside or nat: an address of subnet6 of
                                 lightbox.conf, under the same rules; needs ipv6 = true there
          --oom-score <n>        OOM score adjustment (default: 500)
@@ -484,6 +485,11 @@ Commands:
                                 root; it refuses --privileged, --link, --net nat, --seccomp deny,
                                 -p, --ipv6 and --copy
          --workspace <dir>      The directory at /workspace, where every exec runs
+         --env <KEY=VALUE>      A variable for its hook and every exec, whose own --env wins
+                                (repeatable, up to 32; run's --env is its command's)
+         --proxy-login <file>   With --net proxy: a relay of its own puts the login of the file,
+                                <user>:<password>, on what it sends its proxy, and the box
+                                never has it; the file is its owner's alone, and read once
   start  <name>... [-t <seconds>]  Start stopped containers, one after the other
          -t <seconds>            How long to wait for /init.sh (default: 30, 0: do not wait)
   stop   <name>... [-t <seconds>]  Stop running containers, one after the other
@@ -560,6 +566,14 @@ Commands:
   fleet plan <file>             Say what would make the hosts in <file> have the boxes it names,
                                 each asked over ssh as you reach it, and change nothing
   fleet apply <file>            Say it and do it, a box at a time, up to the first failure
+  fleet ls <file> [--json]      List the boxes of each host in <file>: whether each runs, its
+                                address, what it is of, and what the file says of it
+  fleet exec <file> <box> [--host <name>] [exec options] [--] <cmd> [args...]
+                                Run the command in the box on each host <file> puts it on, one
+                                after the other, each line of its output after the host's name;
+                                no terminal, and its standard input empty
+  fleet logs <file> <box> [--host <name>] [--since <time>] [--timestamps] [-f]
+                                Print the box's log from each of those hosts; -f with --host
          --remake               Make a box again where the plan says so, without the files written
                                 in it; nothing is changed on any host without this
          --prune                Remove the boxes of those hosts that <file> does not name
@@ -751,6 +765,9 @@ vol = /srv/app:/data
 ```sh
 lightbox fleet plan fleet.conf        # what would change on each host; changes nothing
 lightbox fleet apply fleet.conf       # the same, and does it
+lightbox fleet ls fleet.conf          # each host's boxes, whether they run, and what the file says of each
+lightbox fleet exec fleet.conf app -- cat /etc/hostname   # in the box on each of its hosts, a line each with the host
+lightbox fleet logs fleet.conf app --host web1 -f         # its log, followed, from one host
 ```
 
 - **What a host needs:** lightbox 0.13.0 or later (0.12.0 for `plan` alone), and an account with a line of sudoers, `deploy ALL=(root) NOPASSWD: /usr/bin/lightbox`. That account is root on the host, as a container can have any directory of the host as a volume: give it a key of its own, and keep that as you would root's. `ssh` is run so that it asks nothing and refuses a host whose key is not in your `known_hosts`, so connect once by hand first.
@@ -772,7 +789,7 @@ The sandbox covers everything in a container: init, the `/init.sh` hook and all 
 | Capability dropping | The bounding, effective and permitted sets are reduced to 11 capabilities: Docker's default 14 without `NET_RAW`, `MKNOD` and `SETFCAP`. The inheritable and ambient sets are emptied |
 | Seccomp | One of two BPF filters, chosen with `create --seccomp` and shown by `inspect`. Both deny 60 syscalls on x86_64 (51 on aarch64), the x32 range, `clone` with namespace flags, and a mode with the setuid or setgid bit in `chmod`, `fchmod`, `fchmodat`, `fchmodat2`, `mknod`, `mknodat`, `creat`, and `open` and `openat` that make a file; `openat2`, whose mode they cannot read, answers ENOSYS so that callers use `openat`. Both refuse `setsockopt` of `IP_FREEBIND` and `IPV6_FREEBIND`, with which a socket would send from an address that is not the container's. Both keep `socket` to `AF_UNIX`, `AF_INET`, `AF_INET6` and `AF_NETLINK`, and `socketpair` to `AF_UNIX`; another family answers EAFNOSUPPORT, as one the kernel lacks would: `AF_PACKET`, `AF_ALG`, `AF_VSOCK`, which no network namespace confines, and the families of old and rare protocols. The allow-list, the default, allows 247 other syscalls on both architectures and 34 more on x86_64 alone, Docker's list fitted to what agents run: a shell, git, Python, Node.js, a C compiler and a package manager. It answers every syscall it does not name with ENOSYS, as an older kernel would, so a program falls back: among them `mount`, `pivot_root`, `sethostname` and `syslog`, which need a capability a container does not have, `modify_ldt`, and every call newer than Linux 6.8 or than the list. The deny-list allows every other syscall; a container created before 0.8 has it |
 | no_new_privs | Prevents SUID escalation |
-| /proc and /sys masking | The paths Docker masks by default are covered, files with `/dev/null` and directories with an empty read-only tmpfs. A mask that cannot be made fails the start |
+| /proc and /sys masking | The paths Docker masks by default are covered, and those that the host's uid 0 reads or writes with no capability: files with an empty file of mode 0 that takes no write, and directories with an empty read-only tmpfs. A mask that cannot be made fails the start |
 | /proc read-only | Remounts /proc/sys, /proc/bus, /proc/fs, /proc/irq read-only |
 | Root filesystem | Mounted `nodev`, and `nosuid` unless privileged. Devices come from the `/dev` that lightbox builds |
 | Devices | A cgroup device program, attached to a container's cgroup before init is in it, lets its processes open the devices of its `/dev` and no other: `null`, `zero`, `full`, `tty`, its devpts' `ptmx` and terminals, and `random` and `urandom` for reading only. A node of any other device does not open, wherever it is: in `/dev` the program refuses it with EPERM, and on the root and in a volume the mount's `nodev` refuses it first, with EACCES. No device can be made; a privileged container has no program. `start` fails when the kernel does not load it, and `doctor` says whether it does |

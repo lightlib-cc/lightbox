@@ -34,6 +34,14 @@ void container_log_path(char *buf, const char *name) {
     path_join_or_die(buf, MAX_PATH, base, "console.log");
 }
 
+/* The login of --proxy-login, in base64, which start reads for the box's
+ * relay and nothing else reads (ROADMAP N.8). */
+void container_login_path(char *buf, const char *name) {
+    char base[MAX_PATH];
+    container_dir_path(base, name);
+    path_join_or_die(buf, MAX_PATH, base, ".proxy-login");
+}
+
 /* What create wrote in the container's resolv.conf, for reset (ROADMAP 8.8). */
 void container_resolv_path(char *buf, const char *name) {
     char base[MAX_PATH];

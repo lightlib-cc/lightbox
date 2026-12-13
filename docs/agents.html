@@ -382,7 +382,7 @@ sudo lightbox reset agent
 
 ## The harness inside the box {#inside}
 
-A harness can also run in the box, as one long `exec`, and reach the model through a proxy on the host. The box is created with `--net proxy:<port>`: it reaches that TCP port of the gateway, the bridge's address, and nothing else, and its `resolv.conf` names no name server, so names are the proxy's to look up.
+A harness can also run in the box, as one long `exec`, and reach the model through a proxy on the host. The box is created with `--net proxy:<port>`: it reaches that TCP port of the gateway, the bridge's address, and nothing else, and its `resolv.conf` names no name server, so names are the proxy's to look up. A proxy on another machine, one for every host of a fleet, is `--net proxy:<address>:<port>` ([A proxy on another machine](networking.html#net-proxy-far)).
 
 lightbox ships no proxy. `contrib/proxy` in the source tree has a configuration for Squid 6 that listens on port 3128 of the gateway and lets through the names on its list and no other; add the model's API and the package registries the agent needs to the list. From a clone, on Debian or Ubuntu, with the default `subnet` and `gw`:
 
@@ -413,7 +413,7 @@ sudo lightbox exec agent --timeout 8h -- <harness>
 
 and ends with the box at the latest, when its lifetime is over.
 
-- **Credentials.** A key that the harness needs is in the box once the harness has it, and the box can send it to any name on the proxy's list. It stays out of the box only where something outside adds it to the requests, such as a proxy that ends their TLS connection itself, with a certificate authority the box trusts. The configuration in `contrib/proxy` does not do that. Use a key that is this box's alone, that can do no more than the task needs, and that you can revoke.
+- **Credentials.** A key that the harness needs is in the box once the harness has it, and the box can send it to any name on the proxy's list. It stays out of the box only where something outside adds it to the requests, such as a proxy that ends their TLS connection itself, with a certificate authority the box trusts. The configuration in `contrib/proxy` does not do that. The proxy's own login is the exception: [`--proxy-login`](networking.html#net-proxy-login) puts it on what the box sends the proxy, and the box never holds it. Use a key that is this box's alone, that can do no more than the task needs, and that you can revoke.
 - **The list is the boundary.** Whatever the box may send to a name on it, it may send there for its own ends. A code host or a package registry that takes uploads is a place to put files.
 - **The audit log has one line pair** for the whole session, the long `exec`. What the harness ran inside the box is the harness's to record, and what it fetched is in the proxy's log.
 - **A firewall's reload takes the rules** that keep the box to its proxy until `lightbox reload` puts them back: see [After a firewall's reload](troubleshooting.html#firewall-reload).
@@ -426,7 +426,7 @@ and ends with the box at the latest, when its lifetime is over.
 - [ ] The host's kernel is up to date, and code you do not trust at all runs in a virtual machine with lightbox inside it.
 - [ ] The box is made with `--profile agent`, and with `--net none` unless the task needs a network. If it does, `--net proxy:<port>` with a short list of names.
 - [ ] The workspace is a directory of an ordinary user's that holds what the task needs and nothing else: no credentials, no `.git` it does not need, nothing that is not backed up.
-- [ ] No credential is mounted in the box, passed with `--env` or written in an argument.
+- [ ] No credential is mounted in the box, passed with `--env` or written in an argument; a login at the proxy is `--proxy-login`'s.
 - [ ] Every `exec` has a `--timeout`, and the harness tells 124 and 125 from a command's own status.
 - [ ] The box is `reset` between tasks, or each command is a `run`.
 - [ ] The base has the tools the task needs, and no more.

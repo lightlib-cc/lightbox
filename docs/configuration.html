@@ -460,7 +460,8 @@ The keys, in the order the file has them:
 | `gpu` | With `--gpu`: `1`. The GPUs are found at each start and are not in the file, as the kernel may number them otherwise after a boot |
 | `ipv6` | With `--ipv6`: `1`. Its IPv6 address is not in the file: it is made of `subnet6` and its IPv4 address. A file with `ipv6=1` and `net=none` or `net=proxy:<port>` is refused, as `create` refuses `--ipv6` with them |
 | `seccomp` | For the allow-list: `allow`. Without the line the container has the deny-list: `create --seccomp deny` makes that, and every container from before 0.8 has it |
-| `net` | Unless it is `nat`: `outside`, `none` or `proxy:<port>`. Without the line the container has `nat`: `create --net nat` makes that, and every container from before 0.8 has it |
+| `net` | Unless it is `nat`: `outside`, `none`, `proxy:<port>` or `proxy:<address>:<port>`. Without the line the container has `nat`: `create --net nat` makes that, and every container from before 0.8 has it |
+| `proxy_login` | With `--proxy-login`: `1`. The login is not in the file but in `.proxy-login` beside it. A file with `proxy_login=1` and a `net` that is not `proxy` is refused |
 | `dns` | With `--net outside`: the name servers `create` gave the container, with commas between, which are the ones `--net outside` lets it ask |
 | `userns`, `uid_start`, `gid_start` | With `--userns`: `1`, and the uid and the gid of the host's that are 0 in the container, the first of a range of 65536 each |
 | `io` | With `--io-max`: the line `io.max` is given, `<major>:<minor>` and `rbps`, `wbps`, `riops` or `wiops` |

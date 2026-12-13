@@ -354,33 +354,55 @@ t_sandbox_fails_closed() {
     [ $rc -ne 0 ] && case $out in *'the program ran'*) false ;; *'Error: failed to drop a capability'*) true ;; *) false ;; esac
 }
 
+# The masks of /proc and /sys (ROADMAP U.9). A file's cover is an empty
+# file of mode 0 on a read-only mount, which takes no write: /proc/keys is
+# written to, which has nothing to take a write either way, and never
+# sysrq-trigger. A directory's is empty. The place the cover was made in is
+# gone, and its tmpfs with it.
 t_paths_are_masked() {
     unshare -r --mount --pid --fork --mount-proc true 2>/dev/null ||
         { echo "user namespaces are not available to this user"; return 77; }
+    local dir rc
+    dir=$(mktemp -d) || return 1
     unshare -r --mount --pid --fork --mount-proc -- bash -c '
         is_mount() { awk -v m="$1" '"'"'$5 == m { found = 1 } END { exit !found }'"'"' /proc/self/mountinfo; }
         opts()     { awk -v m="$1" '"'"'$5 == m { o = $6 } END { print o }'"'"' /proc/self/mountinfo; }
-        said=$("$1" maskproc 2>&1) || { echo "mask_proc_paths ended the process: $said"; exit 1; }
+        closed()   { case ",$(opts "$1")," in *,ro,*nosuid,*nodev,*noexec,*) ;; *) return 1 ;; esac; }
+        said=$("$1" maskproc "$2" 2>&1) || { echo "mask_proc_paths ended the process: $said"; exit 1; }
         bad=0 seen=""
-        for p in /proc/acpi /proc/asound /proc/interrupts /proc/kcore /proc/keys /proc/latency_stats \
-                 /proc/sched_debug /proc/scsi /proc/sysrq-trigger /proc/timer_list /proc/timer_stats \
+        for p in /proc/acpi /proc/asound /proc/dynamic_debug /proc/interrupts /proc/kcore /proc/key-users \
+                 /proc/keys /proc/kpagecgroup /proc/kpagecount /proc/kpageflags /proc/latency_stats \
+                 /proc/pagetypeinfo /proc/sched_debug /proc/scsi /proc/slabinfo /proc/sysrq-trigger \
+                 /proc/timer_list /proc/timer_stats /proc/tty/driver /proc/vmallocinfo \
                  /sys/devices/virtual/powercap /sys/firmware; do
             [ -e "$p" ] || continue
-            seen="$seen ${p##*/}"
+            seen="$seen ${p#/*/}"
             is_mount "$p" || { echo "$p is not covered"; bad=1; continue; }
             if [ -d "$p" ]; then
                 [ -z "$(ls -A "$p")" ] || { echo "$p is not empty"; bad=1; }
             else
+                what=$(stat -c "%F %a %s" "$p")
+                [ "$what" = "regular empty file 0 0" ] || { echo "$p is covered by: $what"; bad=1; }
+                closed "$p" || { echo "$p is covered by a mount of: $(opts "$p")"; bad=1; }
                 [ -z "$(head -c 1 "$p" 2>/dev/null)" ] || { echo "$p can be read"; bad=1; }
             fi
         done
-        for p in /proc/bus /proc/fs /proc/irq /proc/sys; do
+        if [ -e /proc/keys ]; then
+            wrote=$( { printf x >> /proc/keys; } 2>&1 ) && { echo "a write to /proc/keys was taken"; bad=1; }
+            case $wrote in *"Read-only file system"*) ;; *) echo "a write to /proc/keys: $wrote"; bad=1 ;; esac
+        fi
+        for p in /proc/bus /proc/driver /proc/fs /proc/irq /proc/sys; do
             [ -d "$p" ] || continue
             seen="$seen ${p##*/}"
-            case ",$(opts "$p")," in *,ro,*) ;; *) echo "$p is not read-only: $(opts "$p")"; bad=1 ;; esac
+            closed "$p" || { echo "$p is not read-only, nosuid, nodev and noexec: $(opts "$p")"; bad=1; }
         done
+        [ ! -e "$2" ] || { echo "the place of the cover is still there"; bad=1; }
+        ! is_mount "$2" || { echo "the tmpfs of the cover is still mounted"; bad=1; }
         echo "covered here:$seen"
-        exit $bad' _ "$UNIT"
+        exit $bad' _ "$UNIT" "$dir/place"
+    rc=$?
+    rm -rf -- "$dir"
+    return $rc
 }
 
 # ─── netns_disable_ipv6 ─────────────────────────────────────────────────────
@@ -3347,22 +3369,33 @@ t_config_seccomp_key() { in_config_dir config_seccomp_key; }
 # net= and dns= (ROADMAP 8.5): nat, outside or none, and without the line nat,
 # as a container from before 0.8 has; up to three name servers, each in the
 # form lightbox writes. Anything else is refused with its line, and so is a
-# second of either.
+# second of either. proxy:<address>:<port> (ROADMAP N.7) with an address as
+# parse_ipv4 takes it, and none where no machine's proxy is.
 config_net_keys() {
     head='version=1\nmem=64M\npids=32\ncpu=1\noom_score=0\n'
     # shellcheck disable=SC2059     # the head is a format of its own
     conf() { printf "$head$1" > "$D/web/.conf"; got=$(config); printf '%s\n' "$got"; }
-    for mode in nat outside none proxy:3128 proxy:1 proxy:65535; do
+    for mode in nat outside none proxy:3128 proxy:1 proxy:65535 proxy:192.168.1.10:3128 proxy:1.0.0.0:1 \
+                proxy:223.255.255.255:65535 proxy:100.64.0.1:8080 proxy:169.253.0.1:3128 proxy:126.255.255.255:80; do
         conf "net=$mode\\n"
         printf '%s\n' "$got" | grep -qx "net $mode" || return 1
     done
     conf ''
     printf '%s\n' "$got" | grep -qx 'net nat' && printf '%s\n' "$got" | grep -qx 'dns -' || return 1
     for wrong in Outside 'nat,' internet '' proxy proxy: proxy:0 proxy:65536 proxy:03128 proxy:+80 proxy:-80 \
-                 'proxy:80 ' proxy:8o proxy:99999999999999999999 Proxy:80 proxy=80; do
+                 'proxy:80 ' proxy:8o proxy:99999999999999999999 Proxy:80 proxy=80 proxy::3128 \
+                 proxy:1.2.3.4: proxy:1.2.3.4:0 proxy:1.2.3.4:3128:1 proxy:1.2.3:3128 proxy:01.2.3.4:3128 \
+                 proxy:1.2.3.256:3128 'proxy: 1.2.3.4:3128' proxy:1.2.3.4.5:3128 proxy:1.2.3.4:+80 \
+                 proxy:host.example:3128 proxy:255.255.255.255255:1; do
         conf "net=$wrong\\n"
-        [ "$got" = "refused: $D/web/.conf: line 6: net is not nat, outside, none or proxy:<port>" ] ||
-            { echo "net=$wrong"; return 1; }
+        [ "$got" = "refused: $D/web/.conf: line 6: net is not nat, outside, none, proxy:<port> or proxy:<address>:<port>" ] ||
+            { echo "net=$wrong: $got"; return 1; }
+    done
+    for wrong in 0.0.0.0 0.255.255.255 127.0.0.1 127.255.255.254 169.254.169.254 169.254.0.1 224.0.0.1 \
+                 239.255.255.250 240.0.0.1 255.255.255.255; do
+        conf "net=proxy:$wrong:3128\\n"
+        [ "$got" = "refused: $D/web/.conf: line 6: a proxy is at no address of 0.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16 or 224.0.0.0/3" ] ||
+            { echo "net=proxy:$wrong:3128: $got"; return 1; }
     done
     conf 'net=outside\nnet=nat\n'
     case $got in "refused: $D/web/.conf: line 7: "*) ;; *) return 1 ;; esac
@@ -5902,6 +5935,175 @@ a port where nothing listens: the connection is closed
 ended by SIGKILL, and by nothing before it" ]
 }
 check 'the relay of a box'"'"'s ports copies both ways under its filter, and passes each end on' t_relay
+
+# The head of what a box sends its proxy through the relay of its login
+# (ROADMAP N.8), and what the proxy is sent in its place: the relay's login
+# in the place of the box's, Connection: close on a request, and what is for
+# this hop alone left out; the body a request's Content-Length says, and none
+# on a CONNECT. Refused, with the status the box is answered with, is a head
+# whose lines or whose body would end where a proxy might see them end
+# elsewhere, one too long, and TRACE and TRACK, which a proxy may answer with
+# the login. "^" stands for a CR.
+t_proxy_head() {
+    local bad=0
+    head_is() { # what the box sends, as printf takes it; what proxyhead says
+        local got
+        got=$(printf "$1" | "$UNIT" proxyhead - | tr '\r' '^')
+        [ "$got" = "$2" ] || { printf '%s\n  says: %s\n  not:  %s\n' "$1" "$got" "$2"; bad=1; }
+    }
+    refused() { head_is "$1" "refused $2"; }
+    head_is 'GET http://a.test/x HTTP/1.1\r\nHost: a.test\r\nProxy-Authorization: Basic Ym94OmJveA==\r\nproxy-connection: keep-alive\r\nConnection: Upgrade, X-A\r\nKeep-Alive: 5\r\nTE: trailers\r\nUpgrade: h2c\r\nX-A: 1\r\nAccept: */*\r\n\r\n' "request 207 body 0
+GET http://a.test/x HTTP/1.1^
+Host: a.test^
+X-A: 1^
+Accept: */*^
+Proxy-Authorization: Basic dXNlcjpwYXNz^
+Connection: close^
+^"
+    head_is 'POST http://a.test/ HTTP/1.0\r\nContent-Length:  5 \r\n\r\nhello, and more' "request 53 body 5
+POST http://a.test/ HTTP/1.0^
+Content-Length:  5 ^
+Proxy-Authorization: Basic dXNlcjpwYXNz^
+Connection: close^
+^"
+    head_is 'PUT http://a.test/ HTTP/1.1\r\nX-Name: caf\303\251\tok\r\nContent-Length: 007\r\n\r\n' "request 70 body 7
+PUT http://a.test/ HTTP/1.1^
+X-Name: café	ok^
+Content-Length: 007^
+Proxy-Authorization: Basic dXNlcjpwYXNz^
+Connection: close^
+^"
+    head_is 'CONNECT a.test:443 HTTP/1.1\r\nHost: a.test:443\r\n\r\nbytes of TLS' "tunnel 49
+CONNECT a.test:443 HTTP/1.1^
+Host: a.test:443^
+Proxy-Authorization: Basic dXNlcjpwYXNz^
+^"
+    head_is 'connect a.test:443 HTTP/1.1\r\n\r\n' "tunnel 31
+connect a.test:443 HTTP/1.1^
+Proxy-Authorization: Basic dXNlcjpwYXNz^
+^"
+    head_is 'GET http://a.test/ HTTP/1.1\r\nHost: a' more
+    head_is 'GET http://a.test/ HTTP/1.1\r' more
+    refused 'GET http://a/ HTTP/1.1\nHost: a\n\n' '400: a line ends with an LF that has no CR before it'
+    refused 'GET http://a/ HTTP/1.1\r\nHost: a\n\r\n' '400: a line ends with an LF that has no CR before it'
+    refused 'GET http://a/ HTTP/1.1\r\nHost: a\rX: b\r\n\r\n' '400: a CR has no LF after it'
+    refused 'GET http://a/ HTTP/1.1\r\nHost: a\r\n folded\r\n\r\n' "400: a header's line is folded onto the one before it"
+    refused 'GET http://a/ HTTP/1.1\r\n\tHost: a\r\n\r\n' "400: a header's line is folded onto the one before it"
+    refused 'POST http://a/ HTTP/1.1\r\nContent-Length : 5\r\n\r\n' "400: a header's name is not a token, or has a space before its colon"
+    refused 'POST http://a/ HTTP/1.1\r\nTransfer-Encoding\t: chunked\r\n\r\n' "400: a header's name is not a token, or has a space before its colon"
+    refused 'GET http://a/ HTTP/1.1\r\nNo colon here\r\n\r\n' "400: a header's line is not <name>: <value>"
+    refused 'GET http://a/ HTTP/1.1\r\n: value\r\n\r\n' "400: a header's line is not <name>: <value>"
+    refused 'GET http://a/ HTTP/1.1\r\nX: a\001b\r\n\r\n' "400: a header's value has a control character"
+    refused 'GET http://a/ HTTP/1.1\r\nX: a\177\r\n\r\n' "400: a header's value has a control character"
+    refused 'GET http://a/ HTTP/1.1\r\nX: a\000b\r\n\r\n' "400: a header's value has a control character"
+    refused 'POST http://a/ HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n' '501: Transfer-Encoding is not relayed: a body goes with Content-Length'
+    refused 'POST http://a/ HTTP/1.1\r\nContent-Length: 1\r\ntransfer-encoding: identity\r\n\r\n' '501: Transfer-Encoding is not relayed: a body goes with Content-Length'
+    refused 'POST http://a/ HTTP/1.1\r\nContent-Length: 1\r\ncontent-length: 1\r\n\r\n' '400: Content-Length is given twice'
+    refused 'POST http://a/ HTTP/1.1\r\nContent-Length: 1, 1\r\n\r\n' '400: Content-Length is not a number'
+    refused 'POST http://a/ HTTP/1.1\r\nContent-Length: -1\r\n\r\n' '400: Content-Length is not a number'
+    refused 'POST http://a/ HTTP/1.1\r\nContent-Length: +1\r\n\r\n' '400: Content-Length is not a number'
+    refused 'POST http://a/ HTTP/1.1\r\nContent-Length: 0x10\r\n\r\n' '400: Content-Length is not a number'
+    refused 'POST http://a/ HTTP/1.1\r\nContent-Length:\r\n\r\n' '400: Content-Length is not a number'
+    refused 'POST http://a/ HTTP/1.1\r\nContent-Length: 1234567890123456789\r\n\r\n' '400: Content-Length is not a number'
+    refused 'CONNECT a:443 HTTP/1.1\r\nContent-Length: 0\r\n\r\n' '400: a CONNECT has no body'
+    refused 'TRACE http://a/ HTTP/1.1\r\n\r\n' '405: TRACE and TRACK are not relayed: a proxy may answer with the login'
+    refused 'trace http://a/ HTTP/1.1\r\n\r\n' '405: TRACE and TRACK are not relayed: a proxy may answer with the login'
+    refused 'TRACK http://a/ HTTP/1.1\r\n\r\n' '405: TRACE and TRACK are not relayed: a proxy may answer with the login'
+    local line='400: the request line is not <method> <target> HTTP/1.1, or HTTP/1.0'
+    refused 'GET http://a/ HTTP/2.0\r\n\r\n' "$line"
+    refused 'GET http://a/ http/1.1\r\n\r\n' "$line"
+    refused 'GET http://a/\r\n\r\n' "$line"
+    refused 'GET  http://a/ HTTP/1.1\r\n\r\n' "$line"
+    refused 'GET http://a/ HTTP/1.1 \r\n\r\n' "$line"
+    refused 'GET http://a/b c HTTP/1.1\r\n\r\n' "$line"
+    refused 'G(T http://a/ HTTP/1.1\r\n\r\n' "$line"
+    refused 'GET http://a/\001 HTTP/1.1\r\n\r\n' "$line"
+    refused '\r\nGET http://a/ HTTP/1.1\r\n\r\n' "$line"
+    refused 'ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFG http://a/ HTTP/1.1\r\n\r\n' "$line"
+    # a head of 8192 bytes, and one of 8193, of which the relay has read
+    # 8192 with no end
+    local long
+    long=$(printf '%*s' 8161 '' | tr ' ' a)
+    head_is "GET http://a/ HTTP/1.1\r\nX: $long\r\n\r\n" "$(printf 'request 8192 body 0\nGET http://a/ HTTP/1.1^\nX: %s^\nProxy-Authorization: Basic dXNlcjpwYXNz^\nConnection: close^\n^' "$long")"
+    refused "GET http://a/ HTTP/1.1\r\nX: ${long}a\r\n\r\n" '431: the head is longer than 8192 bytes'
+    return $bad
+}
+check "what the relay of a box's login sends its proxy, and what it refuses" t_proxy_head
+
+# The file of --proxy-login (ROADMAP N.8): <user>:<password> on a line, with
+# its end of line or without, in base64 as Basic sends it; a password may
+# have a colon and a space. Refused: a file others may read or write, one
+# that is not a file, an empty one, one with no user, more than one line, a
+# control character, and more than 256 bytes. No refusal says what it holds.
+t_proxy_login() {
+    local dir bad=0 got
+    dir=$(mktemp -d "${TMPDIR:-/tmp}/lightbox-unit.XXXXXX") || return 1
+    login_is() { # what the file holds, as printf takes it; its mode; what proxylogin says
+        printf "$1" > "$dir/login"
+        chmod "$2" "$dir/login"
+        got=$("$UNIT" proxylogin "$dir/login")
+        [ "$got" = "$3" ] || { printf '%s (%s)\n  says: %s\n  not:  %s\n' "$1" "$2" "$got" "$3"; bad=1; }
+        case $got in *secret*|*alice*) echo "a refusal says what the file holds: $got"; bad=1 ;; esac
+    }
+    login_is 'alice:secret\n' 600 'login YWxpY2U6c2VjcmV0'
+    login_is 'alice:secret' 400 'login YWxpY2U6c2VjcmV0'
+    login_is 'alice:secret\r\n' 600 'login YWxpY2U6c2VjcmV0'
+    login_is 'alice:se:cr et' 600 'login YWxpY2U6c2U6Y3IgZXQ='
+    login_is 'alice:' 600 'login YWxpY2U6'
+    login_is 'alice:secret\n' 640 'refused: may be read or written by others than its owner: chmod 600 it'
+    login_is 'alice:secret\n' 604 'refused: may be read or written by others than its owner: chmod 600 it'
+    login_is 'alice:secret\n' 620 'refused: may be read or written by others than its owner: chmod 600 it'
+    login_is '' 600 'refused: the file is empty: a login is <user>:<password>'
+    login_is '\n' 600 'refused: the file is empty: a login is <user>:<password>'
+    login_is 'alice' 600 'refused: a login is <user>:<password>, the user not empty'
+    login_is ':secret' 600 'refused: a login is <user>:<password>, the user not empty'
+    login_is 'alice:secret\n\n' 600 'refused: a login is one line, with no control character'
+    login_is 'alice:secret\nbob:other\n' 600 'refused: a login is one line, with no control character'
+    login_is 'alice:sec\tret' 600 'refused: a login is one line, with no control character'
+    login_is 'alice:sec\177ret' 600 'refused: a login is one line, with no control character'
+    login_is "alice:$(printf '%*s' 250 '' | tr ' ' s)" 600 "login $(printf 'alice:%s' "$(printf '%*s' 250 '' | tr ' ' s)" | base64 -w 0)"
+    login_is "alice:$(printf '%*s' 251 '' | tr ' ' s)" 600 'refused: a login is at most 256 bytes'
+    login_is "alice:$(printf '%*s' 300 '' | tr ' ' s)" 600 'refused: a login is at most 256 bytes'
+    got=$("$UNIT" proxylogin "$dir")
+    [ "$got" = 'refused: is not a file' ] || { echo "a directory: $got"; bad=1; }
+    got=$("$UNIT" proxylogin "$dir/none")
+    [ "$got" = 'refused: cannot open the file' ] || { echo "no file: $got"; bad=1; }
+    rm -rf -- "$dir"
+    return $bad
+}
+check 'the file of --proxy-login is one line of <user>:<password>, its owner'"'"'s alone' t_proxy_login
+
+# The relay of a box's login (ROADMAP N.8), between a listener of loopback's
+# and one that stands for the proxy, as an ordinary user, where it keeps its
+# ids: it says it is ready once its filter is in. A request goes with the
+# relay's login in the place of the box's, its body, and not the request the
+# box sent after it; its answer and its end come back. A CONNECT goes with
+# the login, and what the box sent after it waits for the proxy's 200, then
+# comes through, both ways. What the box sent after a CONNECT that the proxy
+# refuses never comes, on a connection the proxy keeps; the box's end ends
+# it. What the relay refuses itself is answered with its status, and the
+# proxy asked nothing. It is ended by the case's SIGKILL, and by no call its
+# filter has not.
+t_proxy_relay() {
+    local said
+    said=$(timeout -k 5 60 "$UNIT" proxyrelay)
+    printf '%s\n' "$said"
+    [ "$said" = "ready
+seccomp 2, no_new_privs 1
+a request: its head with the relay's login, its body, and nothing after it
+its answer came back, and its end
+a CONNECT: its head with the relay's login, and nothing of the box's before the proxy answered
+then what the box had sent came through
+and the proxy's answer and bytes came back, and its end
+a refused CONNECT: what the box sent after it never came
+and the refusal came back
+the box's end closed it
+refused by the relay, with 405, and the proxy asked nothing
+refused by the relay, with 400, and the proxy asked nothing
+refused by the relay, with 501, and the proxy asked nothing
+ended by SIGKILL, and by nothing before it" ]
+}
+check "the relay of a box's login puts it on what goes to the proxy, under its filter, and sends nothing past a request" t_proxy_relay
 
 # The monitor keeps a --ttl from the host as well (ROADMAP M.1): a child that
 # never ends by itself, as an init that something stopped would not, is ended

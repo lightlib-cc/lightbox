@@ -199,24 +199,29 @@ Init and every command of `exec` set `no_new_privs` before the filter goes on, a
 
 ## /proc and /sys {#proc}
 
-A container has a `/proc` of its own PID namespace, which shows its processes and no other, mounted `nosuid`, `nodev` and `noexec`, and a `/sys` that is read-only. Parts of both show or change the host itself, whatever the namespace. In a container that is not privileged they are covered: the paths that Docker masks or makes read-only by default, with `sysrq-trigger` masked where Docker makes it read-only.
+A container has a `/proc` of its own PID namespace, which shows its processes and no other, mounted `nosuid`, `nodev` and `noexec`, and a `/sys` that is read-only. Parts of both show or change the host itself, whatever the namespace. In a container that is not privileged they are covered: the paths that Docker masks or makes read-only by default, with `sysrq-trigger` masked where Docker makes it read-only, and since 0.14 those that the host's uid 0 reads or writes with no capability, as a container's root is without `--userns`.
 
 {.ref}
 | Path | What it is | How it is covered |
 |---|---|---|
-| `/proc/kcore` | The memory of the kernel, as a core file | `/dev/null` is bound over it |
-| `/proc/keys` | The keys of the kernel's keyrings | `/dev/null` |
-| `/proc/interrupts` | Every interrupt of the host, by processor and device | `/dev/null` |
-| `/proc/timer_list`, `/proc/timer_stats` | The host's timers, and who set them | `/dev/null` |
-| `/proc/sched_debug` | The scheduler's view of every process of the host | `/dev/null` |
-| `/proc/latency_stats` | Where the host's processes wait | `/dev/null` |
-| `/proc/sysrq-trigger` | A file that, written to, makes the kernel reboot, crash or kill | `/dev/null` |
+| `/proc/kcore` | The memory of the kernel, as a core file | An empty file of mode 0 is bound over it, read-only |
+| `/proc/keys`, `/proc/key-users` | The keys of the kernel's keyrings, and how many each user of the host has | The empty file; `key-users` since 0.14 |
+| `/proc/interrupts` | Every interrupt of the host, by processor and device | The empty file |
+| `/proc/timer_list`, `/proc/timer_stats` | The host's timers, and who set them | The empty file |
+| `/proc/sched_debug` | The scheduler's view of every process of the host | The empty file |
+| `/proc/latency_stats` | Where the host's processes wait | The empty file |
+| `/proc/sysrq-trigger` | A file that, written to, makes the kernel reboot, crash or kill | The empty file |
+| `/proc/kpagecount`, `/proc/kpageflags`, `/proc/kpagecgroup` | Every page of the host's physical memory: how often it is mapped, its flags and its cgroup | The empty file, since 0.14 |
+| `/proc/slabinfo`, `/proc/vmallocinfo`, `/proc/pagetypeinfo` | The kernel's own memory: its slab caches, its areas of vmalloc with physical addresses, and the free pages of each zone, which are read with the zone locked | The empty file, since 0.14 |
 | `/proc/acpi`, `/proc/asound`, `/proc/scsi` | The host's power management, sound cards and disks | An empty read-only tmpfs is mounted over each |
+| `/proc/dynamic_debug` | The kernel's debug messages, which a write to its `control` turns on for the whole host | An empty read-only tmpfs, since 0.14 |
+| `/proc/tty/driver` | What each serial port of the host sent and took in | An empty read-only tmpfs, since 0.14 |
 | `/sys/firmware` | The firmware's tables: ACPI, DMI, EFI | An empty read-only tmpfs |
 | `/sys/devices/virtual/powercap` | Energy counters of the processor | An empty read-only tmpfs |
-| `/proc/bus`, `/proc/fs`, `/proc/irq`, `/proc/sys` | The kernel's settings, and its buses, filesystems and interrupts | Bound onto themselves read-only |
+| `/proc/bus`, `/proc/driver`, `/proc/fs`, `/proc/irq`, `/proc/sys` | The kernel's settings, and its buses, drivers, filesystems and interrupts | Bound onto themselves read-only, `nosuid`, `nodev` and `noexec`; `/proc/driver` since 0.14 |
 
-- **A file is covered with `/dev/null`** and reads as empty; a directory with a tmpfs of mode 555 that is read-only, `nosuid`, `nodev` and `noexec`, and shows nothing.
+- **A file is covered with an empty file of mode 0,** since 0.14: root's, on a tmpfs of its own whose superblock is read-only, and bound read-only, `nosuid`, `nodev` and `noexec`. `ls -l` shows `----------` and a size of 0, a write is refused with `Read-only file system`, root reads nothing, and another user is refused. The tmpfs is made in `/dev/.lightbox-cover`, which is gone before anything of the container runs. Before 0.14 the cover was `/dev/null`, which showed `crw-rw-rw-` and took a write as done, though nothing reached the file it covered. The cost: a program that reads one of these files as another user than root is refused, where it read nothing.
+- **A directory is covered with a tmpfs** of mode 555 that is read-only, `nosuid`, `nodev` and `noexec`, and shows nothing.
 - **A path that the host's kernel does not have is passed over.**
 - **A cover that cannot be made ends the start.** A container does not run with one of these paths left open.
 - **`/proc/sys` is read-only,** so nothing in a container changes a kernel setting, the ones of its own network namespace included.
@@ -309,6 +314,7 @@ What a container may reach is decided on the host, by firewall rules and a bridg
 - **Each container is pinned to its port of the bridge.** Its MAC address and the bridge's are lightbox's. The bridge has the container's as a static and sticky entry on its port, which learns no other address, gets no frame meant for an address the bridge does not know, and from Linux 5.18 takes in no frame from another address. The host's neighbour entries of the container's addresses are permanent, and so are the container's own of the gateway and of its links; and it takes no redirect, of IPv4 or of IPv6. A container that sends frames of its own making, as one of `--privileged --userns` can, so moves none of these, and takes nothing that is sent to another container or to the host. Before 0.12 it could. On a kernel before Linux 5.18 its frames from another address pass the port, and move nothing (see [A port pinned to its container](networking.html#pinned)).
 - **IPv6 is off in every container but one of `--ipv6`,** so no rule is missing for it. With `ipv6 = false`, the default, the bridge has no IPv6 either, not even a link-local address. A container of `--ipv6` has the same rules over IPv6 as over IPv4: with `--net outside` it reaches the internet, and none of the host's addresses, nor the ranges through which IPv4's private ones, the host's networks or the link would be reached, IPv4-mapped addresses, NAT64's and 6to4's prefixes, the unique local and link-local addresses and multicast among them. What leaves it from an address that is not its own is dropped at the bridge, and its link-local address reaches nothing of the host's but the neighbour messages the link needs. It takes no router advertisement, makes no address of its own and takes no redirect. `--net none`, `--net proxy` and `--profile agent` refuse `--ipv6` (see [IPv6](networking.html#ipv6)).
 - **A port of the host's reaches a container only where `-p` publishes it,** on `127.0.0.1` unless another address is given. No rule is made for it, so the host's own firewall says who connects, and `route_localnet` stays off. A relay of the container's connects on the container's loopback: it runs as nobody, with no capability and a seccomp filter of the calls it makes, in the container's network namespace and in a cgroup below the container's. A relay that something made do otherwise reaches what the container reaches, and no more (see [Published ports](networking.html#ports)).
+- **A container's login at its proxy is not the container's,** with `--proxy-login`: a relay of its own, confined as the relay of `-p` is, puts it on what the container sends its proxy, and sends nothing past a request whose end a proxy could see elsewhere (see [A login at the proxy](networking.html#net-proxy-login)).
 - **The rules are lightbox's firewall rules.** With `firewall = false` in `lightbox.conf` there are none, and `create` refuses `--net outside` and `--net proxy`, which would mean nothing without them.
 - **The filter keeps sockets to the families a container uses** (see [What both refuse](#seccomp-both)), and without `CAP_NET_RAW` there is no raw socket.
 
@@ -518,4 +524,4 @@ What no option does for you:
 - **Run `lightbox doctor`** after a change of kernel or of host, and `doctor --profile agent` before the first box: each check that fails says how to fix it.
 
 {.source}
-Source: `lightbox_seccomp.h` for the two profiles and the filters of the process that unpacks and of the relay of published ports, `lightbox_tar.c` for the reader of a layer and of `cp`, `lightbox_image.c` for the inflater, `lightbox_netlink.c` for a port's pinning and the neighbours, `lightbox_log.c` for the log, `lightbox_relay.c` for the relay, `lightbox_gpu.c` for the GPUs and NVIDIA's libraries, `lightbox_image.c` and `lightbox_json.c` for the reading of an image, `lightbox_devices.h` for the devices and their program, `lightbox_userns.c` for ranges and idmapped mounts, and `lightbox.c` for capabilities, the masks, the mounts of a container, the network settings of its namespace, `exec`, `cp` and the monitor. `tests/seccomp_cases.sh`, `tests/devices_filter.c` and the sandbox cases of `tests/lifecycle.sh` check each of them.
+Source: `lightbox_seccomp.h` for the two profiles and the filters of the process that unpacks and of the relays, `lightbox_tar.c` for the reader of a layer and of `cp`, `lightbox_image.c` for the inflater, `lightbox_netlink.c` for a port's pinning and the neighbours, `lightbox_log.c` for the log, `lightbox_relay.c` for the relays, `lightbox_gpu.c` for the GPUs and NVIDIA's libraries, `lightbox_image.c` and `lightbox_json.c` for the reading of an image, `lightbox_devices.h` for the devices and their program, `lightbox_userns.c` for ranges and idmapped mounts, and `lightbox.c` for capabilities, the masks, the mounts of a container, the network settings of its namespace, `exec`, `cp` and the monitor. `tests/seccomp_cases.sh`, `tests/devices_filter.c` and the sandbox cases of `tests/lifecycle.sh` check each of them.

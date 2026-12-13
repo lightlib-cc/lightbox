@@ -847,9 +847,15 @@ static void apply_sandbox(bool allow_list) {
 
 /* ─── Security: /proc masking ───────────────────────────────────────────── */
 
+/* Where init makes the cover of a file: in the container's /dev, lightbox's
+ * own tmpfs, which no volume may be under, a directory that is not there
+ * before and is gone after. */
+#define MASK_PLACE "/dev/.lightbox-cover"
+
 /* Cover a path: a directory with an empty read-only tmpfs, anything else
- * with /dev/null. What this kernel does not have is left out. */
-static void mask_path(const char *path) {
+ * with a read-only bind of cover. What this kernel does not have is left
+ * out. */
+static void mask_path(const char *path, const char *cover) {
     lc_file_info stx;
     lc_sysret rc = -lc_file_stat_at(AT_FDCWD, path, 0, &stx).error;
     if (rc == -LC_ERR_NOENT)
@@ -857,36 +863,65 @@ static void mask_path(const char *path) {
     if (rc < 0)
         die2("Error: cannot examine a path that must be masked: ", path);
 
-    if (stx.type == LC_DT_DIR)
+    if (stx.type == LC_DT_DIR) {
         require_mount("tmpfs", path, "tmpfs", MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, "mode=555");
-    else
-        require_mount("/dev/null", path, NULL, MS_BIND, NULL);
+    } else {
+        require_mount(cover, path, NULL, MS_BIND, NULL);
+        require_mount(NULL, path, NULL, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL);
+    }
 }
 
 /*
  * Keep a non-privileged container away from the parts of /proc and /sys that
  * show or change the host: the paths Docker masks or makes read-only by
- * default, with sysrq-trigger masked where Docker makes it read-only. A mount
- * that fails ends the start; a container must not run with a path left open.
+ * default, with sysrq-trigger masked where Docker makes it read-only, and
+ * those that the host's uid 0, which is a container's root without --userns,
+ * reads or writes with no capability (ROADMAP U.9): the kernel's dynamic
+ * debug, the users of the keyrings, the pages of physical memory, the slab
+ * allocator, vmalloc's areas and the counts of the serial ports. /proc/driver
+ * is read-only. A mount that fails ends the start; a container must not run
+ * with a path left open.
+ *
+ * A file's cover is an empty file of mode 0 and root's, on a tmpfs of its own
+ * whose superblock is read-only, bound read-only: a write is refused, and
+ * what reads it reads nothing, where /dev/null, the cover before, took a
+ * write and said it was done, and showed crw-rw-rw-. place is a directory
+ * that is not there, in a directory that only init writes; the tmpfs is
+ * mounted there for the covers to be bound from, and taken away with it.
  */
-static void mask_proc_paths(void) {
+static void mask_proc_paths(const char *place) {
+    char cover[MAX_PATH];
+    path_join_or_die(cover, sizeof(cover), place, "cover");
+    if (lc_kernel_mkdirat(AT_FDCWD, place, 0700) < 0)
+        die2("Error: cannot make the place of the cover of /proc's masked files: ", place);
+    require_mount("tmpfs", place, "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "size=4k,nr_inodes=4,mode=700");
+    lc_sysret fd = lc_kernel_open_file(cover, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0);
+    if (fd < 0)
+        die2("Error: cannot make the cover of /proc's masked files: ", cover);
+    lc_kernel_close_file((int32_t)fd);
+    require_mount(NULL, place, NULL, MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL);
+
     static const char *const masked[] = {
-        "/proc/acpi", "/proc/asound", "/proc/interrupts", "/proc/kcore",
-        "/proc/keys", "/proc/latency_stats", "/proc/sched_debug", "/proc/scsi",
-        "/proc/sysrq-trigger", "/proc/timer_list", "/proc/timer_stats",
+        "/proc/acpi", "/proc/asound", "/proc/dynamic_debug", "/proc/interrupts", "/proc/kcore",
+        "/proc/key-users", "/proc/keys", "/proc/kpagecgroup", "/proc/kpagecount", "/proc/kpageflags",
+        "/proc/latency_stats", "/proc/pagetypeinfo", "/proc/sched_debug", "/proc/scsi", "/proc/slabinfo",
+        "/proc/sysrq-trigger", "/proc/timer_list", "/proc/timer_stats", "/proc/tty/driver", "/proc/vmallocinfo",
         "/sys/devices/virtual/powercap", "/sys/firmware",
     };
     for (size_t i = 0; i < sizeof(masked) / sizeof(masked[0]); i++)
-        mask_path(masked[i]);
+        mask_path(masked[i], cover);
+
+    if (lc_kernel_umount(place, MNT_DETACH) < 0 || lc_kernel_unlinkat(AT_FDCWD, place, AT_REMOVEDIR) < 0)
+        die2("Error: cannot take away the place of the cover of /proc's masked files: ", place);
 
     static const char *const read_only[] = {
-        "/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys",
+        "/proc/bus", "/proc/driver", "/proc/fs", "/proc/irq", "/proc/sys",
     };
     for (size_t i = 0; i < sizeof(read_only) / sizeof(read_only[0]); i++) {
         if (!lc_file_exists(read_only[i]).value)
             continue;
         require_mount(read_only[i], read_only[i], NULL, MS_BIND, NULL);
-        require_mount(NULL, read_only[i], NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL);
+        require_mount(NULL, read_only[i], NULL, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL);
     }
 }
 
@@ -1357,7 +1392,7 @@ static const char *make_resolv(container_config *cfg, char dns[MAX_DNS][16], int
 static const char *const create_value_options[] = {
     "--mem", "--swap", "--pids", "--cpu", "--io-max", "--vol", "--rootfs", "--base", "--seccomp", "--net",
     "--oom-score", "--ttl", "--link", "--dns", "--profile", "--workspace", "--device", "-p", "--publish",
-    "--restart", "--log-size",
+    "--restart", "--log-size", "--env", "-e", "--proxy-login",
 };
 static const char *const create_flag_options[] = { "--userns", "--read-only", "--copy", "--privileged", "--gpu", "--ipv6" };
 
@@ -1625,8 +1660,11 @@ void create_request_take(create_request *r, int argc, char **argv, int *i) {
             die2("Error: --seccomp takes allow or deny, not: ", value);
     } else if (streq(opt, "--net")) {
         const char *value = option_value(argc, argv, i);
-        if (!parse_net_mode(value, &cfg->net, &cfg->proxy_port))
-            die2("Error: --net takes nat, outside, none or proxy:<port>, not: ", value);
+        const char *wrong = config_set_net(cfg, value);
+        if (wrong && streq(wrong, NET_MODE_WRONG))
+            die2("Error: --net takes nat, outside, none, proxy:<port> or proxy:<address>:<port>, not: ", value);
+        if (wrong)
+            die_about("Error: --net ", wrong, value);
         r->net_given = true;
     } else if (streq(opt, "--profile")) {
         const char *value = option_value(argc, argv, i);
@@ -1708,6 +1746,26 @@ void create_request_take(create_request *r, int argc, char **argv, int *i) {
         if (!usable_name_server(value) || !str_copy(r->dns[r->ndns], value, sizeof(r->dns[0])))
             die2("Error: --dns takes an IPv4 address that a container can reach: ", value);
         r->ndns++;
+    } else if (streq(opt, "--env") || streq(opt, "-e")) {
+        const char *value = option_value(argc, argv, i);
+        const char *wrong = config_add_env(cfg, value);
+        if (wrong) {
+            /* its name alone: a value is often a password */
+            static char key[BOX_ENV_MAX];
+            size_t len = 0;
+            while (value[len] && value[len] != '=' && len + 1 < sizeof(key)) len++;
+            lc_bytes_copy(key, value, len);
+            key[len] = '\0';
+            die_about("Error: --env: ", wrong, key);
+        }
+    } else if (streq(opt, "--proxy-login")) {
+        /* the file is create's to read, on the host the box is for
+         * (ROADMAP N.8): a fleet's file names one on each host */
+        const char *value = option_value(argc, argv, i);
+        if (value[0] != '/')
+            die2("Error: --proxy-login takes the absolute path of the file of the login: ", value);
+        r->proxy_login = value;
+        cfg->proxy_login = true;
     } else if (streq(opt, "--link")) {
         const char *value = option_value(argc, argv, i);
         if (cfg->nlinks >= MAX_LINKS) die("Error: too many links");
@@ -1741,6 +1799,10 @@ void create_request_settle(create_request *r) {
         if (r->ndns > 0)
             die("Error: a container with --net proxy has its proxy look up names: no --dns");
     }
+    /* --proxy-login (ROADMAP N.8): what its relay puts on what it sends its
+     * proxy */
+    if (cfg->proxy_login && cfg->net != NET_PROXY)
+        die("Error: --proxy-login is for a box of --net proxy, whose relay puts the login on what it sends");
     /* --ipv6 (ROADMAP N.3): with nat and outside */
     if (cfg->ipv6) {
         if (cfg->net == NET_NONE)
@@ -1804,6 +1866,14 @@ static void cmd_create(int argc, char **argv) {
         agent_limits(cfg);
     if (given.workspace && !lc_file_is_directory(given.workspace).value)
         die2("Error: --workspace takes a directory that is there: ", given.workspace);
+    /* --proxy-login (ROADMAP N.8): the login, read once, here, and kept in
+     * .proxy-login, where start alone reads it */
+    static char login[PROXY_LOGIN_B64 + 1];
+    if (given.proxy_login) {
+        const char *why = proxy_login_read(given.proxy_login, login);
+        if (why)
+            die_about("Error: --proxy-login: ", why, given.proxy_login);
+    }
     /* each device as the host has it now, which start looks at again
      * (ROADMAP G.1): never one that gives the host away, and to a box of
      * --profile agent a GPU's compute nodes alone */
@@ -1840,6 +1910,17 @@ static void cmd_create(int argc, char **argv) {
             "firewall = false; create the container with --net nat or --net none");
     if (cfg->net == NET_PROXY && !cfg_global.firewall)
         die("Error: --net proxy needs lightbox's firewall rules, and lightbox.conf has firewall = false");
+    /* proxy:<address>:<port> (ROADMAP N.7): a proxy beyond the boxes' subnet,
+     * where the bridge takes nothing of a box of --net proxy; the one at the
+     * gateway is proxy:<port> */
+    if (cfg->net == NET_PROXY && cfg->proxy_addr[0]) {
+        container_network boxes;
+        uint32_t address;
+        container_network_load_or_die(&boxes);
+        if (!parse_ipv4(cfg->proxy_addr, &address) || (address >= boxes.network && address <= boxes.broadcast))
+            die2("Error: --net proxy:<address>:<port> is for a proxy beyond the boxes' subnet, and one at its\n"
+                 "gateway is proxy:<port>: ", cfg->proxy_addr);
+    }
     /* --ipv6 (ROADMAP N.3): on a host that opted in */
     if (cfg->ipv6) {
         const char *wrong = ipv6_unusable();
@@ -2098,6 +2179,23 @@ static void cmd_create(int argc, char **argv) {
     if (write_text(resolv_path, resolv, MODE_PRIVATE_FILE, LC_FILE_WRITE_ATOMIC).error) {
         create_err = "failed to keep what the container's resolv.conf says";
         goto fail_create;
+    }
+
+    /* the login of --proxy-login, before the .conf that says it has one */
+    if (cfg->proxy_login) {
+        char login_path[MAX_PATH];
+        static char line[PROXY_LOGIN_B64 + 2];
+        container_login_path(login_path, name);
+        bool cut = false;
+        size_t at = str_append(line, 0, login, sizeof(line), &cut);
+        (void)str_append(line, at, "\n", sizeof(line), &cut);
+        bool failed = cut || write_text(login_path, line, MODE_PRIVATE_FILE, LC_FILE_WRITE_ATOMIC).error;
+        secret_wipe(line, sizeof(line));
+        secret_wipe(login, sizeof(login));
+        if (failed) {
+            create_err = "failed to keep the login of --proxy-login";
+            goto fail_create;
+        }
     }
 
     /* write config, with the id the audit log knows the box by */
@@ -2451,6 +2549,10 @@ static int proxy_environment(const container_config *config, uint32_t gateway,
     char url[32] = "http://", address[IPV4_TEXT_MAX], port[8];
     bool cut = false;
     format_ipv4(address, gateway);
+    if (config->proxy_login)            /* its relay, on its loopback (ROADMAP N.8) */
+        cut = !str_copy(address, "127.0.0.1", sizeof(address));
+    else if (config->proxy_addr[0])     /* proxy:<address>:<port> (ROADMAP N.7) */
+        cut = !str_copy(address, config->proxy_addr, sizeof(address));
     fmt_int(port, config->proxy_port);
     size_t pos = str_append(url, 7, address, sizeof(url), &cut);
     pos = str_append(url, pos, ":", sizeof(url), &cut);
@@ -2490,6 +2592,8 @@ static bool nvidia_given(bool gpu) {
  * it. Its environment is PATH, HOME and TERM, and where the proxy of a
  * container of --net proxy is.
  */
+static bool same_variable(const char *a, const char *b);
+
 static int32_t start_hook(const char *script, const container_config *config, uint32_t gateway) {
     lc_sysret pid = lc_kernel_fork();
     if (pid < 0) {
@@ -2503,13 +2607,29 @@ static int32_t start_hook(const char *script, const container_config *config, ui
         const char *a[] = { "/bin/sh", script, NULL };
         static char proxy[PROXY_ENV_COUNT][PROXY_VAR_MAX];
         bool nvidia = nvidia_given(config && config->gpu);
-        const char *e[4 + PROXY_ENV_COUNT + 1] = { nvidia ? NVIDIA_PATH_ENV : BOX_PATH_ENV, "HOME=/root", "TERM=xterm" };
-        int n = 3;
+        const char *own[4 + PROXY_ENV_COUNT] = { nvidia ? NVIDIA_PATH_ENV : BOX_PATH_ENV, "HOME=/root", "TERM=xterm" };
+        int nown = 3;
         if (nvidia)
-            e[n++] = NVIDIA_LIB_ENV;
+            own[nown++] = NVIDIA_LIB_ENV;
         int nproxy = proxy_environment(config, gateway, proxy);
         for (int i = 0; i < nproxy; i++)
-            e[n++] = proxy[i];
+            own[nown++] = proxy[i];
+        /* lightbox's, but for what the box's create --env replaces, and
+         * then the box's (ROADMAP N.6) */
+        const char *e[4 + PROXY_ENV_COUNT + MAX_BOX_ENV + 1];
+        int n = 0;
+        int nbox = config ? config->nenv : 0;
+        for (int i = 0; i < nown; i++) {
+            bool replaced = false;
+            for (int j = 0; j < nbox; j++) {
+                if (same_variable(own[i], config->env[j]))
+                    replaced = true;
+            }
+            if (!replaced)
+                e[n++] = own[i];
+        }
+        for (int i = 0; i < nbox; i++)
+            e[n++] = config->env[i];
         e[n] = NULL;
         lc_sysret failed = exec_program("/bin/sh", a, e);
         say_with_number("Error: cannot execute /bin/sh for the init hook (errno ", (int)-failed, ")\n");
@@ -2899,6 +3019,8 @@ struct exec_request {
     const char  *term;                  /* the caller's TERM, or NULL */
     const char  *proxy[PROXY_ENV_COUNT];    /* --net proxy: where its proxy is */
     int          nproxy;
+    const char  *box_env[MAX_BOX_ENV];      /* create's --env: the box's own, which --env replaces */
+    int          nbox_env;
     bool         gpu;                       /* --gpu: NVIDIA's libraries named where the start gave them */
     const char *const *argv;            /* the command, NULL at its end */
 };
@@ -3319,16 +3441,31 @@ static bool same_variable(const char *a, const char *b) {
     for (int i = 0; i < req->nproxy; i++)
         base[nbase++] = req->proxy[i];
 
-    const char *envp[6 + PROXY_ENV_COUNT + MAX_EXEC_ENV + 1];
+    /* lightbox's own, then the box's of create --env, then this exec's
+     * --env: a later one of a variable replaces an earlier (ROADMAP N.6) */
+    const char *envp[6 + PROXY_ENV_COUNT + MAX_BOX_ENV + MAX_EXEC_ENV + 1];
     int n = 0;
     for (int i = 0; i < nbase; i++) {
         bool replaced = false;
+        for (int j = 0; j < req->nbox_env; j++) {
+            if (same_variable(base[i], req->box_env[j]))
+                replaced = true;
+        }
         for (int j = 0; j < req->nenv; j++) {
             if (same_variable(base[i], req->env[j]))
                 replaced = true;
         }
         if (!replaced)
             envp[n++] = base[i];
+    }
+    for (int i = 0; i < req->nbox_env; i++) {
+        bool replaced = false;
+        for (int j = 0; j < req->nenv; j++) {
+            if (same_variable(req->box_env[i], req->env[j]))
+                replaced = true;
+        }
+        if (!replaced)
+            envp[n++] = req->box_env[i];
     }
     for (int i = 0; i < req->nenv; i++) {
         bool replaced = false;
@@ -5688,7 +5825,7 @@ static void build_container(const struct child_args *ca) {
 
     /* mask sensitive /proc paths (unless privileged) */
     if (!ca->privileged) {
-        mask_proc_paths();
+        mask_proc_paths(MASK_PLACE);
     }
 
     /* read-only rootfs */
@@ -5971,6 +6108,74 @@ static const char *relay_start(const char *name, int pid, const container_config
 }
 
 /*
+ * The relay of the box's login at its proxy (lightbox_relay.c, ROADMAP N.8):
+ * forked as the relay of the ports is, into its cgroup. In the box's network
+ * namespace it listens on the box's loopback, on the proxy's port, as root,
+ * before anything of the box's has run, and is then confined, as that relay
+ * is. The login is read here, once the box's init is there: init is a copy
+ * of start, and never held it, nor does exec, whose process goes into the
+ * box. start's copy is written over once the relay has its own. NULL once it
+ * is confined, or why not.
+ */
+static const char *login_relay_start(const char *name, int pid, const container_config *config, uint32_t gateway) {
+    char cg[MAX_PATH], relay_cg[MAX_PATH], path[MAX_PATH];
+    static char login[PROXY_LOGIN_B64 + 3];
+    int32_t ready[2] = { -1, -1 };
+    const char *failed = NULL;
+    int netns = -1;
+    uint32_t to = gateway;
+    container_login_path(path, name);
+    int got = read_file(path, login, sizeof(login));
+    if (got > 0 && login[got - 1] == '\n')
+        login[--got] = '\0';
+    if (got <= 0 || got > PROXY_LOGIN_B64 || !proxy_login_b64_ok(login))
+        failed = "the container's .proxy-login does not hold the login of --proxy-login";
+    else if (config->proxy_addr[0] && !parse_ipv4(config->proxy_addr, &to))
+        failed = "the address of the container's proxy cannot be read";
+    else if (!cgroup_path(cg, name) || lc_path_join(relay_cg, sizeof(relay_cg), cg, RELAY_CGROUP).error)
+        failed = "the path of the cgroup of the box's relay is too long";
+    else if (!relay_cgroup_made(relay_cg))
+        failed = "cannot make the cgroup of the relay of the box's login";
+    else if ((netns = open_target_path(pid, "/ns/net")) < 0)
+        failed = "cannot open the box's network namespace for the relay of its login";
+    else if (lc_kernel_create_pipe(ready, O_CLOEXEC) < 0)
+        failed = "cannot make the pipe of the relay of the box's login";
+    lc_sysret relay = failed ? -1 : lc_kernel_fork();
+    if (relay == 0) {
+        (void)lc_kernel_create_session();
+        lc_sysret null = lc_kernel_open_file("/dev/null", O_RDWR, 0);
+        for (int32_t i = 0; null >= 0 && i < 3; i++)
+            (void)lc_kernel_duplicate_fd((int32_t)null, i, 0);
+        if (cgroup_enter(relay_cg) < 0)
+            lc_kernel_exit(1);
+        int32_t keep[2] = { netns, ready[1] };
+        close_all_but(keep, 2);
+        /* the box's network, for the socket it listens on and every one it
+         * makes */
+        if (lc_kernel_setns(netns, CLONE_NEWNET) < 0)
+            lc_kernel_exit(1);
+        lc_kernel_close_file(netns);
+        lc_sysret listener = relay_listen(LC_INADDR_LOOPBACK, (uint16_t)config->proxy_port);
+        if (listener < 0)
+            lc_kernel_exit(1);
+        proxy_relay_run((int32_t)listener, to, (uint16_t)config->proxy_port, login, ready[1]);
+    }
+    secret_wipe(login, sizeof(login));
+    if (relay < 0 && !failed)
+        failed = "cannot fork the relay of the box's login";
+    if (netns >= 0)
+        lc_kernel_close_file(netns);
+    if (ready[1] >= 0)
+        lc_kernel_close_file(ready[1]);
+    char said = 0;
+    if (!failed && (!readable_within(ready[0], RELAY_READY_MS) || lc_kernel_read_bytes(ready[0], &said, 1) != 1 || said != 'R'))
+        failed = "the relay of the box's login could not be confined";
+    if (ready[0] >= 0)
+        lc_kernel_close_file(ready[0]);
+    return failed;
+}
+
+/*
  * End the wait of a monitor that is to start the box again (ROADMAP M.2), for
  * a command that takes the box over, with its lock held: the monitor is sent
  * SIGTERM, through a pidfd opened before its start time is looked at, and
@@ -6213,7 +6418,7 @@ static void start_one(const char *name, int hook_wait) {
      * started without */
     if (net_has_rules(config.net) && !cfg_global.firewall) {
         char mode[NET_MODE_TEXT_MAX];
-        net_mode_text(mode, config.net, config.proxy_port);
+        config_net_text(mode, &config);
         print_str(STDERR, "Error: container '");
         print_str(STDERR, name);
         print_str(STDERR, "' has --net ");
@@ -6649,6 +6854,10 @@ static void start_one(const char *name, int hook_wait) {
     /* and its ports' relay, before the hook, so that what the hook starts is
      * reached as soon as it listens */
     if (config.nports > 0 && (start_err = relay_start(name, child_pid, &config, port_fds)) != NULL)
+        goto fail_start;
+    /* and the relay of its login at its proxy, for the hook too (ROADMAP N.8) */
+    if (config.net == NET_PROXY && config.proxy_login &&
+        (start_err = login_relay_start(name, child_pid, &config, net.gateway)) != NULL)
         goto fail_start;
 
     /* Second byte: init runs the hook, and says how it ended. */
@@ -7455,6 +7664,7 @@ static void request_term(struct exec_request *req) {
  * end cannot be says so and exits as it would have.
  */
 static const char *exec_via = "exec";       /* "run" in the exec of a run, "cp", "fleet" */
+static bool fleet_execs;        /* an exec of fleet exec, whose via is "fleet" too, and which changes nothing */
 static struct audit_end exec_audit;
 static int64_t exec_audit_started;
 
@@ -7476,7 +7686,7 @@ static void exec_audit_end(int status, bool timed_out) {
     exec_audit.timed_out = timed_out;
     int rc = audit_record_end(&exec_audit);
     if (rc < 0) {
-        audit_failed(streq(exec_via, "fleet") ? "Warning: the end of this change is not in the audit log "
+        audit_failed(streq(exec_via, "fleet") && !fleet_execs ? "Warning: the end of this change is not in the audit log "
                                               : "Warning: the end of this exec is not in the audit log ", rc);
         lc_print_char(STDERR, '\n');
     }
@@ -7507,7 +7717,7 @@ static bool exec_audit_start(const char *name, const container_config *config, c
     int rc = audit_record_start(&a);
     if (rc < 0) {
         audit_failed("Error: cannot write to the audit log ", rc);
-        print_str(STDERR, streq(exec_via, "fleet") ? ", and a change that it does not record is not made\n"
+        print_str(STDERR, streq(exec_via, "fleet") && !fleet_execs ? ", and a change that it does not record is not made\n"
                                                    : ", and an exec that it does not record is not run\n");
         return false;
     }
@@ -7560,6 +7770,9 @@ static void cmd_exec(int argc, char **argv) {
         for (int i = 0; i < req.nproxy; i++)
             req.proxy[i] = proxy[i];
     }
+    for (int i = 0; i < config.nenv; i++)
+        req.box_env[i] = config.env[i];
+    req.nbox_env = config.nenv;
 
     /* The terminal's modes as they are now. The worker makes the terminal
      * raw while a command has a terminal of its own, and puts the modes back;
@@ -8679,7 +8892,8 @@ static const struct { const char *name; const char *text; const char *more; } co
         "         --net <mode>           What it may reach: outside, the internet and its name servers\n"
         "                                only (the default); nat, the network as before 0.8; none,\n"
         "                                nothing; proxy:<port>, that port of the gateway, where a\n"
-        "                                proxy listens, and nothing else\n"
+        "                                proxy listens, and nothing else; proxy:<address>:<port>, of a\n"
+        "                                proxy on another machine, reached as the host\n"
         "         --ipv6                 IPv6 too, with --net outside or nat: an address of subnet6 of\n"
         "                                lightbox.conf, under the same rules; needs ipv6 = true there\n"
         "         --oom-score <n>        OOM score adjustment (default: 500)\n",
@@ -8702,7 +8916,12 @@ static const struct { const char *name; const char *text; const char *more; } co
         "                                given, with the limits and lifetime of the agent_* settings. As\n"
         "                                root; it refuses --privileged, --link, --net nat, --seccomp deny,\n"
         "                                -p, --ipv6 and --copy\n"
-        "         --workspace <dir>      The directory at /workspace, where every exec runs\n" },
+        "         --workspace <dir>      The directory at /workspace, where every exec runs\n"
+        "         --env <KEY=VALUE>      A variable for its hook and every exec, whose own --env wins\n"
+        "                                (repeatable, up to 32; run's --env is its command's)\n"
+        "         --proxy-login <file>   With --net proxy: a relay of its own puts the login of the file,\n"
+        "                                <user>:<password>, on what it sends its proxy, and the box\n"
+        "                                never has it; the file is its owner's alone, and read once\n" },
     { "start",
         "  start  <name>... [-t <seconds>]  Start stopped containers, one after the other\n"
         "         -t <seconds>            How long to wait for /init.sh (default: 30, 0: do not wait)\n", NULL },
@@ -8801,6 +9020,14 @@ static const struct { const char *name; const char *text; const char *more; } co
         "  fleet plan <file>             Say what would make the hosts in <file> have the boxes it names,\n"
         "                                each asked over ssh as you reach it, and change nothing\n"
         "  fleet apply <file>            Say it and do it, a box at a time, up to the first failure\n"
+        "  fleet ls <file> [--json]      List the boxes of each host in <file>: whether each runs, its\n"
+        "                                address, what it is of, and what the file says of it\n"
+        "  fleet exec <file> <box> [--host <name>] [exec options] [--] <cmd> [args...]\n"
+        "                                Run the command in the box on each host <file> puts it on, one\n"
+        "                                after the other, each line of its output after the host's name;\n"
+        "                                no terminal, and its standard input empty\n"
+        "  fleet logs <file> <box> [--host <name>] [--since <time>] [--timestamps] [-f]\n"
+        "                                Print the box's log from each of those hosts; -f with --host\n"
         "         --remake               Make a box again where the plan says so, without the files written\n"
         "                                in it; nothing is changed on any host without this\n"
         "         --prune                Remove the boxes of those hosts that <file> does not name\n"
@@ -8896,9 +9123,16 @@ static void via_fleet(char **args, int nargs) {
     bool base = streq(args[0], "base") && nargs > 1 && in_list(args[1], bases, sizeof(bases) / sizeof(bases[0]));
     if (in_list(args[0], asks, sizeof(asks) / sizeof(asks[0])) || create_checked || (base && streq(args[1], "ls")))
         return;
+    /* fleet exec (ROADMAP H.7): an exec, which records itself, with fleet
+     * as its via */
+    if (streq(args[0], "exec")) {
+        exec_via = "fleet";
+        fleet_execs = true;
+        return;
+    }
     if (!base && !in_list(args[0], changes, sizeof(changes) / sizeof(changes[0])))
-        die2("Error: --via fleet is for ls, inspect, create, start, stop, update, rm, base ls, base import and base rm, and not for ",
-             args[0]);
+        die2("Error: --via fleet is for ls, inspect, create, start, stop, update, rm, exec, base ls, base import and base rm, "
+             "and not for ", args[0]);
     if (!base && (nargs < 2 || !name_is_valid(args[1]) || args[1][0] == '-'))
         die2("Error: with --via fleet the name of the box comes right after ", args[0]);
     /* one box a command, as a line of the log names one */
@@ -8914,7 +9148,30 @@ static void via_fleet(char **args, int nargs) {
     static char entry[MAX_PATH];
     exec_entry_name(entry);
     exec_via = "fleet";
-    struct exec_request req = { .argv = (const char *const *)(uintptr_t)args };
+    /* as exec's --env is: a variable of create's by its name alone, as its
+     * value is often a password, and the log is read by more than the box
+     * is (ROADMAP N.6) */
+    enum { LOGGED_MAX = 1024 };
+    if (nargs > LOGGED_MAX)
+        die("Error: with --via fleet a command has at most 1024 words");
+    static const char *logged[LOGGED_MAX + 1];
+    static char keys[MAX_BOX_ENV][BOX_ENV_MAX];
+    int nkeys = 0;
+    for (int i = 0; i < nargs; i++) {
+        logged[i] = args[i];
+        bool value = i > 0 && (streq(args[i - 1], "--env") || streq(args[i - 1], "-e"));
+        if (value && streq(args[0], "create") && nkeys == MAX_BOX_ENV) {
+            logged[i] = "";         /* one too many, which create refuses */
+        } else if (value && streq(args[0], "create")) {
+            size_t len = 0;
+            while (args[i][len] && args[i][len] != '=' && len + 1 < BOX_ENV_MAX) len++;
+            lc_bytes_copy(keys[nkeys], args[i], len);
+            keys[nkeys][len] = '\0';
+            logged[i] = keys[nkeys++];
+        }
+    }
+    logged[nargs] = NULL;
+    struct exec_request req = { .argv = logged };
     if (!exec_audit_start(name, &config, entry, &req, lc_time_monotonic_ms()))
         lc_kernel_exit(failure_status);
     lc_sysret pid = lc_kernel_fork();

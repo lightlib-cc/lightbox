@@ -1356,10 +1356,16 @@ static bool links_plan(const char *name, const container_config *config, bool nf
 
 static bool egress_plan(const char *name, const char *ip, const container_config *config, bool nftables,
                         struct rules_plan *plan) {
+    /* where its proxy is: the gateway, or the address of proxy:<address>:<port>
+     * (ROADMAP N.7), which the rules hold it to alike */
     char gw[IPV4_TEXT_MAX];
     plan->text6[0] = '\0';
-    if (!gateway_text(gw))
+    if (config->net == NET_PROXY && config->proxy_addr[0]) {
+        if (!str_copy(gw, config->proxy_addr, sizeof(gw)))
+            return false;
+    } else if (!gateway_text(gw)) {
         return false;
+    }
     if (nftables)
         return nft_egress_record(name, ip, gw, config, plan->record, sizeof(plan->record)) &&
                nft_egress_text(plan->record, false, ipv6_unmakeable() == NULL, plan->text, sizeof(plan->text));
@@ -2859,7 +2865,7 @@ int put_back_running_links(const char *except) {
                     }
                 }
                 char ip[IPV4_TEXT_MAX], mode[NET_MODE_TEXT_MAX];
-                net_mode_text(mode, config.net, config.proxy_port);
+                config_net_text(mode, &config);
                 if (!net_has_rules(config.net)) {
                     /* nothing to put back */
                 } else if (read_container_ip(names[i], ip, sizeof(ip)) != 0 ||

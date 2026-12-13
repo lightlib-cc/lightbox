@@ -49,6 +49,7 @@ lightbox is one statically linked binary with no daemon behind it. Every command
 | The command | The container | Takes on the sandbox and its user, then executes |
 | The monitor, `lightbox-mon` | The host, as root, in the cgroup `lightbox.monitors` | Clones init and is its parent; writes the container's log from a pipe, stamped and capped; once `start` is done, waits for init, clears the container away within a second of its end, starts it again where `--restart` says so, and ends it from the host past its `--ttl` ([The monitor](#monitor)) |
 | The relay of `-p` | The container's network namespace, and the cgroup `lightbox.relay` below the container's, as nobody | Takes each connection of the host's published ports, and copies it to the container's port on the container's loopback |
+| The relay of `--proxy-login` | The same | Takes each connection of the container's to its loopback on the proxy's port, puts the container's login on the head of what it sends, and sends it on to the proxy ([A login at the proxy](networking.html#net-proxy-login)) |
 | The side of a `cp` in the container | The container's cgroup, cgroup, user and mount namespaces, and its root; for a container that does not run, a mount namespace of its own with the container's root mounted | Writes the archive of what is copied out, or settles where a copy in goes and unpacks it ([cp](#cp)) |
 
 `start` does from the host what only the host can do, and init does the rest from inside, where every path means what it means in the container. The two talk over two pipes, and each takes the other's pipe closing as the other being gone. Once the hook has ended, `start` returns, and init goes on with its monitor.
@@ -68,7 +69,7 @@ Every command begins the same way. It makes sure that descriptors 0, 1 and 2 are
 5. **The root as an overlay.** The newest snapshot of the base is looked for in `<lightbox_dir>/bases`, and one is taken if there is none: `cp -a --reflink=auto` of what is in the base, or a plain `cp -a` where that fails, into a directory that gets its name only when it is whole. Then `rootfs/`, which is the overlay's upper layer, `.work` and `.merged` are made, and a child mounts the overlay at `.merged` in a mount namespace of its own, to write the files of step 7 through it. With `--userns`, `rootfs/` is given to the container's root on the host, and the child writes as that uid.
 6. **Or the root as a copy.** With `--copy`, or where step 4 found no overlay: `cp -a --reflink=auto` of what is in the base into `rootfs/`, or a plain `cp -a` where that fails. With `--userns` this comes after a look whether the filesystem takes idmapped mounts at all, so that nothing is copied for a container that could not start.
 7. **The files in `/etc`.** `resolv.conf`, `hostname`, and the image's `hosts` with a line for the container's own name added, at `127.0.1.1` for a container of `--net none`. They are written in the root as the container will see it: through the overlay, or into the copy with every name looked up as a process whose root is `rootfs/` would find it. A link in the image, of `etc` or of one of the three files, cannot send them anywhere else. An `/etc` that is missing is made.
-8. **What goes on record.** `.ip` with the address, unless the container has none; `.resolv` with what went into `resolv.conf`, for `reset` to write again; an id of 16 hex digits from the kernel's random numbers, by which the audit log tells this container from a later one of its name; and `.conf`. Each is written under another name, synced and renamed into place, and `.conf` only after its own reader has read the text back as the configuration it was made from. Last, `.creating` is removed and the removal synced: the container is `stopped`.
+8. **What goes on record.** `.ip` with the address, unless the container has none; `.resolv` with what went into `resolv.conf`, for `reset` to write again; `.proxy-login` with the login of `--proxy-login`, read from its file in step 1's checks; an id of 16 hex digits from the kernel's random numbers, by which the audit log tells this container from a later one of its name; and `.conf`. Each is written under another name, synced and renamed into place, and `.conf` only after its own reader has read the text back as the configuration it was made from. Last, `.creating` is removed and the removal synced: the container is `stopped`.
 
 A step that fails removes the whole directory again and ends `create` with what failed. A `create` that is killed cannot do that: its directory stays, with the mark. Nothing starts such a container. `rm` removes it, and so that a damaged one can always be removed, `rm` needs nothing that is in it. A snapshot that was being taken stays under the name it was being made under, which no container is ever given.
 
@@ -415,7 +416,7 @@ A container that lightbox before 0.5 started, and that still runs, has `.pid`, `
     ├─ web                     a container: limits, device program, init
     │  ├─ exec-4242-981234     an exec: PID and start time of its lightbox
     │  ├─ exec-…
-    │  └─ lightbox.relay       the relay of its published ports
+    │  └─ lightbox.relay       the relays of its published ports and of its login
     └─ db
 ```
 
@@ -480,7 +481,7 @@ A wrong number does not fail to build; it calls another system call. So `make ch
 | `lightbox_fleet.c` | `fleet`: the reader of its file, the questions to the hosts over `ssh` and the strict reading of their answers, the plan, and the changes one by one |
 | `lightbox_image.c` | `export`, the reading of an image for `import` and `base import`, the inflater and the unpacking of its layers, and generations |
 | `lightbox_tar.c` | The tar writer, which writes one tree one way, or one entry under another name for `cp`, and the reader, which unpacks in a process of its own that is held to what unpacking needs |
-| `lightbox_relay.c` | The relay of a container's published ports: the host's sockets that listen, its confinement, and the copying |
+| `lightbox_relay.c` | The relays of a container: of its published ports, the host's sockets that listen, their confinement and the copying; and of its login at its proxy, the file of the login and what the relay reads of a request |
 | `lightbox_gpu.c` | The host's GPUs of `--gpu`, and NVIDIA's libraries of the loaded module's version |
 | `lightbox_json.c` | A strict JSON reader for manifests, indexes and configurations, which refuses a name that is there twice |
 | `lightbox_net.c` | Addresses, the firewall with either backend, `setup`, `reload`, the teardown, and what a start puts in for a container |

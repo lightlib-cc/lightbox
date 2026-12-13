@@ -1816,7 +1816,7 @@ EOF
 # a box the file no longer names stays, and goes with --prune with all it
 # had on the host; and each change is in its host's audit log.
 t_fleet_apply() {
-    local d ip1 ip2 pid
+    local d ip1 ip2 pid rc
     fleet_here fleet one two || return 1
     ip1=$(next_ip) && ip2=$(next_ip) || return 1
     changes() { # host: what was done there, by the words of the log, each with its status
@@ -1851,6 +1851,12 @@ print(" ".join("%s:%d" % (a["argv"][0], b["status"]) for a, b in zip(lines[::2],
     pid=$(on one pid_of fla)
     fleet apply "$d/file" || { cat "$OUT/fleet"; return 1; }
     said 'Plan: 2 same' && said 'Nothing to change: the hosts have the boxes of the file' || return 1
+    # fleet ls (ROADMAP H.6): each running, at its address, as the file has
+    # it; and nothing of it in the audit log, which the line below reads
+    fleet ls "$d/file" || { cat "$OUT/fleet"; return 1; }
+    cat "$OUT/fleet"
+    grep -Eq "^  fla +running +${ip1//./\\.} +[^ ]+ +same\$" "$OUT/fleet" &&
+        grep -Eq "^  flb +running +${ip2//./\\.} +[^ ]+ +same\$" "$OUT/fleet" || { echo "fleet ls does not list them as the file has them"; return 1; }
     [ "$(on one pid_of fla)" = "$pid" ] && [ "$(changes one)" = 'create:0 start:0' ] || { changes one; echo "the second apply did something"; return 1; }
 
     file 'mem = 96M' both > "$d/file"
@@ -1880,6 +1886,21 @@ print(" ".join("%s:%d" % (a["argv"][0], b["status"]) for a, b in zip(lines[::2],
     [ "$(changes one)" = 'create:0 start:0 update:0 stop:0 rm:0 create:0 start:0' ] || { changes one; echo "the log has something else"; return 1; }
     on one lb logs --audit fla | grep -q '"via":"fleet"' || { echo "logs --audit does not show them"; return 1; }
     [ "$(on two state_of flb)" = running ] || { echo "a box the file does not name was touched"; return 1; }
+
+    # fleet exec and logs (ROADMAP H.7): in fla, on its host, with the
+    # command's status, and in that host's audit log with fleet as its via
+    rc=0
+    fleet exec "$d/file" fla -- /bin/sh -c 'echo in fla; exit 3' || rc=$?
+    cat "$OUT/fleet"
+    [ "$rc" = 3 ] && said 'one: in fla' || { echo "fleet exec: $rc"; return 1; }
+    on one lb logs --audit fla | python3 -I -c 'import json, sys
+lines = [json.loads(l) for l in sys.stdin]
+start = [l for l in lines if l.get("via") == "fleet" and l.get("argv") == ["/bin/sh", "-c", "echo in fla; exit 3"]]
+assert len(start) == 1, lines
+assert any(l.get("event") == "end" and l["exec_id"] == start[0]["exec_id"] and l["status"] == 3 for l in lines), lines' ||
+        { on one lb logs --audit fla; echo "not in the audit log with fleet as its via"; return 1; }
+    fleet logs "$d/file" fla || { cat "$OUT/fleet"; echo "fleet logs"; return 1; }
+    ! grep -v '^one: ' "$OUT/fleet" | grep -q . || { cat "$OUT/fleet"; echo "a line of fleet logs without its host"; return 1; }
 
     pid=$(on two pid_of flb)
     on two port_of flb >/dev/null
@@ -3801,15 +3822,34 @@ done
 EOF
 }
 
+# The masks of a box (ROADMAP U.9): a file of /proc that shows or changes
+# the host reads as an empty file of mode 0, which takes no write, where it
+# was /dev/null; /proc/keys is the one written to, which has nothing to take
+# a write either way, and never sysrq-trigger. The kernel's dynamic debug and
+# the serial ports' counts are empty, /proc/driver is read-only, and the
+# place the cover was made in is not left in /dev.
 t_proc_is_masked() {
     up masked || return 1
     script_in masked <<'EOF'
-bad=0
-for f in kcore sysrq-trigger timer_list keys sched_debug; do
+bad=0 seen=""
+for f in kcore sysrq-trigger timer_list keys key-users sched_debug kpageflags slabinfo pagetypeinfo vmallocinfo; do
     [ -e "/proc/$f" ] || continue
-    [ -c "/proc/$f" ] || { echo "/proc/$f is not masked"; bad=1; }
+    seen="$seen $f"
+    what=$(ls -ln "/proc/$f" | awk '{ print $1, $5 }')
+    [ "$what" = "---------- 0" ] || { echo "/proc/$f is not covered by an empty file of mode 0: $what"; bad=1; }
 done
-for d in bus fs irq sys; do
+if [ -e /proc/keys ]; then
+    wrote=$( { printf x >> /proc/keys; } 2>&1 ) && { echo "a write to /proc/keys was taken"; bad=1; }
+    case $wrote in *"Read-only file system"*) ;; *) echo "a write to /proc/keys: $wrote"; bad=1 ;; esac
+fi
+for d in dynamic_debug tty/driver; do
+    [ -d "/proc/$d" ] || continue
+    seen="$seen $d"
+    [ -z "$(ls -A "/proc/$d")" ] || { echo "/proc/$d is not empty"; bad=1; }
+done
+[ ! -e /dev/.lightbox-cover ] || { echo "the place of the cover is left in /dev"; bad=1; }
+echo "covered here:$seen"
+for d in bus driver fs irq sys; do
     [ -d "/proc/$d" ] || continue
     awk -v m="/proc/$d" '$5 == m { found = 1; if ($6 !~ /(^|,)ro(,|$)/) open = 1 } END { exit !found || open }' /proc/self/mountinfo ||
         { echo "/proc/$d is not a read-only mount"; bad=1; }
@@ -4064,6 +4104,169 @@ t_net_proxy() {
     local links=yes
     brnf 1 || { links=no; echo "br_netfilter is not loaded: that a link to it reaches nothing is not tried"; }
     net_proxy x "$links" start
+}
+
+# --net proxy:<address>:<port> (ROADMAP N.7): its proxy on another machine,
+# here at a private address of the namespace that stands for the internet.
+# The box reaches that port of it, through the host, and not another port of
+# it, another address, the gateway, the host or a name server; its variables
+# name it. That namespace knows no way back to the subnet, so an answer from
+# it shows that what the box sent went as the host's. starter: what starts a
+# container.
+net_proxy_far() { # prefix, starter...
+    local p=$1 rc=0 there here tcp53 try v url
+    shift
+    need_nc || return 77
+    need_listeners || return 77
+    private_addresses || return 1
+    box "${p}far" --net "proxy:$PRIVATE:$PROXY_PORT" || return 1
+    [ "$(conf_value "${p}far" net)" = "proxy:$PRIVATE:$PROXY_PORT" ] || { echo "net=$(conf_value "${p}far" net)"; return 1; }
+    there=$(tcp_listener "$PRIVATE" "$PROXY_PORT" 'the proxy there' "$(cat "$T/outside")") &&
+        here=$(tcp_listener 0.0.0.0 "$PROXY_PORT" 'the proxy here') &&
+        tcp53=$(tcp_listener 0.0.0.0 53 'a name server on TCP' "$(cat "$T/outside")") || return 1
+    if "$@" "${p}far"; then
+        for try in 1 2 3 4 5; do
+            answers "${p}far" "$PRIVATE" "$PROXY_PORT" 'the proxy there' && break
+            [ "$try" = 5 ] && { echo "the container did not reach its proxy"; rc=1; }
+            sleep 0.3
+        done
+        [ "$rc" = 0 ] && { rejected "${p}far" "$PRIVATE" && rejected "${p}far" "$OUTSIDE" &&
+            rejected "${p}far" "$GW" "$PROXY_PORT" && rejected "${p}far" 192.0.2.2 "$PROXY_PORT" &&
+            rejected "${p}far" "$PRIVATE_DNS" 53 || { echo "it was not refused within a second"; rc=1; }; }
+        url="http://$PRIVATE:$PROXY_PORT"
+        for v in "HTTP_PROXY=$url" "HTTPS_PROXY=$url" "http_proxy=$url" "https_proxy=$url"; do
+            sh_in "${p}far" env | grep -qxF "$v" || { echo "exec has no $v"; rc=1; }
+        done
+    else
+        rc=1
+    fi
+    kill "$there" "$here" "$tcp53" 2>/dev/null
+    port_free() { ! ss -ltn | grep -q ":$PROXY_PORT "; }
+    wait_until 5 port_free || { echo "the listener on port $PROXY_PORT is still there"; rc=1; }
+    [ "$rc" = 0 ] && lb stop "${p}far" >/dev/null && nothing_left "${p}far"
+}
+t_net_proxy_far() { net_proxy_far x start; }
+
+# A proxy that wants a login, in the place of one, on every address of the
+# host, on port PROXY_PORT: for each connection it writes to its record the
+# request line's method and target and each Proxy-Authorization it was
+# sent, and answers "seen"; a CONNECT it answers with 200, and then with
+# what came through it.
+login_proxy() { # record
+    command -v python3 >/dev/null 2>&1 || return 1
+    cat > "$T/login_proxy.py" <<'PYTHON'
+import socket, sys, threading
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("0.0.0.0", int(sys.argv[1])))
+s.listen(16)
+def one(c):
+    c.settimeout(3)
+    try:
+        head = b""
+        while b"\r\n\r\n" not in head and len(head) < 65536:
+            more = c.recv(4096)
+            if not more:
+                break
+            head += more
+        top, _, rest = head.partition(b"\r\n\r\n")
+        lines = top.split(b"\r\n")
+        said = [l.split(b":", 1)[1].strip() for l in lines[1:] if l.lower().startswith(b"proxy-authorization:")]
+        words = lines[0].split(b" ")
+        with open(sys.argv[2], "ab") as f:
+            f.write(words[0] + b" " + words[1] + b" | " + b",".join(said) + b"\n")
+        if words[0] == b"CONNECT":
+            c.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            while len(rest) < 5:
+                more = c.recv(4096)
+                if not more:
+                    break
+                rest += more
+            c.sendall(b"tunnel: " + rest + b"\n")
+        else:
+            c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nseen\n")
+    except (OSError, IndexError):
+        pass
+    c.close()
+while True:
+    c, _ = s.accept()
+    threading.Thread(target=one, args=(c,), daemon=True).start()
+PYTHON
+    python3 -I "$T/login_proxy.py" "$PROXY_PORT" "$1" >/dev/null 2>&1 &
+    echo $!
+}
+
+# --proxy-login (ROADMAP N.8): two boxes of --net proxy, each with a login of
+# its own, reach a proxy that wants one through the relay on their loopback,
+# which their variables name, the hook's and exec's. The proxy sees each
+# box's own login, once, in the place of the one a box sent; a CONNECT goes
+# with it, and what the box sent after it comes through; TRACE is the
+# relay's to refuse, and never reaches the proxy. Nothing of the login is in
+# a box's files, the hook's environment or what its /proc shows, and a reset
+# keeps it.
+t_proxy_login() {
+    local rc=0 proxy a b
+    need_nc || return 77
+    command -v python3 >/dev/null 2>&1 || { echo "no python3 for the proxy that wants a login"; return 77; }
+    OVERLAY=1
+    printf 'alice:pa ss:1\n' > "$T/alice.login" && printf 'bob:hunter2' > "$T/bob.login" &&
+        chmod 600 "$T/alice.login" "$T/bob.login" || return 1
+    a="Basic $(printf 'alice:pa ss:1' | base64 -w 0)"
+    b="Basic $(printf 'bob:hunter2' | base64 -w 0)"
+    box pla --net "proxy:$PROXY_PORT" --proxy-login "$T/alice.login" &&
+        box plb --net "proxy:$PROXY_PORT" --proxy-login "$T/bob.login" || return 1
+    hook pla <<'EOF'
+env > /hook.env
+EOF
+    : > "$T/proxied"
+    proxy=$(login_proxy "$T/proxied") || return 1
+    start pla && start plb && proxy_login_checks "$a" "$b" || rc=1
+    kill "$proxy" 2>/dev/null
+    port_free() { ! ss -ltn | grep -q ":$PROXY_PORT "; }
+    wait_until 5 port_free || { echo "the proxy on port $PROXY_PORT is still there"; rc=1; }
+    [ "$rc" = 0 ] && lb stop pla >/dev/null && lb stop plb >/dev/null && nothing_left pla && nothing_left plb
+}
+proxy_login_checks() { # the login of pla, of plb
+    local said try v url="http://127.0.0.1:$PROXY_PORT"
+    asked() { sh_in "$1" "printf '$2' | $KIT nc -w 3 127.0.0.1 $PROXY_PORT"; }    # name, what it sends
+    for try in 1 2 3 4 5; do
+        said=$(asked pla 'GET http://example.test/a HTTP/1.1\r\nHost: example.test\r\nProxy-Authorization: Basic Ym94OmJveA==\r\n\r\n')
+        printf '%s\n' "$said" | grep -q '^seen' && break
+        [ "$try" = 5 ] && { echo "pla had no answer through its relay: $said"; return 1; }
+        sleep 0.3
+    done
+    said=$(asked plb 'GET http://example.test/b HTTP/1.1\r\nHost: example.test\r\n\r\n')
+    printf '%s\n' "$said" | grep -q '^seen' || { echo "plb had no answer through its relay: $said"; return 1; }
+    said=$(asked pla 'CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\nhello')
+    printf '%s\n' "$said" | grep -q '^tunnel: hello' || { echo "the CONNECT of pla: $said"; return 1; }
+    said=$(asked pla 'TRACE http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n')
+    printf '%s\n' "$said" | grep -q '^HTTP/1.1 405 ' || { echo "TRACE was not refused: $said"; return 1; }
+    said=$(cat "$T/proxied")
+    printf 'the proxy saw:\n%s\n' "$said"
+    printf '%s\n' "$said" | grep -qxF "GET http://example.test/a | $1" &&
+        printf '%s\n' "$said" | grep -qxF "GET http://example.test/b | $2" &&
+        printf '%s\n' "$said" | grep -qxF "CONNECT example.test:443 | $1" &&
+        ! printf '%s\n' "$said" | grep -q 'TRACE\|Ym94OmJveA==\|,' ||
+        { echo "the proxy did not see each box's own login, and that alone"; return 1; }
+    for v in "HTTP_PROXY=$url" "HTTPS_PROXY=$url" "http_proxy=$url" "https_proxy=$url"; do
+        sh_in pla env | grep -qxF "$v" || { echo "exec has no $v"; return 1; }
+        sh_in pla 'cat /hook.env' | grep -qxF "$v" || { echo "the hook had no $v"; return 1; }
+    done
+    # nothing of it in the box
+    ! grep -rqaF -e 'pa ss:1' -e "${1#Basic }" --exclude=.proxy-login "$C/pla" ||
+        { echo "the login is in the box's files, or in its log"; return 1; }
+    said=$(sh_in pla 'cat /proc/[0-9]*/environ /proc/[0-9]*/cmdline /hook.env 2>/dev/null' | tr '\0' '\n')
+    ! printf '%s\n' "$said" | grep -qF -e 'pa ss:1' -e "${1#Basic }" || { echo "the login is in what the box sees"; return 1; }
+    # a reset keeps it
+    : > "$T/proxied"
+    lb stop pla >/dev/null && lb reset pla >/dev/null && start pla || return 1
+    for try in 1 2 3 4 5; do
+        said=$(asked pla 'GET http://example.test/c HTTP/1.1\r\nHost: example.test\r\n\r\n')
+        printf '%s\n' "$said" | grep -q '^seen' && break
+        [ "$try" = 5 ] && { echo "pla had no answer after a reset: $said"; return 1; }
+        sleep 0.3
+    done
+    grep -qxF "GET http://example.test/c | $1" "$T/proxied" || { cat "$T/proxied"; echo "a reset took the login"; return 1; }
 }
 
 # contrib/proxy/squid.conf (ROADMAP 8.6), as it is but for where it listens,
@@ -4600,6 +4803,31 @@ t_overlay_root() {
 # create made it, and its volume as the container left it. A container
 # marked as half made, as a reset cut short leaves it, is not started, and
 # reset makes it whole. A copy of its base is refused, and runs on.
+# create --env (ROADMAP N.6): the hook and every exec have the box's own
+# variables, which replace lightbox's own, as HOME here; exec's --env replaces
+# them in turn; and a reset keeps them, as they are the box's and not of its
+# files. An overlay, as a copy has nothing to be reset to.
+t_box_env() {
+    local said
+    OVERLAY=1
+    box benv --env A=box --env 'B=two words' --env HOME=/srv || return 1
+    hook benv <<'EOF'
+env > /hook.env
+EOF
+    start benv || return 1
+    said=$(sh_in benv 'cat /hook.env')
+    printf '%s\n' "$said" | grep -qx 'A=box' && printf '%s\n' "$said" | grep -qx 'B=two words' &&
+        printf '%s\n' "$said" | grep -qx 'HOME=/srv' || { echo "the hook had: $said"; return 1; }
+    said=$(sh_in benv env)
+    printf '%s\n' "$said" | grep -qx 'A=box' && printf '%s\n' "$said" | grep -qx 'B=two words' &&
+        [ "$(printf '%s\n' "$said" | grep '^HOME=')" = HOME=/srv ] || { echo "exec had: $said"; return 1; }
+    said=$(lb exec benv --env A=command -- env </dev/null | grep '^A=')
+    [ "$said" = A=command ] || { echo "--env did not replace it: $said"; return 1; }
+    lb stop benv >/dev/null && lb reset benv >/dev/null && start benv || return 1
+    sh_in benv env | grep -qx 'A=box' || { echo "a reset took it"; return 1; }
+    lb stop benv >/dev/null && nothing_left benv
+}
+
 t_reset() {
     local said etc own owner
     OVERLAY=1
@@ -5398,6 +5626,12 @@ t_nft_net_outside() {
 t_nft_net_proxy() {
     nft_setup nftprx || return $?
     net_proxy g yes with_alt_start
+}
+
+# --net proxy:<address>:<port> with firewall_backend = nftables (ROADMAP N.7)
+t_nft_net_proxy_far() {
+    nft_setup nftfar || return $?
+    net_proxy_far h with_alt_start
 }
 with_alt_start() { LIGHTBOX_CONFIG="$ALT_CONF" start "$1"; }
 
@@ -6248,6 +6482,8 @@ if [ "$MODE" = inside ]; then
     check 'a container of --net outside reaches the outside and its name server, and nothing else' t_net_outside
     check 'a container of --net none has loopback and nothing else'      t_net_none
     check 'a container of --net proxy reaches its proxy and nothing else, and has its variables' t_net_proxy
+    check 'a container of --net proxy:<address>:<port> reaches that proxy, through the host, and nothing else' t_net_proxy_far
+    check "a box's own login is put on what it sends its proxy, by a relay, and the box holds none of it" t_proxy_login
     check 'contrib/proxy: Squid lets on the names of its list and looks up no other' t_proxy_example
     check 'a container of --net nat reaches the bridge address'          t_reaches_gateway
     check 'a container reaches an outside address through address translation' t_reaches_outside
@@ -6274,6 +6510,7 @@ if [ "$MODE" = inside ]; then
     check 'nftables: linked containers reach each other without br_netfilter, a third neither' t_nft_links_without_brnf
     check 'nftables: a container of --net outside reaches the outside and its name server, and nothing else' t_nft_net_outside
     check 'nftables: a container of --net proxy reaches its proxy and nothing else' t_nft_net_proxy
+    check 'nftables: a container of --net proxy:<address>:<port> reaches that proxy and nothing else' t_nft_net_proxy_far
     check 'iptables: a box of --ipv6 has IPv6 under the rules of its --net and its links, and others none' t_ipv6
     check 'iptables: what the host routes back into the bridge from a box'"'"'s IPv6 address is dropped' t_ipv6_routed_back
     check 'nftables: a box of --ipv6 has IPv6 under the rules of its --net, and others none' t_nft_ipv6
@@ -6299,6 +6536,7 @@ if [ "$MODE" = inside ]; then
     check 'a container overlays a snapshot of its base, and keeps its own files apart' t_overlay_root
     check '--copy makes a container a copy of its base'                   t_copy_root
     check "reset makes a container's root its base's again, and keeps its volume" t_reset
+    check "a box's create --env is its hook's and every exec's, under exec's own, and a reset keeps it" t_box_env
     check 'base ls, base rm and base add manage the snapshots'            t_base_commands
     check 'export writes a container that ran as an image: its snapshot, and its own files and marks' t_export
     check 'import makes a container of an image that shows what the exported one showed' t_import

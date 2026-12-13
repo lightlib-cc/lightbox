@@ -26,7 +26,7 @@
 
 /* What --version says: the release, set when it is tagged, and "-dev" after
  * it on the way to the next one. */
-#define LIGHTBOX_VERSION "0.13.0"
+#define LIGHTBOX_VERSION "0.14.0-dev"
 
 #define MAX_PATH         512
 #define NAME_MAX_LEN     30
@@ -36,13 +36,18 @@
 #define MAX_DNS          3       /* as many as a resolver reads from resolv.conf */
 #define MAX_PORTS        16      /* -p of create (ROADMAP N.1) */
 #define PORT_TEXT_MAX    24      /* "255.255.255.255:65535:65535" and its NUL */
+#define MAX_BOX_ENV      32      /* --env of create (ROADMAP N.6) */
+#define BOX_ENV_MAX      1024    /* one KEY=VALUE of it, and its NUL */
+#define PROXY_LOGIN_MAX  256     /* --proxy-login's <user>:<password> (ROADMAP N.8) */
+#define PROXY_LOGIN_B64  344     /* the same in base64, as Basic sends it: 4 for each 3 */
 
 /* What a container may reach (ROADMAP 8.5, 8.6): today's network, the
  * internet and its name servers only, nothing at all, or one port of the
- * gateway, where a proxy listens. A .conf without the line is of a container
- * made before 0.8, which has today's. */
+ * gateway, or since 0.14 of another machine (ROADMAP N.7), where a proxy
+ * listens. A .conf without the line is of a container made before 0.8,
+ * which has today's. */
 enum { NET_NAT = 0, NET_OUTSIDE = 1, NET_NONE = 2, NET_PROXY = 3 };
-#define NET_MODE_TEXT_MAX 12    /* "proxy:65535" and its NUL */
+#define NET_MODE_TEXT_MAX 28    /* "proxy:255.255.255.255:65535" and its NUL */
 
 /* What a box's monitor does when the box ends by itself (ROADMAP M.2): no
  * restart; one after an end that was a failure, at most a number of times in
@@ -213,7 +218,9 @@ typedef struct {
     bool read_only;
     bool seccomp_allow;         /* the allow-list profile; false: the deny-list */
     int  net;                   /* NET_NAT, NET_OUTSIDE, NET_NONE or NET_PROXY */
-    int  proxy_port;            /* NET_PROXY: the port of the gateway its proxy listens on */
+    int  proxy_port;            /* NET_PROXY: the port its proxy listens on */
+    char proxy_addr[16];        /* NET_PROXY: its proxy's address, as format_ipv4 writes it, or "" for
+                                 * the gateway's (ROADMAP N.7) */
     int  ndns;                  /* the name servers create gave it, which outside lets it ask */
     char dns[MAX_DNS][16];
     char base[13];              /* the snapshot it overlays; empty: a copy of its base */
@@ -239,6 +246,10 @@ typedef struct {
     port_spec ports[MAX_PORTS];
     int  nlinks;
     char links[MAX_LINKS][NAME_MAX_LEN + 1];
+    int  nenv;                  /* --env of create: KEY=VALUE for the hook and every exec (ROADMAP N.6) */
+    char env[MAX_BOX_ENV][BOX_ENV_MAX];
+    bool proxy_login;           /* --proxy-login: a relay of its own puts its login on what it sends
+                                 * its proxy; the login is in .proxy-login, never here (ROADMAP N.8) */
 } container_config;
 
 #define CONTAINER_CONFIG_VERSION 1
@@ -258,10 +269,13 @@ typedef struct {
 [[nodiscard]] bool parse_oom_score(const char *text, int *out);
 /* "allow" or "deny", the seccomp profile, as an option and the file give it */
 [[nodiscard]] bool parse_seccomp_profile(const char *text, bool *allow);
-/* "nat", "outside", "none" or "proxy:<port>", as --net and the file give it,
- * and the text of one */
-[[nodiscard]] bool parse_net_mode(const char *text, int *mode, int *proxy_port);
-void net_mode_text(char out[NET_MODE_TEXT_MAX], int mode, int proxy_port);
+/* "nat", "outside", "none", "proxy:<port>" or "proxy:<address>:<port>", as
+ * --net and the file give it, into the config's net, proxy_port and
+ * proxy_addr: NULL, or what is wrong with it, NET_MODE_WRONG where it is none
+ * of them; and the text of a config's */
+#define NET_MODE_WRONG "net is not nat, outside, none, proxy:<port> or proxy:<address>:<port>"
+[[nodiscard]] const char *config_set_net(container_config *config, const char *text);
+void config_net_text(char out[NET_MODE_TEXT_MAX], const container_config *config);
 /* "no", "always", "on-failure" or "on-failure:<n>", n from 1 to
  * RESTART_TRIES_MAX, as --restart and the file give it, and the text of one,
  * which always names n */
@@ -295,6 +309,8 @@ void restart_policy_text(char out[RESTART_TEXT_MAX], int policy, int tries);
 [[nodiscard]] const char *parse_port_spec(const char *spec, port_spec *port);
 void port_spec_text(char out[PORT_TEXT_MAX], const port_spec *port);
 [[nodiscard]] const char *config_add_port(container_config *config, const port_spec *port);
+/* A KEY=VALUE of create's --env, held to what a .conf line can be (ROADMAP N.6). */
+[[nodiscard]] const char *config_add_env(container_config *config, const char *text);
 
 /* nobody's uid and gid, which a host tool and the relay of a box's ports run as */
 #define NOBODY_ID 65534u
@@ -313,6 +329,45 @@ int relay_port_of(int32_t fd);
 [[noreturn]] void relay_run(const int32_t *listeners, const uint16_t *box_ports, int n, int32_t netns, int32_t ready);
 
 /*
+ * The relay of a box's login at its proxy (lightbox_relay.c, ROADMAP N.8).
+ *
+ * proxy_login_read: the login of a file of --proxy-login, a line of
+ * <user>:<password>, into out in base64, as Basic sends it; NULL, or why not,
+ * which never says what the file holds. proxy_login_b64_ok: whether a text is
+ * one that it wrote.
+ *
+ * proxy_head_read: the head of a request the box sent, in[0..len): whether it
+ * is all there, and what the proxy is sent in its place, in out, its
+ * Proxy-Authorization the relay's own, Basic <login>. A head that is not one
+ * whose end and whose body's end the relay and any proxy see alike, or that
+ * would have the login shown back, is refused, with the status to answer.
+ *
+ * proxy_relay_run, in a process of its own that holds nothing else: what
+ * comes to listener goes to to_addr:to_port, once it is confined, which it
+ * says by a byte on ready, with login, which it writes over once it has its
+ * own copy. It ends only with an error.
+ */
+#define PROXY_HEAD_MAX 8192     /* a head the box sends, its empty line's included */
+#define PROXY_AUTH_HEADER "Proxy-Authorization: Basic "
+#define PROXY_OUT_MAX  (PROXY_HEAD_MAX + sizeof(PROXY_AUTH_HEADER "\r\n") - 1 + PROXY_LOGIN_B64 + \
+                        sizeof("Connection: close\r\n") - 1)
+enum proxy_kind { PROXY_MORE, PROXY_REFUSED, PROXY_TUNNEL, PROXY_REQUEST };
+typedef struct {
+    enum proxy_kind kind;
+    uint32_t    head;       /* the bytes of the box's head, to the end of its empty line */
+    uint32_t    out;        /* the bytes of out */
+    uint64_t    body;       /* PROXY_REQUEST: its Content-Length, or 0 */
+    int         status;     /* PROXY_REFUSED: 400, 405, 431 or 501 */
+    const char *why;        /* PROXY_REFUSED: why, for the box */
+} proxy_head;
+[[nodiscard]] const char *proxy_login_read(const char *path, char out[PROXY_LOGIN_B64 + 1]);
+bool proxy_login_b64_ok(const char *text);
+proxy_head proxy_head_read(const uint8_t *in, uint32_t len, const char *login, uint8_t out[PROXY_OUT_MAX]);
+[[noreturn]] void proxy_relay_run(int32_t listener, uint32_t to_addr, uint16_t to_port, char *login, int32_t ready);
+/* Write zeros over a secret, which no compiler leaves out */
+void secret_wipe(void *p, size_t n);
+
+/*
  * create's options as they were given (lightbox.c), before anything is asked
  * of a host: cfg has what they say, with no default of lightbox.conf's and
  * nothing of --profile agent's agent_* settings. The texts are the
@@ -326,6 +381,7 @@ typedef struct {
     const char *rootfs;         /* --rootfs; NULL: lightbox.conf's */
     const char *base_id;        /* --base */
     const char *workspace;
+    const char *proxy_login;    /* --proxy-login: the file of the login, which create reads */
     bool net_given;
     bool agent;                 /* --profile agent */
     bool full_copy;             /* --copy */
@@ -1153,6 +1209,8 @@ void container_firewall_path(char *buf, const char *name);
 /* <run_dir>/<name>/egress: the same, for the rules of --net outside */
 void container_egress_path(char *buf, const char *name);
 void container_conf_path(char *buf, const char *name);
+/* .proxy-login: the login of --proxy-login, which start alone reads (ROADMAP N.8) */
+void container_login_path(char *buf, const char *name);
 void container_creating_path(char *buf, const char *name);
 /* .resolv: what create wrote in its resolv.conf, which reset writes again */
 void container_resolv_path(char *buf, const char *name);
