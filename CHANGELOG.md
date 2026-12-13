@@ -4,7 +4,7 @@ What changed for someone who uses lightbox, newest first. `ROADMAP.md` has the r
 
 ## 0.14.0
 
-Not tagged yet: what is written of the next release so far.
+What a box reaches, and a fleet you can look into. `create --env KEY=VALUE` gives a box variables of its own, for its hook and every `exec`, which `inspect` names and never shows. `--net proxy:<address>:<port>` keeps a box to a proxy on another machine, reached as the host, for a fleet whose hosts share one. `create --proxy-login <file>` gives a box of `--net proxy` a login at its proxy that the box never holds: a relay of the box's own puts it on what the box sends. `lightbox fleet ls <file>` lists the boxes of each host of a fleet, and `fleet exec` and `fleet logs` run a command in a box and print its log, on each host the file puts it on; none of them changes a box. The masks of `/proc` are an empty file that takes no write, where they were `/dev/null`, and cover the files that the host's uid 0 reads or writes with no capability, `/proc/dynamic_debug` among them. The binary is 610,216 bytes on x86_64, where 0.13.0's was 579,336. One change may need you: a program in a box that reads a masked file of `/proc` as another user than root is refused, where it read nothing.
 
 ### Added
 
