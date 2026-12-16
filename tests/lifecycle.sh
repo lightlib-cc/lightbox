@@ -514,6 +514,49 @@ PYTHON
     echo $!
 }
 
+# A UDP listener that answers each datagram with a line, what it got and the
+# address it came from. Its PID, or nothing without python3. With a
+# namespace's PID, in that namespace's network.
+udp_listener() { # address port line [pid of the namespace]
+    command -v python3 >/dev/null 2>&1 || return 1
+    [ -e "$T/udp_listener.py" ] || cat > "$T/udp_listener.py" <<'PYTHON'
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind((sys.argv[1], int(sys.argv[2])))
+while True:
+    q, peer = s.recvfrom(65536)
+    s.sendto(sys.argv[3].encode() + b": " + q + b" from " + peer[0].encode(), peer)
+PYTHON
+    if [ -n "${4:-}" ]; then
+        nsenter -t "$4" -n python3 -I "$T/udp_listener.py" "$1" "$2" "$3" >/dev/null 2>&1 &
+    else
+        python3 -I "$T/udp_listener.py" "$1" "$2" "$3" >/dev/null 2>&1 &
+    fi
+    echo $!
+}
+
+# A datagram to that address and port, from a socket connected there, which
+# takes an answer from that address alone: the answer that came within 3 s,
+# or nothing. With a namespace's PID, from that namespace's network.
+udp_ask() { # address port text [pid of the namespace]
+    [ -e "$T/udp_ask.py" ] || cat > "$T/udp_ask.py" <<'PYTHON'
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.connect((sys.argv[1], int(sys.argv[2])))
+s.settimeout(3)
+s.send(sys.argv[3].encode())
+try:
+    print(s.recv(65536).decode())
+except OSError:
+    pass
+PYTHON
+    if [ -n "${4:-}" ]; then
+        nsenter -t "$4" -n python3 -I "$T/udp_ask.py" "$1" "$2" "$3" 2>/dev/null
+    else
+        python3 -I "$T/udp_ask.py" "$1" "$2" "$3" 2>/dev/null
+    fi
+}
+
 # Whether bridged traffic passes through iptables in this network namespace.
 # Fails when the kernel cannot do it (br_netfilter is not loaded).
 brnf() { # 0 | 1
@@ -3095,25 +3138,36 @@ assert b["event"] == "end" and b["status"] == 0 and b["exec_id"] == a["exec_id"]
 # through the relay, which connects on the box's loopback, so that what the
 # box serves on its loopback alone is reached too. On 127.0.0.1 unless told:
 # the host reaches it there, and the namespace that stands for the internet
-# does not; on 0.0.0.0 that namespace does. The relay is nobody, with no
-# capability, under its filter and no_new_privs, in lightbox.relay below the
-# box's cgroup and in the box's network, and in no namespace of the box's
-# processes besides: they cannot see it. A port in use refuses a second
-# box's start, which leaves nothing. A stop ends the relay and frees the port.
+# does not; on 0.0.0.0 that namespace does. The same of UDP ports (ROADMAP
+# N.10), on the port numbers of the TCP ones: the box gets each datagram from
+# its loopback, and the answer comes back from the address it was sent to,
+# which a connected socket takes alone: on a second address of the host's
+# too, where the routes would answer from the first. The relay is nobody,
+# with no capability, under its filter and no_new_privs, in lightbox.relay
+# below the box's cgroup and in the box's network, and in no namespace of the
+# box's processes besides: they cannot see it. A port in use, TCP's or UDP's,
+# refuses a second box's start, which leaves nothing. A stop ends the relay
+# and frees the ports.
 t_publish() {
     need_nc || return $?
     need_listeners || return $?
-    local pid relay said near far hp=18080 any=18443 out rc=0
-    box pub -p "$hp:8000" -p "0.0.0.0:$any:8001" && start pub || return 1
+    local pid relay said near far unear ufar hp=18080 any=18443 out rc=0
+    box pub -p "$hp:8000" -p "0.0.0.0:$any:8001" -p "$hp:8002/udp" -p "0.0.0.0:$any:8003/udp" && start pub || return 1
     grep -qx "Port 127.0.0.1:$hp of the host reaches its port 8000" "$OUT/pub.start" &&
-        grep -qx "Port 0.0.0.0:$any of the host reaches its port 8001" "$OUT/pub.start" ||
+        grep -qx "Port 0.0.0.0:$any of the host reaches its port 8001" "$OUT/pub.start" &&
+        grep -qx "UDP port 127.0.0.1:$hp of the host reaches its UDP port 8002" "$OUT/pub.start" &&
+        grep -qx "UDP port 0.0.0.0:$any of the host reaches its UDP port 8003" "$OUT/pub.start" ||
         { echo "start does not say what it publishes"; return 1; }
     pid=$(pid_of pub)
     # in the box's network: one on its loopback alone, one on every address of it
     near=$(tcp_listener 127.0.0.1 8000 'from the box' "$pid") || return 1
     far=$(tcp_listener 0.0.0.0 8001 'from the box, on every address' "$pid") || { kill "$near"; return 1; }
+    unear=$(udp_listener 127.0.0.1 8002 'UDP of the box' "$pid") || { kill "$near" "$far"; return 1; }
+    ufar=$(udp_listener 0.0.0.0 8003 'UDP of the box, on every address' "$pid") || { kill "$near" "$far" "$unear"; return 1; }
     listening() { nsenter -t "$pid" -n ss -ltn | grep -q ":$1 "; }
-    wait_until 5 listening 8000 && wait_until 5 listening 8001 || { echo "the listeners in the box did not come up"; rc=1; }
+    bound() { nsenter -t "$pid" -n ss -lun | grep -q ":$1 "; }
+    wait_until 5 listening 8000 && wait_until 5 listening 8001 && wait_until 5 bound 8002 && wait_until 5 bound 8003 ||
+        { echo "the listeners in the box did not come up"; rc=1; }
     out=$(cat "$T/outside")
     if [ $rc = 0 ]; then
         said=$("$BB" nc -w 3 127.0.0.1 "$hp" </dev/null 2>&1)
@@ -3128,6 +3182,29 @@ t_publish() {
         said=$(nsenter -t "$out" -n "$BB" nc -w 3 192.0.2.2 "$any" </dev/null 2>&1)
         echo "the outside, 192.0.2.2:$any: ${said:-no answer}"
         [ "$said" = 'from the box, on every address' ] || rc=1
+        # UDP: what the box got, and from where
+        said=$(udp_ask 127.0.0.1 "$hp" one)
+        echo "the host, UDP 127.0.0.1:$hp: ${said:-no answer}"
+        [ "$said" = 'UDP of the box: one from 127.0.0.1' ] || rc=1
+        said=$(udp_ask 127.0.0.1 "$any" two)
+        echo "the host, UDP 127.0.0.1:$any: ${said:-no answer}"
+        [ "$said" = 'UDP of the box, on every address: two from 127.0.0.1' ] || rc=1
+        said=$(udp_ask 192.0.2.2 "$hp" three "$out")
+        echo "the outside, UDP 192.0.2.2:$hp: ${said:-no answer}"
+        [ -z "$said" ] || { echo "a UDP port on 127.0.0.1 was reached from beyond the host"; rc=1; }
+        said=$(udp_ask 192.0.2.2 "$any" four "$out")
+        echo "the outside, UDP 192.0.2.2:$any: ${said:-no answer}"
+        [ "$said" = 'UDP of the box, on every address: four from 127.0.0.1' ] || rc=1
+        # a second address of the host's, which the routes would not answer from
+        if ip addr add 192.0.2.3/24 dev "$WAN"; then
+            said=$(udp_ask 192.0.2.3 "$any" five "$out")
+            echo "the outside, UDP 192.0.2.3:$any: ${said:-no answer}"
+            [ "$said" = 'UDP of the box, on every address: five from 127.0.0.1' ] ||
+                { echo "the answer did not come from the address it was sent to"; rc=1; }
+            ip addr del 192.0.2.3/24 dev "$WAN"
+        else
+            echo "the host was not given a second address"; rc=1
+        fi
     fi
     # the relay
     relay=$(cat "$CG/pub/lightbox.relay/cgroup.procs" 2>/dev/null)
@@ -3144,7 +3221,7 @@ t_publish() {
             [ "$(readlink "/proc/$relay/ns/mnt")" != "$(readlink "/proc/$pid/ns/mnt")" ] ||
             { echo "the relay is in a namespace of the box's processes"; rc=1; }
     fi
-    # a second box on that port: refused, and nothing of it is left
+    # a second box on that port, TCP's or UDP's: refused, and nothing of it is left
     if box pub2 -p "$hp:9000"; then
         said=$(lb start pub2 2>&1 </dev/null) && { echo "a second box took the port"; rc=1; }
         printf '%s\n' "$said"
@@ -3153,11 +3230,19 @@ t_publish() {
     else
         rc=1
     fi
-    kill "$near" "$far" 2>/dev/null
+    if box pub3 -p "0.0.0.0:$hp:9001/udp"; then
+        said=$(lb start pub3 2>&1 </dev/null) && { echo "a second box took the UDP port"; rc=1; }
+        printf '%s\n' "$said"
+        case $said in *"the host's port of -p 0.0.0.0:$hp:9001/udp is in use"*) ;; *) rc=1 ;; esac
+        nothing_left pub3 >/dev/null || { nothing_left pub3; rc=1; }
+    else
+        rc=1
+    fi
+    kill "$near" "$far" "$unear" "$ufar" 2>/dev/null
     # a stop ends the relay, and the port is free
     lb stop pub >/dev/null || return 1
     [ -z "$relay" ] || wait_until 5 gone "$relay" || ! alive "$relay" || { echo "the relay $relay outlived its box"; rc=1; }
-    port_free() { ! ss -ltn | grep -q "127.0.0.1:$hp "; }
+    port_free() { ! ss -ltn | grep -q "127.0.0.1:$hp " && ! ss -lun | grep -q "127.0.0.1:$hp "; }
     wait_until 5 port_free || { echo "the host's port $hp is still taken"; rc=1; }
     nothing_left pub >/dev/null || { nothing_left pub; rc=1; }
     return $rc

@@ -491,10 +491,62 @@ static void check_unpack(void) {
     said("process that unpacks", v, f);
 }
 
+/* The relay of a box's ports (ROADMAP N.1, N.10): the calls of its table and
+ * no other, and socket of AF_INET and of TCP's type, and of UDP's only for a
+ * relay of datagrams, whatever the other arguments are */
+static void check_relay(bool datagrams) {
+    const char *which = datagrams ? "relay of UDP ports too" : "relay of TCP ports";
+    prog_len = lb_seccomp_build_relay(prog, datagrams);
+    if (prog_len != LB_SECCOMP_RELAY_PROG_LEN) {
+        printf("  %s %s: built %zu instructions, its length says %zu\n", TARGET, which, prog_len,
+               (size_t)LB_SECCOMP_RELAY_PROG_LEN);
+        failures++;
+        return;
+    }
+    unsigned long v = verdicts, f = failures;
+    check_head();
+    for (uint32_t nr = 0; nr < NR_LIMIT; nr++) {
+        if (nr == LB_SECCOMP_NR_SOCKET)
+            continue;
+        struct data d = { .nr = nr, .arch = LB_SECCOMP_AUDIT_ARCH };
+        uint32_t want = in_table(LB_SECCOMP_RELAY_TABLE, LB_SECCOMP_RELAY_TABLE_LEN, nr) ? LB_SECCOMP_RET_ALLOW
+                                                                                          : LB_SECCOMP_RET_KILL_PROCESS;
+        expect("a call of the relay", &d, want);
+        for (int i = 0; i < 6; i++)
+            d.args[i] = UINT64_MAX;
+        expect("a call of the relay, with arguments", &d, want);
+    }
+    /* AF_PACKET is 17, which the header does not name */
+    static const uint32_t families[] = { LB_SECCOMP_AF_INET, LB_SECCOMP_AF_INET6, LB_SECCOMP_AF_UNIX,
+                                         LB_SECCOMP_AF_NETLINK, 17, 0 };
+    static const uint32_t types[] = { LB_SECCOMP_RELAY_SOCKET_TYPE, LB_SECCOMP_RELAY_DATAGRAM_TYPE, 1, 2,
+                                      3 | 04000U | 02000000U, 5 | 04000U | 02000000U, 0 };
+    for (size_t i = 0; i < sizeof(families) / sizeof(families[0]); i++)
+        for (size_t t = 0; t < sizeof(types) / sizeof(types[0]); t++) {
+            bool allowed = families[i] == LB_SECCOMP_AF_INET &&
+                           (types[t] == LB_SECCOMP_RELAY_SOCKET_TYPE ||
+                            (datagrams && types[t] == LB_SECCOMP_RELAY_DATAGRAM_TYPE));
+            struct data d = { .nr = LB_SECCOMP_NR_SOCKET, .arch = LB_SECCOMP_AUDIT_ARCH,
+                              .args = { families[i], types[t], 0, UINT64_MAX, UINT64_MAX, UINT64_MAX } };
+            expect(allowed ? "a socket the relay makes" : "a socket the relay never makes", &d,
+                   allowed ? LB_SECCOMP_RET_ALLOW : LB_SECCOMP_RET_KILL_PROCESS);
+        }
+    /* what it never does */
+    static const uint32_t never[] = { LB_SECCOMP_NR_EXECVE, LB_SECCOMP_NR_IOCTL, LB_SECCOMP_NR_CLONE,
+                                      LB_SECCOMP_NR_MMAP, LB_SECCOMP_NR_SOCKETPAIR, LB_SECCOMP_NR_SETSOCKOPT };
+    for (size_t i = 0; i < sizeof(never) / sizeof(never[0]); i++) {
+        struct data d = { .nr = never[i], .arch = LB_SECCOMP_AUDIT_ARCH };
+        expect("a call the relay never makes", &d, LB_SECCOMP_RET_KILL_PROCESS);
+    }
+    said(which, v, f);
+}
+
 int main(void) {
     check_tables();
     check_program(0);
     check_program(1);
     check_unpack();
+    check_relay(false);
+    check_relay(true);
     return failures ? 1 : 0;
 }

@@ -475,7 +475,7 @@ The keys, in the order the file has them:
 | `workdir` | With `--workspace`: `/workspace`, where an `exec` without `--workdir` runs |
 | `vol` | Once for each volume, in the order they are mounted: `<src>:<dst>` or `<src>:<dst>:ro` |
 | `device` | Once for each device of `--device`: `<host>:<path>` or `<host>:<path>:ro`, the path in the container always named |
-| `port` | Once for each port of `-p`: `<address>:<host port>:<box port>`, the address always named, `127.0.0.1` where `-p` gave none |
+| `port` | Once for each port of `-p`: `<address>:<host port>:<box port>`, and `/udp` after a UDP port's, the address always named, `127.0.0.1` where `-p` gave none |
 | `link` | Once for each link: the name of the container linked to |
 
 What `--profile agent` gave a box is in the file under each setting's own key, with `profile=agent` beside them, so a later change to the `agent_*` settings, or to what the profile means, changes no box that is there.

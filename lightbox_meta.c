@@ -500,6 +500,7 @@ static void report_ports(struct report *r, const container_config *config) {
         json_key("address", true);    json_string(addr);
         json_key("host_port", false); lc_print_unsigned(STDOUT, config->ports[i].host_port);
         json_key("box_port", false);  lc_print_unsigned(STDOUT, config->ports[i].box_port);
+        json_key("protocol", false);  json_string(config->ports[i].udp ? "udp" : "tcp");
         lc_print_char(STDOUT, '}');
     }
     lc_print_char(STDOUT, ']');

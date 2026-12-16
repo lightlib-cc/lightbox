@@ -42,7 +42,7 @@ lightbox fleet ─── ssh, as you ───▶ sshd ─── the account ─
 | Your machine | lightbox 0.13.0 or later, and `ssh` in your `PATH`. `fleet` is run as you and not as root, reads no `lightbox.conf`, and needs nothing else of [what a host needs](guide.html#requirements) |
 | A host, for `fleet plan` | lightbox 0.12.0 or later, and an account you reach with `ssh` |
 | A host, for `fleet apply` and for a box with `image` | lightbox 0.13.0 or later |
-| A host, for an image of a registry's | `skopeo` as well |
+| A host, for an image of a registry's | `skopeo` as well, which `fleet plan` runs there before anything is changed, since 0.14.1 |
 
 ### The account on a host {#account}
 
@@ -178,6 +178,7 @@ A file has at most 64 hosts, 512 boxes and 64 images, and 256 KB.
 - **What it is made of** is one of `image`, `rootfs` and `base`, the last two as `create` has them. Without any, it is the host's own default base.
 - **Paths are the host's,** in `rootfs`, `vol` and every other option. `image` alone is a path here.
 - **`vol`, `device`, `link`, `dns`, `publish` and `env` can be there several times,** a line for each. Any other key twice is an error.
+- **`publish = 0.0.0.0:53:53/udp`** is a UDP port, since 0.14.1, and needs 0.14.1 on its host: an older lightbox refuses it at `apply`'s `create`. The ports of a host before 0.14.1 are TCP's, which is all it has.
 - **`env = KEY=VALUE`** is a variable of the box's own, since 0.14 ([Its variables](commands.html#create-env)). The host says each by its name and the SHA-256 of `KEY=VALUE`, never by its value, and the plan says one that differs by its name alone: `env ~HTTPS_PROXY` for another value, `+` and `-` for one that is new and one that goes. A value is a word that a shell reads as it is: no quote, backslash, `!` or character that is not ASCII.
 - **`proxy-login = <file>`** names a file on the host, since 0.14 ([A login at the proxy](networking.html#net-proxy-login)). The host says whether a box has a login and never the login, so the plan holds the file to that alone: `proxy-login false -> true`, and the other way round, are a remake. A new login in the file on the host is not seen; `--remake` makes the box again with it.
 - **`restart` is `always`** unless the file says otherwise, so that a box that ends by itself is started again. For the host's boot to start it too, [enable `lightbox boot`](guide.html#boot) there.
@@ -189,7 +190,7 @@ A file has at most 64 hosts, 512 boxes and 64 images, and 256 KB.
 lightbox fleet plan <file> [--prune] [--prune-images]
 ```
 
-Asks each host for its boxes and its images, and prints one line for each: a word, the name, and why. It changes nothing on any host.
+Asks each host for its boxes and its images, and one that is to copy an image of a registry's whether its [`skopeo`](#images) runs, and prints one line for each box and image: a word, the name, and why. It changes nothing on any host.
 
 {.ref}
 | Word | What it means |
@@ -265,7 +266,7 @@ A host that you take out of the file is not asked any more, and keeps its boxes.
 lightbox fleet ls <file> [--json]
 ```
 
-Lists the boxes of each host of the file, since 0.14: those of the file and the others, with whether each runs, its address, what it is of, and what the file says of it. It asks each host what [`fleet plan`](#plan) asks, and nothing more, and changes nothing: nothing of it is in a host's audit log.
+Lists the boxes of each host of the file, since 0.14: those of the file and the others, with whether each runs, its address, what it is of, and what the file says of it. It asks each host for its boxes and its images, as [`fleet plan`](#plan) does, and nothing more, and changes nothing: nothing of it is in a host's audit log.
 
 ```text
 web1 (admin@192.168.1.21)
@@ -322,7 +323,7 @@ web2: listening on :8080
 | `docker://<registry>/<name>@sha256:<digest>` | An image of a registry's, by its digest |
 
 - **From your machine** the image is sent through `ssh`, the files it is made of and nothing else that is in the directory. It is sent to each host on its own.
-- **From a registry** the host's own `skopeo` copies it, as the account that `ssh` is for and not as root, with the registry passwords that this account has. Nothing of the image passes through your machine.
+- **From a registry** the host's own `skopeo` copies it, as the account that `ssh` is for and not as root, with the registry passwords that this account has. Nothing of the image passes through your machine. A host that is to copy one is asked first whether its `skopeo` runs, `skopeo --version`; where it does not, the plan fails, and `apply` changes nothing on any host. A host that copies no image of a registry's is not asked.
 - **A tag is refused,** as `alpine:3.24` is one image today and another next month. `skopeo inspect` gives the digest of a tag:
 
 ```sh
@@ -415,6 +416,22 @@ The host answered, and lightbox did not run there. What the host said is on the 
 Error: web1: the lightbox there is older than 0.13.0, and does not put a fleet's changes in its audit log: fleet apply changes nothing there
 ```
 Update lightbox on the host. `fleet plan` works with 0.12.0, but for a box with `image`.
+:::
+
+:::member
+```text
+Error: web1: skopeo does not run there, which copies docker://registry.lan/team/app@sha256:4f1c… there:
+  web1: sh: 1: skopeo: not found
+  Install skopeo on web1 for the account ssh is for, or give the image as a directory here, which fleet apply sends through ssh
+```
+A box of the host's is of an image of a registry's, which the host does not have, and its `skopeo` is not there, or does not run for the account. `skopeo` is a package of most distributions. Or copy the image here, `skopeo copy docker://… oci:images/app`, and name the directory in `image =`: it is then sent through `ssh`, and the host needs no `skopeo` and no access to the registry.
+:::
+
+:::member
+```text
+Error: web1: skopeo there did not copy docker://registry.lan/team/app@sha256:4f1c…:
+```
+`skopeo` ran, and what it said is on the lines below: most often a registry that is not reached, a password that the account does not have, or a digest that the registry does not have.
 :::
 
 :::member

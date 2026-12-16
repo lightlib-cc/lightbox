@@ -401,20 +401,22 @@ The four modes are about what a container reaches. The other way round:
 
 ## Published ports {#ports}
 
-`create -p` gives a container a TCP port of the host's that reaches one of its own, as `docker run -p` does, with two differences.
+`create -p` gives a container a TCP port of the host's that reaches one of its own, or a UDP port with `/udp`, as `docker run -p` does, with two differences.
 
 ```sh
 lightbox create web -p 8080:80                 # 127.0.0.1:8080, from this host alone
 lightbox create api -p 0.0.0.0:8443:443        # every address of the host's
 lightbox create db -p 10.1.2.3:5432:5432       # one address of the host's
+lightbox create dns -p 0.0.0.0:53:53/udp -p 0.0.0.0:53:53   # UDP and TCP on one port, since 0.14.1
 ```
 
 - **On 127.0.0.1 unless an address is given.** `-p 8080:80` is reached from this host and from nowhere else. Every address takes `0.0.0.0`, and one address is named: it has to be one of the host's when the container starts. Docker listens on every address unless told otherwise.
 - **No firewall rule.** A connection to the port is the host's own, so the host's firewall says who reaches it, on every address. Docker's DNAT rules send such connections through the `FORWARD` chain, where a host firewall such as ufw, whose rules are `INPUT`'s, does not see them. lightbox makes no rule for a port, and leaves `route_localnet` off: turned on, it let a LAN's machines reach a host's loopback services in Kubernetes (CVE-2020-8558).
 - **A relay, on the container's loopback.** A relay of the container's takes each connection and makes one to the container's port on the container's own loopback. What the container serves on loopback alone is reached too, and it sees every connection come from `127.0.0.1`, not from the client's address. A container of `--net none` publishes too, as the relay reaches it there.
-- **TCP alone, up to 16 ports.** `/udp` is refused. One port of the host's is one container's: a second on it is refused by `create`, and a container whose port is in use does not start: `Error: the host's port of -p 127.0.0.1:8080:80 is in use`.
+- **TCP, or UDP with `/udp`, up to 16 ports.** UDP since 0.14.1. One port of the host's is one container's for each of the two: a second on it is refused by `create`, and a container whose port is in use does not start: `Error: the host's port of -p 127.0.0.1:8080:80 is in use`. A TCP port and a UDP port may have one number, as a name server's have.
+- **A UDP port keeps a flow for each client,** by its address and port. The relay sends the client's datagrams to the container's port from a socket of the flow's own, on the container's loopback, and what the container sends back on it goes to that client alone, from the address of the host's that the client sent to: on a host of more than one address, the routes could choose another, and a client drops an answer from an address it did not ask. A flow ends 30 seconds after its last datagram where the container never answered, and 120 seconds where it did, as the kernel's own tracking of UDP has them. 256 flows are kept at once, and a new client takes the place of the flow that would end soonest, so that a flood of addresses keeps no new client out.
 
-The relay is a process of the container's: it runs in the container's network namespace and in a cgroup below the container's, `lightbox.relay`, whose limits hold for it and whose end ends it. It is nobody, with no capability and a seccomp filter of the calls it makes, so that a relay that something made do otherwise reaches what the container reaches and no more ([Security](security.html#network)). `inspect` shows the ports, and `--profile agent` refuses `-p`: an agent's box is no server for the network ([Agent boxes](agents.html#profile-refuses)).
+The relay is a process of the container's: it runs in the container's network namespace and in a cgroup below the container's, `lightbox.relay`, whose limits hold for it and whose end ends it. It is nobody, with no capability and a seccomp filter of the calls it makes, so that a relay that something made do otherwise reaches what the container reaches and no more ([Security](security.html#network)). The filter lets it make UDP sockets only where the container has a UDP port. `inspect` shows the ports, and `--profile agent` refuses `-p`: an agent's box is no server for the network ([Agent boxes](agents.html#profile-refuses)).
 
 ## Links between containers {#links}
 

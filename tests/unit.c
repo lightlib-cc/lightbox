@@ -212,6 +212,10 @@
  *   unit relay                                relay_run between two listeners of loopback's, the
  *                                             second standing for the box's port: a line for each
  *                                             thing it was seen to do, as t_relay lists them
+ *   unit relay-udp                            relay_run of a UDP port between sockets of
+ *                                             loopback's, one standing for the box's port: a line
+ *                                             for each thing it was seen to do, as t_relay_udp
+ *                                             lists them
  *   unit proxyhead <file>|-                   proxy_head_read of the bytes of the file, with the
  *                                             login dXNlcjpwYXNz: "more"; "refused <status>:
  *                                             <why>"; or "tunnel <head>" or "request <head> body
@@ -758,8 +762,8 @@ static void unit_status_field(int pid, const char *field, char *out, size_t size
 }
 
 static int unit_relay(void) {
-    lc_sysret box = relay_listen(LC_INADDR_LOOPBACK, 0);
-    lc_sysret front = relay_listen(LC_INADDR_LOOPBACK, 0);
+    lc_sysret box = relay_listen(LC_INADDR_LOOPBACK, 0, false);
+    lc_sysret front = relay_listen(LC_INADDR_LOOPBACK, 0, false);
     int32_t ready[2];
     if (box < 0 || front < 0 || lc_kernel_create_pipe(ready, O_CLOEXEC) < 0)
         die("unit: cannot listen on loopback");
@@ -771,8 +775,8 @@ static int unit_relay(void) {
         int32_t keep[2] = { (int32_t)front, ready[1] };
         close_all_but(keep, 2);
         int32_t listener = (int32_t)front;
-        uint16_t to = (uint16_t)box_port;
-        relay_run(&listener, &to, 1, -1, ready[1]);
+        port_spec to = { .addr = LC_INADDR_LOOPBACK, .box_port = (uint16_t)box_port };
+        relay_run(&listener, &to, 1, -1, ready[1], NULL);
     }
     lc_kernel_close_file(ready[1]);
     lc_kernel_close_file((int32_t)front);
@@ -873,6 +877,206 @@ static int unit_relay(void) {
     if (lc_kernel_wait_for_child((int32_t)pid, &status, 0) == pid)
         put((status & 0x7f) == SIGKILL ? "ended by SIGKILL, and by nothing before it\n"
                                        : (status & 0x7f) == LC_SIGSYS ? "ended by its filter\n" : "ended otherwise\n");
+    return 0;
+}
+
+/* ─── The relay of a box's UDP ports (ROADMAP N.10) ─────────────────────── */
+
+/* A UDP socket bound to that port of loopback's, 0 for any, or -1. */
+static int32_t unit_udp(int port) {
+    lc_result made = lc_socket_open(LC_AF_INET, LC_SOCK_DGRAM, 0);
+    if (made.error)
+        return -1;
+    lc_socket_address at = lc_socket_address_create(127, 0, 0, 1, (uint16_t)port);
+    if (lc_socket_bind((int32_t)made.value, &at).error) {
+        lc_socket_close((int32_t)made.value);
+        return -1;
+    }
+    return (int32_t)made.value;
+}
+
+/* A client: a UDP socket connected to that port of loopback's, which takes
+ * datagrams from there alone, or -1. */
+static int32_t unit_udp_client(int port) {
+    int32_t fd = unit_udp(0);
+    lc_socket_address to = lc_socket_address_create(127, 0, 0, 1, (uint16_t)port);
+    if (fd >= 0 && lc_socket_connect(fd, &to).error) {
+        lc_socket_close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* A datagram that came within 5 s: its length, or -1; who sent it in *from. */
+static lc_sysret unit_datagram(int32_t fd, char *buf, size_t len, lc_socket_address *from) {
+    if (!unit_ready(fd, POLLIN))
+        return -1;
+    lc_result got = lc_socket_receive_from(fd, buf, len, from);
+    return got.error ? -1 : (lc_sysret)got.value;
+}
+
+/* The port the box saw a client's datagram come from, once it came whole:
+ * the text sent, or 0 where none came. */
+static uint16_t unit_udp_from(int32_t box, int32_t client, const char *text) {
+    static char buf[64];
+    size_t len = lc_string_length(text);
+    lc_socket_address from = { 0 };
+    if (lc_kernel_write_bytes(client, text, len) != (lc_sysret)len ||
+        unit_datagram(box, buf, sizeof(buf), &from) != (lc_sysret)len || lc_bytes_compare(buf, text, len) != 0 ||
+        from.addr != lc_host_to_network_32(LC_INADDR_LOOPBACK))
+        return 0;
+    return lc_network_to_host_16(from.port);
+}
+
+static void unit_sleep_ms(int64_t ms) {
+    lc_timespec t = { .seconds = ms / 1000, .nanoseconds = ms % 1000 * 1000000 };
+    (void)lc_kernel_sleep(&t);
+}
+
+/* A relay of one UDP port, from a socket of loopback's to box_port, with
+ * those times of its flows: its pid, or -1, and the host's port in *front. */
+static lc_sysret unit_udp_relay(int box_port, const int64_t *flow_ms, int *front) {
+    lc_sysret fd = relay_listen(LC_INADDR_LOOPBACK, 0, true);
+    int32_t ready[2];
+    if (fd < 0 || lc_kernel_create_pipe(ready, O_CLOEXEC) < 0)
+        die("unit: cannot bind a UDP socket of loopback's");
+    *front = relay_port_of((int32_t)fd);
+    lc_sysret pid = lc_kernel_fork();
+    if (pid == 0) {
+        int32_t keep[2] = { (int32_t)fd, ready[1] };
+        close_all_but(keep, 2);
+        int32_t listener = (int32_t)fd;
+        port_spec port = { .addr = LC_INADDR_LOOPBACK, .host_port = (uint16_t)*front, .box_port = (uint16_t)box_port,
+                           .udp = true };
+        relay_run(&listener, &port, 1, -1, ready[1], flow_ms);
+    }
+    lc_kernel_close_file(ready[1]);
+    lc_kernel_close_file((int32_t)fd);
+    char byte = 0;
+    bool said = pid > 0 && unit_ready(ready[0], POLLIN) && lc_kernel_read_bytes(ready[0], &byte, 1) == 1 && byte == 'R';
+    lc_kernel_close_file(ready[0]);
+    return said ? pid : -1;
+}
+
+/* Kill the relay: how it ended, by that kill alone where no call it made
+ * was one its filter has not. */
+static void unit_relay_end(lc_sysret pid) {
+    (void)lc_kernel_send_signal((int32_t)pid, SIGKILL);
+    int32_t status = 0;
+    if (lc_kernel_wait_for_child((int32_t)pid, &status, 0) == pid)
+        put((status & 0x7f) == SIGKILL ? "ended by SIGKILL, and by nothing before it\n"
+                                       : (status & 0x7f) == LC_SIGSYS ? "ended by its filter\n" : "ended otherwise\n");
+}
+
+static int unit_relay_udp(void) {
+    int32_t box = unit_udp(0);
+    if (box < 0)
+        die("unit: cannot bind a UDP socket of loopback's");
+    int box_port = relay_port_of(box), front_port = 0;
+    /* a flow the box did not answer lasts 300 ms, one it did 3 s */
+    static const int64_t quick[2] = { 300, 3000 };
+    lc_sysret pid = unit_udp_relay(box_port, quick, &front_port);
+    if (pid < 0) {
+        put("the relay did not say it was ready\n");
+        return 1;
+    }
+    put("ready\n");
+    char seccomp[16], nnp[16];
+    unit_status_field((int)pid, "Seccomp", seccomp, sizeof(seccomp));
+    unit_status_field((int)pid, "NoNewPrivs", nnp, sizeof(nnp));
+    put("seccomp ");
+    put(seccomp);
+    put(", no_new_privs ");
+    put(nnp);
+    put("\n");
+
+    /* a client, whose datagram the box gets from its own loopback, and whose
+     * socket takes the answer from the host's port alone */
+    static char buf[65536];
+    lc_socket_address from = { 0 };
+    int32_t a = unit_udp_client(front_port), b = unit_udp_client(front_port);
+    if (a < 0 || b < 0)
+        die("unit: cannot make a client of UDP");
+    uint16_t a_port = unit_udp_from(box, a, "ping");
+    if (a_port)
+        put("ping came through, from the box's loopback\n");
+    lc_socket_address back = lc_socket_address_create(127, 0, 0, 1, a_port);
+    if (lc_socket_send_to(box, "pong", 4, &back).error == 0 && unit_datagram(a, buf, sizeof(buf), &from) == 4 &&
+        lc_bytes_compare(buf, "pong", 4) == 0)
+        put("pong came back, from the host's port\n");
+
+    /* a second client is a flow of its own, and the first keeps its own */
+    uint16_t b_port = unit_udp_from(box, b, "two");
+    if (b_port && b_port != a_port)
+        put("a second client has a flow of its own\n");
+    if (a_port && unit_udp_from(box, a, "again") == a_port)
+        put("a client's next datagram goes by its flow\n");
+
+    /* the longest datagram there is, both ways, in a pattern that a byte out
+     * of its place breaks */
+    const size_t longest = 65507;
+    for (size_t i = 0; i < longest; i++)
+        buf[i] = (char)(i % 251);
+    lc_sysret n = lc_kernel_write_bytes(a, buf, longest) == (lc_sysret)longest
+        ? unit_datagram(box, buf, sizeof(buf), &from) : -1;
+    bool same = n == (lc_sysret)longest;
+    for (size_t i = 0; same && i < longest; i++)
+        same = buf[i] == (char)(i % 251);
+    same = same && !lc_socket_send_to(box, buf, longest, &back).error;
+    for (size_t i = 0; same && i < longest; i++)
+        buf[i] = 0;
+    same = same && unit_datagram(a, buf, sizeof(buf), &from) == (lc_sysret)longest;
+    for (size_t i = 0; same && i < longest; i++)
+        same = buf[i] == (char)(i % 251);
+    if (same)
+        put("65507 bytes came through in one datagram, both ways\n");
+
+    /* the second client's flow, which the box never answered, ends first;
+     * the first's lasts, and ends in its own time */
+    unit_sleep_ms(1500);
+    uint16_t b_again = unit_udp_from(box, b, "late"), a_again = unit_udp_from(box, a, "late");
+    if (b_again && b_again != b_port && a_again == a_port)
+        put("a flow the box did not answer ended, and one it answered lasted\n");
+    (void)lc_socket_send_to(box, "ok", 2, &back);
+    (void)unit_datagram(a, buf, sizeof(buf), &from);
+    unit_sleep_ms(3500);
+    a_again = unit_udp_from(box, a, "later");
+    if (a_again && a_again != a_port)
+        put("and the one it answered ended in its own time\n");
+
+    /* a box's port where nothing is: the flow ends, and the relay goes on */
+    a_port = a_again;
+    lc_kernel_close_file(box);
+    (void)lc_kernel_write_bytes(a, "lost", 4);
+    unit_sleep_ms(300);
+    box = unit_udp(box_port);
+    uint16_t after = box >= 0 ? unit_udp_from(box, a, "after") : 0;
+    if (after && after != a_port)
+        put("a port where nothing is: the flow ended, and the next datagram has another\n");
+    unit_relay_end(pid);
+    lc_kernel_close_file(a);
+    lc_kernel_close_file(b);
+
+    /* RELAY_FLOWS clients at once, by the times of lightbox's own; one more
+     * ends the flow that would end soonest, the first's, and no other */
+    pid = unit_udp_relay(box_port, NULL, &front_port);
+    static int32_t clients[RELAY_FLOWS + 1];
+    static uint16_t seen[RELAY_FLOWS + 1];
+    bool all = pid > 0;
+    for (int i = 0; all && i <= RELAY_FLOWS; i++) {
+        clients[i] = unit_udp_client(front_port);
+        all = clients[i] >= 0 && (seen[i] = unit_udp_from(box, clients[i], "hello")) != 0;
+        for (int j = 0; all && j < i; j++)
+            all = seen[j] != seen[i];
+    }
+    if (all)
+        put("a client more than the flows has one, in the place of another\n");
+    if (all && unit_udp_from(box, clients[RELAY_FLOWS], "still") == seen[RELAY_FLOWS] &&
+        unit_udp_from(box, clients[RELAY_FLOWS - 1], "still") == seen[RELAY_FLOWS - 1] &&
+        unit_udp_from(box, clients[0], "back") != seen[0])
+        put("the flow that ended is the first's, which would have ended soonest\n");
+    if (pid > 0)
+        unit_relay_end(pid);
     return 0;
 }
 
@@ -985,8 +1189,8 @@ static int32_t unit_proxy_take(int32_t listener, int ms) {
 }
 
 static int unit_proxyrelay(void) {
-    lc_sysret proxy = relay_listen(LC_INADDR_LOOPBACK, 0);
-    lc_sysret front = relay_listen(LC_INADDR_LOOPBACK, 0);
+    lc_sysret proxy = relay_listen(LC_INADDR_LOOPBACK, 0, false);
+    lc_sysret front = relay_listen(LC_INADDR_LOOPBACK, 0, false);
     int32_t ready[2];
     if (proxy < 0 || front < 0 || lc_kernel_create_pipe(ready, O_CLOEXEC) < 0)
         die("unit: cannot listen on loopback");
@@ -2547,6 +2751,8 @@ int main(int argc, char **argv, char **envp) {
     }
     if (argc == 2 && streq(argv[1], "relay"))
         return unit_relay();
+    if (argc == 2 && streq(argv[1], "relay-udp"))
+        return unit_relay_udp();
     if (argc == 3 && streq(argv[1], "proxyhead"))
         return unit_proxyhead(argv[2]);
     if (argc == 3 && streq(argv[1], "proxylogin"))

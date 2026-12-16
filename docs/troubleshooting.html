@@ -542,6 +542,7 @@ The first is an init that ended with status 0, and leaves the container `exited`
 | `exec` says `command not found` for a program that is in the image | A command without a slash is looked for in `/usr/local/sbin`, `/usr/local/bin`, `/usr/sbin`, `/usr/bin`, `/sbin` and `/bin`, Docker's `PATH`, and nothing of your own `PATH` goes into the container | Name it by its path, or give the `exec` `--env PATH=…` |
 | A published port is not reached from another machine | `-p 8080:80` is on `127.0.0.1`, which this host alone reaches | Create the container with `-p 0.0.0.0:8080:80`, or with one address of the host's, and let the host's firewall in on it: [Published ports](networking.html#ports) |
 | A published port takes the connection and closes it | Nothing listens on the container's port on its loopback, where the relay connects: the service is not up, listens on another port, or on the container's `eth0` address alone | `lightbox exec <name> -- ss -ltn`, where the image has `ss`, and let the service listen on `0.0.0.0` or `127.0.0.1` |
+| A published UDP port gets no answer | As for TCP: nothing is bound to the container's port on its loopback, where the relay sends. Or the client is beyond the host, and the port is on `127.0.0.1` | `lightbox exec <name> -- ss -lun`, and let the service bind `0.0.0.0` or `127.0.0.1`; `-p 0.0.0.0:<port>:<port>/udp` for others |
 | A program in a container of `--gpu` finds no GPU | `start` said which nodes it gave, and NVIDIA's libraries only where NVIDIA's module is loaded and the base's loader is glibc's | Read what `start` printed; `lightbox restart <name>` prints it again. [Devices and GPUs](commands.html#create-devices) says what each line means |
 | `start` says that `/init.sh` is still running | The hook runs its service in the foreground and does not return | Start the service in the background, or `start -t 0`, which does not wait: [The init hook](guide.html#init) |
 | A hook that mounts, or that configures the network, fails | The hook runs in the container's sandbox, without the capabilities for either | Such a container is created with `--privileged`, which turns the sandbox off: [--privileged](security.html#privileged) |
@@ -630,11 +631,11 @@ A device that gives the host away, a block device, and to a box of the agent pro
 
 :::member
 ```text
-Error: -p: 53:53/udp: a UDP port is not published: lightbox publishes TCP ports
+Error: -p: 53:53/sctp: a port is written [<address>:]<host port>:<box port>[/tcp|/udp]
 Error: -p: 8080:81: the box already has a port on that port of the host
 Error: --profile agent refuses -p: an agent's box publishes no port; the host reaches one of --net outside or proxy at its address
 ```
-A port is `[<address>:]<host port>:<box port>`, TCP, one container's on a port of the host's, and no box of the agent profile has one: [Published ports](networking.html#ports).
+A port is `[<address>:]<host port>:<box port>`, TCP, or UDP with `/udp` since 0.14.1, one container's on a port of the host's for each of the two, and no box of the agent profile has one: [Published ports](networking.html#ports). Before 0.14.1, `/udp` was refused: `a UDP port is not published: lightbox publishes TCP ports`.
 :::
 
 :::member
@@ -782,7 +783,7 @@ A container made by a lightbox before 0.10, on a host whose overlays had `redire
 Error: the host's port of -p 127.0.0.1:8080:80 is in use
 Error: 10.9.8.7, of -p 10.9.8.7:2222:22, is no address of this host
 ```
-`start` takes each port of `-p` before anything of the container runs. Another program, or another container, listens on the first: `ss -ltnp` names it. The second is an address that the host does not have now. Nothing of the container is left.
+`start` takes each port of `-p` before anything of the container runs. Another program, or another container, listens on the first: `ss -ltnp` names it, and `ss -lunp` one on a UDP port. The second is an address that the host does not have now. Nothing of the container is left.
 :::
 
 :::member

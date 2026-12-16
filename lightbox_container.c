@@ -536,18 +536,17 @@ static bool port_number(const char *text, size_t len, uint16_t *out) {
 }
 
 const char *parse_port_spec(const char *spec, port_spec *port) {
-    static const char form[] = "a port is written [<address>:]<host port>:<box port>[/tcp]";
+    static const char form[] = "a port is written [<address>:]<host port>:<box port>[/tcp|/udp]";
     *port = (port_spec){ .addr = LC_INADDR_LOOPBACK };
     if (lc_string_has_control(spec, lc_string_length(spec)))
         return form;
     size_t len = lc_string_length(spec);
-    /* /tcp, which it is without it too */
+    /* /tcp, which it is without it too, or /udp (ROADMAP N.10) */
     for (size_t i = 0; i < len; i++) {
         if (spec[i] != '/')
             continue;
-        if (streq(spec + i + 1, "udp"))
-            return "a UDP port is not published: lightbox publishes TCP ports";
-        if (!streq(spec + i + 1, "tcp"))
+        port->udp = streq(spec + i + 1, "udp");
+        if (!port->udp && !streq(spec + i + 1, "tcp"))
             return form;
         len = i;
         break;
@@ -595,13 +594,15 @@ void port_spec_text(char out[PORT_TEXT_MAX], const port_spec *port) {
     at = str_append(out, at, ":", PORT_TEXT_MAX, &cut);
     at = str_append(out, at, host, PORT_TEXT_MAX, &cut);
     at = str_append(out, at, ":", PORT_TEXT_MAX, &cut);
-    (void)str_append(out, at, box, PORT_TEXT_MAX, &cut);
+    at = str_append(out, at, box, PORT_TEXT_MAX, &cut);
+    (void)str_append(out, at, port->udp ? "/udp" : "", PORT_TEXT_MAX, &cut);
 }
 
 const char *config_add_port(container_config *config, const port_spec *port) {
     for (int i = 0; i < config->nports; i++) {
         const port_spec *had = &config->ports[i];
-        if (had->host_port == port->host_port && (had->addr == port->addr || had->addr == 0 || port->addr == 0))
+        if (had->udp == port->udp && had->host_port == port->host_port &&
+            (had->addr == port->addr || had->addr == 0 || port->addr == 0))
             return "the box already has a port on that port of the host";
     }
     if (config->nports >= MAX_PORTS)
@@ -1239,7 +1240,7 @@ static bool same_config(const container_config *a, const container_config *b) {
     }
     for (int i = 0; i < a->nports; i++) {
         if (a->ports[i].addr != b->ports[i].addr || a->ports[i].host_port != b->ports[i].host_port ||
-            a->ports[i].box_port != b->ports[i].box_port)
+            a->ports[i].box_port != b->ports[i].box_port || a->ports[i].udp != b->ports[i].udp)
             return false;
     }
     for (int i = 0; i < a->nlinks; i++) {

@@ -26,7 +26,7 @@
 
 /* What --version says: the release, set when it is tagged, and "-dev" after
  * it on the way to the next one. */
-#define LIGHTBOX_VERSION "0.14.0"
+#define LIGHTBOX_VERSION "0.14.1"
 
 #define MAX_PATH         512
 #define NAME_MAX_LEN     30
@@ -35,7 +35,8 @@
 #define MAX_DEVICES      16     /* LB_DEV_EXTRA_MAX of lightbox_devices.h (ROADMAP G.1) */
 #define MAX_DNS          3       /* as many as a resolver reads from resolv.conf */
 #define MAX_PORTS        16      /* -p of create (ROADMAP N.1) */
-#define PORT_TEXT_MAX    24      /* "255.255.255.255:65535:65535" and its NUL */
+#define RELAY_FLOWS      256     /* UDP flows of a box's relay at once (ROADMAP N.10) */
+#define PORT_TEXT_MAX    32      /* "255.255.255.255:65535:65535/udp" and its NUL */
 #define MAX_BOX_ENV      32      /* --env of create (ROADMAP N.6) */
 #define BOX_ENV_MAX      1024    /* one KEY=VALUE of it, and its NUL */
 #define PROXY_LOGIN_MAX  256     /* --proxy-login's <user>:<password> (ROADMAP N.8) */
@@ -174,18 +175,20 @@ typedef struct {
 } device_spec;
 
 /*
- * A port of the host's that reaches one of the box's (ROADMAP N.1): TCP on
- * the host's address addr, which is 127.0.0.1 unless another is given and 0
- * for every address the host has, and its port host_port, to the box's port
- * box_port. The relay of the box's ports takes each connection and makes one
- * to box_port on the box's own loopback, so that what the box serves on its
- * loopback alone is published too. The address is as parse_ipv4 gives it,
- * its first number the highest byte.
+ * A port of the host's that reaches one of the box's (ROADMAP N.1): TCP, or
+ * UDP where udp (ROADMAP N.10), on the host's address addr, which is
+ * 127.0.0.1 unless another is given and 0 for every address the host has,
+ * and its port host_port, to the box's port box_port. The relay of the box's
+ * ports takes each connection, or each flow of datagrams of one client, and
+ * makes one to box_port on the box's own loopback, so that what the box
+ * serves on its loopback alone is published too. The address is as
+ * parse_ipv4 gives it, its first number the highest byte.
  */
 typedef struct {
     uint32_t addr;
     uint16_t host_port;
     uint16_t box_port;
+    bool     udp;
 } port_spec;
 
 /* A box's id (ROADMAP 8.9): 16 lowercase hex digits that create draws and
@@ -317,16 +320,21 @@ void port_spec_text(char out[PORT_TEXT_MAX], const port_spec *port);
 
 /*
  * The relay of a box's published ports (lightbox_relay.c). relay_listen: a
- * TCP socket that listens on that address and port of the host's, made as
- * start makes it, or the negative errno; relay_port_of: the port one listens
- * on, for a socket that was given port 0. relay_run, in a process of its
- * own that holds nothing else: listeners[i] relayed to box_ports[i] on the
+ * TCP socket that listens on that address and port of the host's, or a UDP
+ * socket bound there where udp, made as start makes it, or the negative
+ * errno; relay_port_of: the port one has, for a socket that was given port
+ * 0. relay_run, in a process of its own that holds nothing else:
+ * listeners[i] relayed to ports[i].box_port, of ports[i]'s protocol, on the
  * loopback of the network namespace netns (-1: the one it is in), once it is
  * confined, which it says by a byte on ready. It ends only with an error.
+ * flow_ms: how long a UDP flow lasts that the box has not answered, and one
+ * it has, after its last datagram; NULL, lightbox's own, which the unit
+ * cases shorten.
  */
-lc_sysret relay_listen(uint32_t addr, uint16_t port);
+lc_sysret relay_listen(uint32_t addr, uint16_t port, bool udp);
 int relay_port_of(int32_t fd);
-[[noreturn]] void relay_run(const int32_t *listeners, const uint16_t *box_ports, int n, int32_t netns, int32_t ready);
+[[noreturn]] void relay_run(const int32_t *listeners, const port_spec *ports, int n, int32_t netns, int32_t ready,
+                            const int64_t flow_ms[2]);
 
 /*
  * The relay of a box's login at its proxy (lightbox_relay.c, ROADMAP N.8).
