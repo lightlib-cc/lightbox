@@ -1804,9 +1804,41 @@ static void plan_unused(int h) {
     }
 }
 
+/*
+ * A host that an image of a registry's is to be copied to copies it with its
+ * own skopeo (ROADMAP H.8): asked whether that runs, once and before
+ * anything is changed on any host, as the copy is asked for, so that a host
+ * without it fails the plan and not the middle of an apply. A host that is
+ * sent its images through ssh, or copies none, is not asked.
+ */
+static bool host_runs_skopeo(int h, int from, struct command *c, struct answer *a) {
+    const struct fleet_image *first = NULL;
+    for (int i = from; i < nsteps && !first; i++)
+        if (steps[i].host == h && (steps[i].todo & DO_COPY) && steps[i].image->digest)
+            first = steps[i].image;
+    if (!first)
+        return true;
+    const struct fleet_host *host = &fleet_hosts[h];
+    c->at = 0;
+    c->cut = false;
+    command_word(c, "skopeo");
+    command_word(c, "--version");
+    if (!host_ask(host, c->text, NULL, a))
+        return false;
+    if (a->status == 0)
+        return true;
+    (void)LC_PRINT_LINE(STDERR, "Error: ", host->name, ": skopeo does not run there, which copies ", first->given,
+                        " there:");
+    print_said(host, a);
+    (void)LC_PRINT_LINE(STDERR, "  Install skopeo on ", host->name, " for the account ssh is for, or give the image as a"
+                        " directory here, which fleet apply sends through ssh");
+    return false;
+}
+
 static bool plan_host(int h, struct command *c, struct answer *a) {
     const struct fleet_host *host = &fleet_hosts[h];
     at_host = h;
+    int first_step = nsteps;
     if (!host_list(host, c, a))
         return false;
     nbases_there = 0;
@@ -1832,9 +1864,11 @@ static bool plan_host(int h, struct command *c, struct answer *a) {
         if (!listed[i].of_fleet)
             plan_other(h, &listed[i]);
     plan_unused(h);
-    if (unknown != plan_counts[PLAN_UNKNOWN])
+    if (unknown != plan_counts[PLAN_UNKNOWN]) {
         print_said(host, a);
-    return unknown == plan_counts[PLAN_UNKNOWN];
+        return false;
+    }
+    return host_runs_skopeo(h, first_step, c, a);
 }
 
 /* ─── fleet ls ──────────────────────────────────────────────────────────── */
@@ -2066,13 +2100,18 @@ static bool remove_box(const struct step *s, struct command *c, struct answer *a
  * that goes again, and then imported: skopeo holds what the registry answers
  * to the digest, which may name an index of several architectures, and takes
  * the host's. The shell that does it is given the words of it as arguments,
- * and reads none of them.
+ * and reads none of them. It ends with COPY_NO_DIRECTORY where it has no
+ * directory, and with COPY_SKOPEO_FAILED where skopeo did not copy, so that
+ * what failed is said as what it is (ROADMAP H.8): sudo and lightbox end with
+ * 1 when they fail, and ssh with 255.
  */
+#define COPY_SKOPEO_FAILED 3
+#define COPY_NO_DIRECTORY  4
 static bool copy_image(const struct step *s, struct command *c, struct answer *a) {
     static const char script[] =
-        "d=$(mktemp -d /var/tmp/lightbox.XXXXXX) || exit 1; r=$1; shift; "
-        "skopeo copy --quiet \"$r\" \"oci:$d/image\" && \"$@\" \"$d/image\" --from \"$r\"; "
-        "s=$?; rm -rf \"$d\"; exit $s";
+        "d=$(mktemp -d /var/tmp/lightbox.XXXXXX) || exit " STRINGIFY(COPY_NO_DIRECTORY) "; r=$1; shift; "
+        "if skopeo copy --quiet \"$r\" \"oci:$d/image\"; then \"$@\" \"$d/image\" --from \"$r\"; s=$?; "
+        "else s=" STRINGIFY(COPY_SKOPEO_FAILED) "; fi; rm -rf \"$d\"; exit $s";
     const struct fleet_host *host = &fleet_hosts[s->host];
     const struct fleet_image *img = s->image;
     const char *base = image_bases[s->host][img - fleet_images];
@@ -2101,6 +2140,15 @@ static bool copy_image(const struct step *s, struct command *c, struct answer *a
     if (!host_ask(host, c->text, img->digest ? NULL : &img->here, a)) {
         (void)LC_PRINT_LINE(STDERR, "Error: whether ", img->given, " was copied to ", host->name,
                             " is not known here; fleet plan asks it again");
+        return false;
+    }
+    if (img->digest && (a->status == COPY_SKOPEO_FAILED || a->status == COPY_NO_DIRECTORY)) {
+        if (a->status == COPY_SKOPEO_FAILED)
+            (void)LC_PRINT_LINE(STDERR, "Error: ", host->name, ": skopeo there did not copy ", img->given, ":");
+        else
+            (void)LC_PRINT_LINE(STDERR, "Error: ", host->name, ": no directory to copy ", img->given,
+                                " into could be made in /var/tmp there:");
+        print_said(host, a);
         return false;
     }
     if (a->status != 0)

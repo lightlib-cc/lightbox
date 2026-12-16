@@ -2,9 +2,17 @@
 
 What changed for someone who uses lightbox, newest first. `ROADMAP.md` has the reasons and the finding each change closes.
 
+## 0.14.1
+
+Not tagged yet: what is written of the next release so far.
+
+### Fixed
+
+- **A host without `skopeo` failed `fleet apply` halfway, and the failure was said as `base import`'s.** A box of an image of a registry's is copied by the host's own `skopeo`, which nothing looked for: `fleet plan` said it would copy, and `apply` changed what came before the copy, on that host and on those before it, and then said `lightbox base import there failed` with `skopeo: not found` under it. `fleet plan` and `apply` now ask each host that is to copy such an image whether its `skopeo` runs, `skopeo --version`, and where it does not the plan fails, with what to do, and nothing is changed on any host. A copy that `skopeo` fails is said as skopeo's: `Error: web1: skopeo there did not copy …`. A host that copies no image of a registry's is asked nothing more.
+
 ## 0.14.0
 
-What a box reaches, and a fleet you can look into. `create --env KEY=VALUE` gives a box variables of its own, for its hook and every `exec`, which `inspect` names and never shows. `--net proxy:<address>:<port>` keeps a box to a proxy on another machine, reached as the host, for a fleet whose hosts share one. `create --proxy-login <file>` gives a box of `--net proxy` a login at its proxy that the box never holds: a relay of the box's own puts it on what the box sends. `lightbox fleet ls <file>` lists the boxes of each host of a fleet, and `fleet exec` and `fleet logs` run a command in a box and print its log, on each host the file puts it on; none of them changes a box. The masks of `/proc` are an empty file that takes no write, where they were `/dev/null`, and cover the files that the host's uid 0 reads or writes with no capability, `/proc/dynamic_debug` among them. The binary is 610,216 bytes on x86_64, where 0.13.0's was 579,336. One change may need you: a program in a box that reads a masked file of `/proc` as another user than root is refused, where it read nothing.
+Tagged `v0.14.0`, at `2c63dd4`, the merge of pull request 14. What a box reaches, and a fleet you can look into. `create --env KEY=VALUE` gives a box variables of its own, for its hook and every `exec`, which `inspect` names and never shows. `--net proxy:<address>:<port>` keeps a box to a proxy on another machine, reached as the host, for a fleet whose hosts share one. `create --proxy-login <file>` gives a box of `--net proxy` a login at its proxy that the box never holds: a relay of the box's own puts it on what the box sends. `lightbox fleet ls <file>` lists the boxes of each host of a fleet, and `fleet exec` and `fleet logs` run a command in a box and print its log, on each host the file puts it on; none of them changes a box. The masks of `/proc` are an empty file that takes no write, where they were `/dev/null`, and cover the files that the host's uid 0 reads or writes with no capability, `/proc/dynamic_debug` among them. The binary is 610,216 bytes on x86_64, where 0.13.0's was 579,336. One change may need you: a program in a box that reads a masked file of `/proc` as another user than root is refused, where it read nothing.
 
 ### Added
 

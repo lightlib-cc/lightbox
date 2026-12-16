@@ -12,3 +12,4 @@ __pycache__/
 dist/
 lightbox-*.tar
 lightbox-*.tar.gz
+ROADMAP.md
