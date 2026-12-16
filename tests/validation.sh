@@ -2932,6 +2932,7 @@ check 'create --device keeps a character device of the host'"'"'s, and refuses w
 # a second port on one port of the host, on one address or on every address
 # and one of them, a seventeenth port, and -p to a box of --profile agent. A
 # port line of .conf that cannot be read is an error of the configuration.
+# The longest port there is, 27 bytes, is kept whole, where 0.14.0 kept 23.
 t_create_port() {
     local bad=0 said want many i
     no() { # what it says, create's options
@@ -2958,6 +2959,10 @@ want = [{"address": "127.0.0.1", "host_port": 8080, "box_port": 80},
 assert d == want, d
 ' || { echo "inspect --json does not have them"; return 1; }
     fi
+    lb create long 10.0.0.6 -p 223.255.255.254:65535:65535 >/dev/null || return 1
+    [ "$(grep '^port=' "$C/long/.conf")" = 'port=223.255.255.254:65535:65535' ] &&
+        [ "$(lb inspect long | grep '^port: ')" = 'port: 223.255.255.254:65535:65535' ] ||
+        { grep '^port=' "$C/long/.conf"; lb inspect long 2>&1 | grep -i 'port'; echo "the longest port is not kept whole"; return 1; }
     lb create db 10.0.0.3 >/dev/null && [ "$(lb inspect db | grep '^port')" = 'port: -' ] ||
         { echo "a container without ports is not shown so"; return 1; }
     no 'a UDP port is not published' -p 53:53/udp

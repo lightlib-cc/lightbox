@@ -5897,6 +5897,7 @@ t_port_spec() {
 127.0.0.1:8080:80|port 127.0.0.1:8080:80
 0.0.0.0:443:8443|port 0.0.0.0:443:8443
 10.1.2.3:22:22/tcp|port 10.1.2.3:22:22
+223.255.255.254:65535:65535|port 223.255.255.254:65535:65535
 8080:80/udp|refused: a UDP port is not published: lightbox publishes TCP ports
 8080|refused: a port names the host's port and the box's: <host port>:<box port>
 :80|refused: a port is a number from 1 to 65535

@@ -35,7 +35,7 @@
 #define MAX_DEVICES      16     /* LB_DEV_EXTRA_MAX of lightbox_devices.h (ROADMAP G.1) */
 #define MAX_DNS          3       /* as many as a resolver reads from resolv.conf */
 #define MAX_PORTS        16      /* -p of create (ROADMAP N.1) */
-#define PORT_TEXT_MAX    24      /* "255.255.255.255:65535:65535" and its NUL */
+#define PORT_TEXT_MAX    28      /* "255.255.255.255:65535:65535" and its NUL */
 #define MAX_BOX_ENV      32      /* --env of create (ROADMAP N.6) */
 #define BOX_ENV_MAX      1024    /* one KEY=VALUE of it, and its NUL */
 #define PROXY_LOGIN_MAX  256     /* --proxy-login's <user>:<password> (ROADMAP N.8) */

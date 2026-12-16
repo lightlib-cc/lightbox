@@ -8,6 +8,7 @@ Not tagged yet: what is written of the next release so far.
 
 ### Fixed
 
+- **A port of `-p` whose text is longer than 23 bytes was refused,** as `-p 192.168.100.200:10000:10000`, since 0.11.0: the room for it was 24 bytes and the longest is 27, and `create` refused the cut text with `Error: the configuration has a value that would not be read back as it is`. No box was made with a port that was cut.
 - **A host without `skopeo` failed `fleet apply` halfway, and the failure was said as `base import`'s.** A box of an image of a registry's is copied by the host's own `skopeo`, which nothing looked for: `fleet plan` said it would copy, and `apply` changed what came before the copy, on that host and on those before it, and then said `lightbox base import there failed` with `skopeo: not found` under it. `fleet plan` and `apply` now ask each host that is to copy such an image whether its `skopeo` runs, `skopeo --version`, and where it does not the plan fails, with what to do, and nothing is changed on any host. A copy that `skopeo` fails is said as skopeo's: `Error: web1: skopeo there did not copy …`. A host that copies no image of a registry's is asked nothing more.
 
 ## 0.14.0
