@@ -4,7 +4,7 @@ What changed for someone who uses lightbox, newest first. `ROADMAP.md` has the r
 
 ## 0.14.1
 
-Not tagged yet: what is written of the next release so far.
+UDP ports, and a fleet that looks before it copies. `-p <host port>:<box port>/udp` publishes a UDP port of the host's, on `127.0.0.1` unless an address is given, as a TCP port is: the relay of the box's ports keeps a flow for each client, and answers it from the host's address it sent to. `fleet plan` asks a host that is to copy an image from a registry whether its `skopeo` runs, and where it does not the plan fails and `apply` changes nothing on any host; a copy that `skopeo` fails is said as skopeo's. A port of `-p` whose text is longer than 23 bytes is kept whole, where `create` refused it. The binary is 615,144 bytes on x86_64, where 0.14.0's was 610,216. One change may need you: a fleet's file that publishes a UDP port needs 0.14.1 on the hosts of that box, as an older lightbox refuses `/udp`.
 
 ### Added
 
