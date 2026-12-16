@@ -6,6 +6,10 @@ What changed for someone who uses lightbox, newest first. `ROADMAP.md` has the r
 
 Not tagged yet: what is written of the next release so far.
 
+### Added
+
+- **`-p <host port>:<box port>/udp` publishes a UDP port,** which was refused before, on `127.0.0.1` unless an address is given, as a TCP port is; a TCP and a UDP port may have one number. The relay of the box's ports keeps a flow for each client, with a UDP socket of its own in the box that sends to the box's port on its loopback, and sends the box's answers to that client alone, from the host's address the client sent to (`IP_PKTINFO`): a host of two addresses answers from the right one, where the routes would choose the first. A flow ends 30 s after its last datagram, or 120 s where the box answered, the kernel's own times for UDP; 256 are kept at once, and a new client takes the place of the one that would end soonest. The host's UDP socket is bound without `SO_REUSEADDR`, which on a datagram socket would let another program bind the same port and take its datagrams. The relay's seccomp filter has `recvmsg`, `sendmsg` and `clock_gettime` more, and lets it make a UDP socket only where the box has a UDP port. `.conf` and `inspect` say `/udp` after such a port, `inspect --json` says each port's `protocol`, and `fleet` reads it, and takes a host before 0.14.1, which says none, as having TCP's. `start` says `UDP port 0.0.0.0:53 of the host reaches its UDP port 53`.
+
 ### Fixed
 
 - **A port of `-p` whose text is longer than 23 bytes was refused,** as `-p 192.168.100.200:10000:10000`, since 0.11.0: the room for it was 24 bytes and the longest is 27, and `create` refused the cut text with `Error: the configuration has a value that would not be read back as it is`. No box was made with a port that was cut.

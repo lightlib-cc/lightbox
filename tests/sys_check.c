@@ -44,11 +44,13 @@
 
 /* ─── lightbox_sys.h ────────────────────────────────────────────────────── */
 
-/* The two numbers lightbox still holds: lightc wraps every other call it
+/* The numbers lightbox still holds: lightc wraps every other call it
  * makes, with numbers, constants and structures of its own that lightc
  * holds to the kernel's headers (ROADMAP L.1). */
 SAME_NR(faccessat);
 SAME_NR(ftruncate);
+SAME_NR(recvmsg);
+SAME_NR(sendmsg);
 
 #define SAME_VALUE(ours, kernels) \
     _Static_assert((ours) == (kernels), #ours " differs from the kernel's " #kernels)

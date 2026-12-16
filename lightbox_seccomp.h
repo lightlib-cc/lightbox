@@ -35,6 +35,7 @@
 #define LIGHTBOX_SECCOMP_H
 
 #include <stddef.h>
+#include <stdbool.h>
 #include <stdint.h>
 
 /*
@@ -613,17 +614,22 @@ struct lb_sock_fprog {
 
 /*
  * The relay of a box's published ports (ROADMAP N.1), once it holds the
- * host's sockets that listen, is in the box's network namespace, is nobody
- * with no capability, and has its buffers: it takes a connection, opens a
- * TCP socket to the box's port on the box's loopback, copies bytes both ways
- * and reads none of them, and makes no other call. socket is allowed of
- * AF_INET and of the one type the relay asks for alone; no open, mmap, kill,
- * setns or execve is among them. A call that is not here ends the relay.
+ * host's sockets, is in the box's network namespace, is nobody with no
+ * capability, and has its buffers: it takes a connection, opens a TCP socket
+ * to the box's port on the box's loopback, copies bytes both ways and reads
+ * none of them, and makes no other call. For a UDP port (ROADMAP N.10) it
+ * reads each datagram with recvmsg, which says the host's address it came
+ * to, sends it on a UDP socket of the flow's to the box's port, and sends the
+ * box's answers back from that address with sendmsg; the clock ends a flow
+ * that is quiet. socket is allowed of AF_INET and of the types the relay
+ * asks for alone; no open, mmap, kill, setns or execve is among them. A call
+ * that is not here ends the relay.
  *
  *   X(name, number on x86_64, number on aarch64)
  */
 #define LB_SECCOMP_RELAY(X) \
     X(accept4,                 288,  242) \
+    X(clock_gettime,           228,  113) \
     X(close,                     3,   57) \
     X(connect,                  42,  203) \
     X(exit,                     60,   93) \
@@ -631,13 +637,18 @@ struct lb_sock_fprog {
     X(getsockopt,               55,  209) \
     X(ppoll,                   271,   73) \
     X(read,                      0,   63) \
+    X(recvmsg,                  47,  212) \
     X(rt_sigreturn,             15,  139) \
+    X(sendmsg,                  46,  211) \
     X(shutdown,                 48,  210) \
     X(write,                     1,   64)
 
 /* SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, the same on both targets: the
- * one type of socket the relay makes */
+ * type of socket the relay makes for a TCP port */
 #define LB_SECCOMP_RELAY_SOCKET_TYPE (1U | 04000U | 02000000U)
+/* SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC: the one it makes for a UDP
+ * port (ROADMAP N.10), allowed only to a relay that has one */
+#define LB_SECCOMP_RELAY_DATAGRAM_TYPE (2U | 04000U | 02000000U)
 
 /*
  * In both profiles, socket and socketpair are allowed for the families agents
@@ -779,8 +790,8 @@ static const uint32_t LB_SECCOMP_SOCKETPAIR_FAMILY_TABLE[] = { LB_SECCOMP_SOCKET
 /* The one of the process that unpacks: the head, two per call, five for mmap
  * and the final kill. */
 #define LB_SECCOMP_UNPACK_PROG_LEN (LB_SECCOMP_PROG_HEAD + 2 * LB_SECCOMP_UNPACK_TABLE_LEN + 5 + 1)
-/* That of the relay: the head, two per call, six for socket and the final kill. */
-#define LB_SECCOMP_RELAY_PROG_LEN (LB_SECCOMP_PROG_HEAD + 2 * LB_SECCOMP_RELAY_TABLE_LEN + 6 + 1)
+/* That of the relay: the head, two per call, seven for socket and the final kill. */
+#define LB_SECCOMP_RELAY_PROG_LEN (LB_SECCOMP_PROG_HEAD + 2 * LB_SECCOMP_RELAY_TABLE_LEN + 7 + 1)
 
 _Static_assert(LB_SECCOMP_PROG_LEN <= 4096, "the kernel accepts at most 4096 BPF instructions");
 _Static_assert(LB_SECCOMP_ALLOW_PROG_LEN <= 4096, "the kernel accepts at most 4096 BPF instructions");
@@ -947,19 +958,23 @@ static inline size_t lb_seccomp_build_unpack(struct lb_sock_filter *prog) {
 }
 
 /* The program of the relay of a box's ports, into prog, which holds
- * LB_SECCOMP_RELAY_PROG_LEN instructions. */
-static inline size_t lb_seccomp_build_relay(struct lb_sock_filter *prog) {
+ * LB_SECCOMP_RELAY_PROG_LEN instructions: socket of AF_INET and of TCP's
+ * type, and of UDP's too where datagrams, which only a relay that has a UDP
+ * port is given (ROADMAP N.10). The program is as long either way. */
+static inline size_t lb_seccomp_build_relay(struct lb_sock_filter *prog, bool datagrams) {
     size_t n = lb_seccomp_head(prog);
     for (size_t i = 0; i < LB_SECCOMP_RELAY_TABLE_LEN; i++) {
         prog[n++] = (struct lb_sock_filter){ LB_BPF_JEQ_K, 0, 1, LB_SECCOMP_RELAY_TABLE[i] };
         prog[n++] = (struct lb_sock_filter){ LB_BPF_RET_K, 0, 0, LB_SECCOMP_RET_ALLOW };
     }
-    /* socket of AF_INET and of the relay's one type: its first two arguments */
-    prog[n++] = (struct lb_sock_filter){ LB_BPF_JEQ_K, 0, 5, LB_SECCOMP_NR_SOCKET };
+    /* socket: its first two arguments */
+    prog[n++] = (struct lb_sock_filter){ LB_BPF_JEQ_K, 0, 6, LB_SECCOMP_NR_SOCKET };
     prog[n++] = (struct lb_sock_filter){ LB_BPF_LD_W_ABS, 0, 0, LB_SECCOMP_DATA_ARG_LO(0) };
-    prog[n++] = (struct lb_sock_filter){ LB_BPF_JEQ_K, 0, 3, LB_SECCOMP_AF_INET };
+    prog[n++] = (struct lb_sock_filter){ LB_BPF_JEQ_K, 0, 4, LB_SECCOMP_AF_INET };
     prog[n++] = (struct lb_sock_filter){ LB_BPF_LD_W_ABS, 0, 0, LB_SECCOMP_DATA_ARG_LO(1) };
-    prog[n++] = (struct lb_sock_filter){ LB_BPF_JEQ_K, 0, 1, LB_SECCOMP_RELAY_SOCKET_TYPE };
+    prog[n++] = (struct lb_sock_filter){ LB_BPF_JEQ_K, 1, 0, LB_SECCOMP_RELAY_SOCKET_TYPE };
+    prog[n++] = (struct lb_sock_filter){ LB_BPF_JEQ_K, 0, 1,
+                                         datagrams ? LB_SECCOMP_RELAY_DATAGRAM_TYPE : LB_SECCOMP_RELAY_SOCKET_TYPE };
     prog[n++] = (struct lb_sock_filter){ LB_BPF_RET_K, 0, 0, LB_SECCOMP_RET_ALLOW };
     prog[n++] = (struct lb_sock_filter){ LB_BPF_RET_K, 0, 0, LB_SECCOMP_RET_KILL_PROCESS };
     return n;

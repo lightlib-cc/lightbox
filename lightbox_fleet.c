@@ -929,12 +929,19 @@ static const char *box_read(json_value v, struct box_there *b) {
     if (json_at(v, "/ports", &list) != 1 || json_kind_of(list) != JSON_ARRAY) return "ports";
     for (bool more = json_first(list, &item); more; more = json_next(&item)) {
         uint64_t host_port, box_port;
-        port_spec port;
+        port_spec port = { 0 };
         if (member_text(item.value, "/address", text, sizeof(text)) != 1 || !parse_ipv4(text, &port.addr) ||
             !number_member(item.value, "/host_port", 65535, &host_port) ||
             !number_member(item.value, "/box_port", 65535, &box_port)) return "ports";
         port.host_port = (uint16_t)host_port;
         port.box_port = (uint16_t)box_port;
+        /* the protocol, since 0.14.1; a host before it has TCP's alone */
+        json_value protocol;
+        if (json_at(item.value, "/protocol", &protocol) == 1) {
+            if (member_text(item.value, "/protocol", text, sizeof(text)) != 1 ||
+                (!streq(text, "tcp") && !streq(text, "udp"))) return "ports";
+            port.udp = streq(text, "udp");
+        }
         if (config_add_port(c, &port)) return "ports";
     }
     if (json_at(v, "/links", &list) != 1 || json_kind_of(list) != JSON_ARRAY) return "links";

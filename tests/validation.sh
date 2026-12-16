@@ -2926,13 +2926,15 @@ check 'inspect --json is one JSON object, typed, or nothing'             t_inspe
 check 'create --device keeps a character device of the host'"'"'s, and refuses what gives the host away' t_create_device
 
 # create -p (ROADMAP N.1), as an ordinary user: a port goes in .conf as
-# port=<address>:<host port>:<box port>, on 127.0.0.1 unless an address is
-# given, and inspect shows it in text and in JSON. Refused, each with its
-# reason and before anything is made: a UDP port, a number that is no port,
-# a second port on one port of the host, on one address or on every address
-# and one of them, a seventeenth port, and -p to a box of --profile agent. A
-# port line of .conf that cannot be read is an error of the configuration.
-# The longest port there is, 27 bytes, is kept whole, where 0.14.0 kept 23.
+# port=<address>:<host port>:<box port>, and /udp after a UDP port's (ROADMAP
+# N.10), on 127.0.0.1 unless an address is given, and inspect shows it in text
+# and in JSON, with its protocol. A TCP and a UDP port may be on one port of
+# the host. Refused, each with its reason and before anything is made: a
+# number that is no port, a second port of one protocol on one port of the
+# host, on one address or on every address and one of them, a seventeenth
+# port, and -p to a box of --profile agent. A port line of .conf that cannot
+# be read is an error of the configuration. The longest port there is, 31
+# bytes with /udp, is kept whole, where 0.14.0 kept 23.
 t_create_port() {
     local bad=0 said want many i
     no() { # what it says, create's options
@@ -2953,19 +2955,39 @@ port=10.9.8.7:2222:22'
         lb inspect web --json | python3 -I -c '
 import json, sys
 d = json.load(sys.stdin)[0]["ports"]
-want = [{"address": "127.0.0.1", "host_port": 8080, "box_port": 80},
-        {"address": "0.0.0.0", "host_port": 8443, "box_port": 443},
-        {"address": "10.9.8.7", "host_port": 2222, "box_port": 22}]
+want = [{"address": "127.0.0.1", "host_port": 8080, "box_port": 80, "protocol": "tcp"},
+        {"address": "0.0.0.0", "host_port": 8443, "box_port": 443, "protocol": "tcp"},
+        {"address": "10.9.8.7", "host_port": 2222, "box_port": 22, "protocol": "tcp"}]
 assert d == want, d
 ' || { echo "inspect --json does not have them"; return 1; }
     fi
-    lb create long 10.0.0.6 -p 223.255.255.254:65535:65535 >/dev/null || return 1
-    [ "$(grep '^port=' "$C/long/.conf")" = 'port=223.255.255.254:65535:65535' ] &&
-        [ "$(lb inspect long | grep '^port: ')" = 'port: 223.255.255.254:65535:65535' ] ||
+    lb create long 10.0.0.6 -p 223.255.255.254:65535:65535 -p 223.255.255.254:65535:65535/udp >/dev/null || return 1
+    want='port=223.255.255.254:65535:65535
+port=223.255.255.254:65535:65535/udp'
+    [ "$(grep '^port=' "$C/long/.conf")" = "$want" ] &&
+        [ "$(lb inspect long | grep '^port: ')" = "$(printf '%s\n' "$want" | sed 's/^port=/port: /')" ] ||
         { grep '^port=' "$C/long/.conf"; lb inspect long 2>&1 | grep -i 'port'; echo "the longest port is not kept whole"; return 1; }
+    lb create dns 10.0.0.7 -p 53:53/udp -p 53:53/tcp -p 0.0.0.0:5353:5353/udp >/dev/null || return 1
+    want='port=127.0.0.1:53:53/udp
+port=127.0.0.1:53:53
+port=0.0.0.0:5353:5353/udp'
+    [ "$(grep '^port=' "$C/dns/.conf")" = "$want" ] &&
+        [ "$(lb inspect dns | grep '^port: ')" = "$(printf '%s\n' "$want" | sed 's/^port=/port: /')" ] ||
+        { grep '^port=' "$C/dns/.conf"; echo "the UDP ports are not kept"; return 1; }
+    if command -v python3 >/dev/null 2>&1; then
+        lb inspect dns --json | python3 -I -c '
+import json, sys
+d = json.load(sys.stdin)[0]["ports"]
+want = [{"address": "127.0.0.1", "host_port": 53, "box_port": 53, "protocol": "udp"},
+        {"address": "127.0.0.1", "host_port": 53, "box_port": 53, "protocol": "tcp"},
+        {"address": "0.0.0.0", "host_port": 5353, "box_port": 5353, "protocol": "udp"}]
+assert d == want, d
+' || { echo "inspect --json does not have the UDP ports"; return 1; }
+    fi
     lb create db 10.0.0.3 >/dev/null && [ "$(lb inspect db | grep '^port')" = 'port: -' ] ||
         { echo "a container without ports is not shown so"; return 1; }
-    no 'a UDP port is not published' -p 53:53/udp
+    no 'a port is written [<address>:]<host port>:<box port>[/tcp|/udp]' -p 53:53/dccp
+    no 'the box already has a port on that port of the host' -p 53:53/udp -p 0.0.0.0:53:54/udp
     no 'a port is a number from 1 to 65535' -p 0:80
     no 'the box already has a port on that port of the host' -p 8080:80 -p 8080:81
     no 'the box already has a port on that port of the host' -p 0.0.0.0:8080:80 -p 127.0.0.1:8080:81
@@ -4056,9 +4078,11 @@ planned() { # host, word, box, why
 # update, to make again and to leave as it is, and one that the file does not
 # name; a size and a number of CPUs written another way are the same; what
 # the file does not say and the host's lightbox.conf gives is not compared,
-# and what create gives is, as --privileged. Nothing on a host changes.
+# and what create gives is, as --privileged. A UDP port is one, and not the
+# TCP port of its number (ROADMAP N.10); a host before 0.14.1, whose inspect
+# --json says no protocol of a port, has TCP's. Nothing on a host changes.
 t_fleet_plan() {
-    local before bad=0
+    local before said bad=0
     fleet_hosts web1 web2
     cat > "$F/file" <<EOF
 # two machines
@@ -4073,6 +4097,7 @@ copy = true
 mem = 1G
 cpu = 1.50
 publish = 0.0.0.0:80:80    # the world's
+publish = 0.0.0.0:53:53/udp
 vol = $F/a b:/data:ro
 restart = on-failure:3
 
@@ -4088,7 +4113,7 @@ net = none
 [box same]
 host = web2
 EOF
-    on web1 create nginx --copy --mem 1024M --cpu 1.5 -p 0.0.0.0:80:80/tcp --vol "$F/a b:/data/:ro" --restart on-failure:3 &&
+    on web1 create nginx --copy --mem 1024M --cpu 1.5 -p 0.0.0.0:80:80/tcp -p 0.0.0.0:53:53/udp --vol "$F/a b:/data/:ro" --restart on-failure:3 &&
         on web1 create api --copy --mem 256M --pids 7 --restart always &&
         on web1 create old --copy &&
         on web2 create nginx --copy --mem 1G --cpu 1.5 --privileged --net nat -p 8080:80 --vol "$F/a b:/data" --restart on-failure:3 &&
@@ -4100,7 +4125,7 @@ EOF
     planned web1 start nginx 'it is stopped' || bad=1
     planned web1 update api 'mem 256M -> 512M; start, as it is stopped' || bad=1
     planned web1 other old 'not in the file, and left as it is' || bad=1
-    planned web2 remake nginx "privileged true -> false; net nat -> outside; vol +$F/a b:/data:ro, -$F/a b:/data; publish +0.0.0.0:80:80, -127.0.0.1:8080:80" || bad=1
+    planned web2 remake nginx "privileged true -> false; net nat -> outside; vol +$F/a b:/data:ro, -$F/a b:/data; publish +0.0.0.0:80:80, +0.0.0.0:53:53/udp, -127.0.0.1:8080:80" || bad=1
     planned web2 create cache '' || bad=1
     planned web2 start same 'it is stopped' || bad=1
     grep -qx 'Plan: 1 create, 2 start, 1 update, 1 remake, 1 other' "$F/out" &&
@@ -4108,6 +4133,21 @@ EOF
         { echo "the plan is not counted"; bad=1; }
     [ ! -s "$F/err" ] || { echo "something was said on stderr"; bad=1; }
     [ "$before" = "$(tree_sum "$F/web1"; tree_sum "$F/web2")" ] || { echo "the plan changed a host"; bad=1; }
+    # the hosts as 0.14.0 answers: no protocol of a port, which is TCP's
+    mkdir -p "$F/pretend"
+    {
+        echo '#!/bin/sh'
+        printf 'out=$("%s" "$@") || { s=$?; printf "%%s\\n" "$out"; exit $s; }\n' "$F/bin/lightbox"
+        echo 'printf "%s\n" "$out" | sed "s/,\"protocol\":\"tcp\"//g"'
+    } > "$F/pretend/lightbox"
+    chmod +x "$F/pretend/lightbox"
+    said=$(HOME="$W/home" LIGHTBOX_CONFIG="$F/web1/lightbox.conf" "$F/pretend/lightbox" inspect --json nginx)
+    case $said in *'"protocol":"tcp"'*|*'"protocol":"udp"'*'"protocol":"udp"'*) said=no ;; *'"protocol":"udp"'*) ;; *) said=no ;; esac
+    [ "$said" != no ] || { echo "the stand-in of 0.14.0 does not leave out TCP's protocol alone"; return 1; }
+    plan > "$F/out" 2> "$F/err" || { cat "$F/out" "$F/err"; return 1; }
+    planned web1 start nginx 'it is stopped' &&
+        planned web2 remake nginx "privileged true -> false; net nat -> outside; vol +$F/a b:/data:ro, -$F/a b:/data; publish +0.0.0.0:80:80, +0.0.0.0:53:53/udp, -127.0.0.1:8080:80" ||
+        { cat "$F/out" "$F/err"; echo "the ports of a host before 0.14.1 are not taken as TCP's"; bad=1; }
     return $bad
 }
 

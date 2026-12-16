@@ -25,7 +25,8 @@
  */
 
 #ifdef LIGHTBOX_SYS_CHECK
-/* tests/sys_check.c: numbers only, compiled without lightc. */
+/* tests/sys_check.c and sys_check_net.c: compiled without lightc. */
+#include <stddef.h>
 #include <stdint.h>
 #else
 #include <lightc/syscall.h>
@@ -40,16 +41,65 @@
 /* ─── Syscall numbers ───────────────────────────────────────────────────── */
 
 /* faccessat(2), which lightc does not wrap: it wraps faccessat2 alone;
- * ftruncate(2), which it neither wraps nor makes */
+ * ftruncate(2), recvmsg(2) and sendmsg(2), which it neither wraps nor makes */
 #if defined(__x86_64__)
 #define LB_SYS_faccessat  269
 #define LB_SYS_ftruncate  77
+#define LB_SYS_recvmsg    47
+#define LB_SYS_sendmsg    46
 #elif defined(__aarch64__)
 #define LB_SYS_faccessat  48
 #define LB_SYS_ftruncate  46
+#define LB_SYS_recvmsg    212
+#define LB_SYS_sendmsg    211
 #else
 #error "lightbox supports x86_64 and aarch64 only"
 #endif
+
+/* ─── Constants and structures ──────────────────────────────────────────── */
+
+/*
+ * What recvmsg and sendmsg take, by the kernel's names, for the relay of a
+ * box's UDP ports (ROADMAP N.10): IP_PKTINFO, at the level IPPROTO_IP, on a
+ * socket of the host's has the kernel say which of the host's addresses each
+ * datagram came to, and sendmsg send the box's answer from it, where the
+ * routes would choose another on a host of more than one. tests/sys_check_net.c
+ * holds them to the C library's.
+ */
+#define LB_IPPROTO_IP  0
+#define LB_IP_PKTINFO  8
+
+struct lb_iovec {
+    void  *iov_base;
+    size_t iov_len;
+};
+
+struct lb_msghdr {
+    void            *msg_name;
+    int32_t          msg_namelen;
+    struct lb_iovec *msg_iov;
+    size_t           msg_iovlen;
+    void            *msg_control;
+    size_t           msg_controllen;
+    int32_t          msg_flags;
+};
+
+struct lb_cmsghdr {
+    size_t  cmsg_len;
+    int32_t cmsg_level;
+    int32_t cmsg_type;
+};
+
+struct lb_in_pktinfo {
+    int32_t  ipi_ifindex;
+    uint32_t ipi_spec_dst;      /* network order: the host's address that answers */
+    uint32_t ipi_addr;          /* network order: the address in the datagram's header */
+};
+
+/* where a control message's data begins, and the room one of n bytes takes */
+#define LB_CMSG_ALIGN(n) (((n) + sizeof(size_t) - 1) & ~(sizeof(size_t) - 1))
+#define LB_CMSG_DATA_AT  LB_CMSG_ALIGN(sizeof(struct lb_cmsghdr))
+#define LB_CMSG_SPACE(n) (LB_CMSG_DATA_AT + LB_CMSG_ALIGN(n))
 
 /* ─── Wrappers ──────────────────────────────────────────────────────────── */
 
@@ -79,6 +129,15 @@ static inline _Noreturn void lb_sys_exit_thread(int32_t code) {
  * errno, as lightc's own wrappers return. */
 static inline lc_sysret lb_sys_ftruncate(int32_t fd, int64_t length) {
     return lc_syscall2(LB_SYS_ftruncate, fd, length);
+}
+
+/* recvmsg(2) and sendmsg(2): the bytes, as read and write return them, or a
+ * negative errno */
+static inline lc_sysret lb_sys_recvmsg(int32_t fd, struct lb_msghdr *msg, int32_t flags) {
+    return lc_syscall3(LB_SYS_recvmsg, fd, (int64_t)msg, flags);
+}
+static inline lc_sysret lb_sys_sendmsg(int32_t fd, const struct lb_msghdr *msg, int32_t flags) {
+    return lc_syscall3(LB_SYS_sendmsg, fd, (int64_t)msg, flags);
 }
 
 #endif /* LIGHTBOX_SYS_CHECK */

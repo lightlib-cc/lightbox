@@ -6013,14 +6013,14 @@ static bool relay_cgroup_made(const char *cg) {
     return rc == 0 || rc == -LC_ERR_EXIST;
 }
 
-/* A socket of the host's that listens on a port the box publishes, as root:
- * NULL with it in *fd, or why not. */
+/* A socket of the host's that listens on a port the box publishes, or is
+ * bound to one of UDP's, as root: NULL with it in *fd, or why not. */
 static const char *port_listen(const port_spec *port, int32_t *fd) {
     static char why[PORT_TEXT_MAX + 120];
     char text[PORT_TEXT_MAX], addr[IPV4_TEXT_MAX], digits[16];
     port_spec_text(text, port);
     format_ipv4(addr, port->addr);
-    lc_sysret rc = relay_listen(port->addr, port->host_port);
+    lc_sysret rc = relay_listen(port->addr, port->host_port, port->udp);
     if (rc >= 0) {
         *fd = (int32_t)rc;
         return NULL;
@@ -6086,10 +6086,7 @@ static const char *relay_start(const char *name, int pid, const container_config
         keep[nkeep++] = netns;
         keep[nkeep++] = ready[1];
         close_all_but(keep, (size_t)nkeep);
-        static uint16_t box_ports[MAX_PORTS];
-        for (int i = 0; i < config->nports; i++)
-            box_ports[i] = config->ports[i].box_port;
-        relay_run(listeners, box_ports, config->nports, netns, ready[1]);
+        relay_run(listeners, config->ports, config->nports, netns, ready[1], NULL);
     }
     if (relay < 0 && !failed)
         failed = "cannot fork the relay of the box's ports";
@@ -6155,7 +6152,7 @@ static const char *login_relay_start(const char *name, int pid, const container_
         if (lc_kernel_setns(netns, CLONE_NEWNET) < 0)
             lc_kernel_exit(1);
         lc_kernel_close_file(netns);
-        lc_sysret listener = relay_listen(LC_INADDR_LOOPBACK, (uint16_t)config->proxy_port);
+        lc_sysret listener = relay_listen(LC_INADDR_LOOPBACK, (uint16_t)config->proxy_port, false);
         if (listener < 0)
             lc_kernel_exit(1);
         proxy_relay_run((int32_t)listener, to, (uint16_t)config->proxy_port, login, ready[1]);
@@ -6929,12 +6926,13 @@ static void start_one(const char *name, int hook_wait) {
     print_str(STDOUT,")\n");
     for (int i = 0; i < config.nports; i++) {
         char on[IPV4_TEXT_MAX];
+        bool udp = config.ports[i].udp;
         format_ipv4(on, config.ports[i].addr);
-        print_str(STDOUT, "Port ");
+        print_str(STDOUT, udp ? "UDP port " : "Port ");
         print_str(STDOUT, on);
         lc_print_char(STDOUT, ':');
         lc_print_unsigned(STDOUT, config.ports[i].host_port);
-        print_str(STDOUT, " of the host reaches its port ");
+        print_str(STDOUT, udp ? " of the host reaches its UDP port " : " of the host reaches its port ");
         lc_print_unsigned(STDOUT, config.ports[i].box_port);
         lc_print_char(STDOUT, '\n');
     }
@@ -8907,10 +8905,10 @@ static const struct { const char *name; const char *text; const char *more; } co
         "         --log-size <size>      How much of its log is kept, 1M or more, or max (default: 16M)\n"
         "         --link <name>          Allow network to another container\n"
         "         --dns <address>        A name server for the container (up to 3; default: the host's)\n"
-        "         -p, --publish [<address>:]<host port>:<box port>\n"
-        "                                A TCP port of the host's that reaches the box's port, relayed\n"
-        "                                to its loopback; on 127.0.0.1 unless an address is given, and\n"
-        "                                0.0.0.0 for every address (repeatable)\n"
+        "         -p, --publish [<address>:]<host port>:<box port>[/udp]\n"
+        "                                A TCP port of the host's, or a UDP one, that reaches the box's\n"
+        "                                port, relayed to its loopback; on 127.0.0.1 unless an address\n"
+        "                                is given, and 0.0.0.0 for every address (repeatable)\n"
         "         --profile <name>       agent: a user namespace, the allow-list, an overlay, and the\n"
         "                                network of --net none unless --net outside or proxy:<port> is\n"
         "                                given, with the limits and lifetime of the agent_* settings. As\n"

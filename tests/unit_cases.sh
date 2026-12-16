@@ -5898,7 +5898,10 @@ t_port_spec() {
 0.0.0.0:443:8443|port 0.0.0.0:443:8443
 10.1.2.3:22:22/tcp|port 10.1.2.3:22:22
 223.255.255.254:65535:65535|port 223.255.255.254:65535:65535
-8080:80/udp|refused: a UDP port is not published: lightbox publishes TCP ports
+8080:80/udp|port 127.0.0.1:8080:80/udp
+223.255.255.254:65535:65535/udp|port 223.255.255.254:65535:65535/udp
+8080:80/UDP|refused: a port is written [<address>:]<host port>:<box port>[/tcp|/udp]
+8080:80/|refused: a port is written [<address>:]<host port>:<box port>[/tcp|/udp]
 8080|refused: a port names the host's port and the box's: <host port>:<box port>
 :80|refused: a port is a number from 1 to 65535
 0:80|refused: a port is a number from 1 to 65535
@@ -5907,12 +5910,13 @@ t_port_spec() {
 1.2.3:80:80|refused: the address of a port is an IPv4 address of the host's, or 0.0.0.0 for all of them
 224.0.0.1:80:80|refused: the address of a port is the host's own, and no multicast or broadcast address
 255.255.255.255:1:1|refused: the address of a port is the host's own, and no multicast or broadcast address
-a:b:c:d|refused: a port is written [<address>:]<host port>:<box port>[/tcp]
-8080:80/sctp|refused: a port is written [<address>:]<host port>:<box port>[/tcp]
+a:b:c:d|refused: a port is written [<address>:]<host port>:<box port>[/tcp|/udp]
+8080:80/sctp|refused: a port is written [<address>:]<host port>:<box port>[/tcp|/udp]
+8080:80/udp/tcp|refused: a port is written [<address>:]<host port>:<box port>[/tcp|/udp]
 END
     return $bad
 }
-check 'a port is [<address>:]<host port>:<box port>, on 127.0.0.1 unless an address is given' t_port_spec
+check 'a port is [<address>:]<host port>:<box port>[/tcp|/udp], on 127.0.0.1 unless an address is given' t_port_spec
 
 # The relay of a box's ports (ROADMAP N.1), between two listeners of
 # loopback's, the second standing for the box's port, as an ordinary user,
@@ -5936,6 +5940,38 @@ a port where nothing listens: the connection is closed
 ended by SIGKILL, and by nothing before it" ]
 }
 check 'the relay of a box'"'"'s ports copies both ways under its filter, and passes each end on' t_relay
+
+# The relay of a box's UDP port (ROADMAP N.10), between sockets of loopback's,
+# one standing for the box's port, as an ordinary user: it says it is ready
+# under its filter; a client's datagram reaches the box from the box's
+# loopback, and the answer reaches the client from the host's port, which a
+# connected socket takes alone; a second client has a flow of its own, and
+# each keeps its own; the longest datagram goes both ways whole; with flows
+# of 300 ms and 3 s, one the box never answered ends first and one it
+# answered lasts, and then ends; a box's port where nothing is ends the flow
+# and not the relay; and with lightbox's own times, a client more than
+# RELAY_FLOWS ends the flow of the first, which would end soonest, and no
+# other. Ended by the case's SIGKILL, and by no call its filter has not.
+t_relay_udp() {
+    local said
+    said=$(timeout -k 5 90 "$UNIT" relay-udp)
+    printf '%s\n' "$said"
+    [ "$said" = "ready
+seccomp 2, no_new_privs 1
+ping came through, from the box's loopback
+pong came back, from the host's port
+a second client has a flow of its own
+a client's next datagram goes by its flow
+65507 bytes came through in one datagram, both ways
+a flow the box did not answer ended, and one it answered lasted
+and the one it answered ended in its own time
+a port where nothing is: the flow ended, and the next datagram has another
+ended by SIGKILL, and by nothing before it
+a client more than the flows has one, in the place of another
+the flow that ended is the first's, which would have ended soonest
+ended by SIGKILL, and by nothing before it" ]
+}
+check 'the relay of a box'"'"'s UDP port keeps a flow for each client, answers from the host'"'"'s port, and ends flows in time' t_relay_udp
 
 # The head of what a box sends its proxy through the relay of its login
 # (ROADMAP N.8), and what the proxy is sent in its place: the relay's login

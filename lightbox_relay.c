@@ -3,6 +3,7 @@
 #include <lightc/memory.h>
 #include <lightc/socket.h>
 #include <lightc/io.h>
+#include <lightc/time.h>
 
 #include "lightbox.h"
 #include "lightbox_sys.h"
@@ -30,6 +31,22 @@
  *   - says to start that it is ready, and copies bytes both ways for each
  *     connection, and reads none of them.
  *
+ * A UDP port (ROADMAP N.10) has no connections: the relay keeps a flow for
+ * each client, by its address and port and the host's address it sent to,
+ * with a UDP socket of its own in the box, connected to the box's port on
+ * the box's loopback. Each datagram the client sends goes to the box on it,
+ * and what the box sends on it goes back to that client alone, from the
+ * host's address the client sent to: the kernel says which, by IP_PKTINFO,
+ * as on a host of more than one address the routes may choose another, and
+ * a client drops an answer from an address it did not ask. A flow ends 30
+ * seconds after its last datagram where the box never answered, and 120
+ * where it has, as the kernel's own tracking of UDP has them; with
+ * RELAY_FLOWS at once, a new client ends the flow that would end soonest, so
+ * that a flood of addresses never keeps a new client out. The relay's UDP
+ * socket of the host's is bound without SO_REUSEADDR, which on a datagram
+ * socket would let another that sets it bind the same port and take its
+ * datagrams.
+ *
  * The kernel is not asked to send loopback's connections to the box, which it
  * does only with route_localnet, which let a LAN's machines reach a host's
  * loopback services in Kubernetes (CVE-2020-8558). A box sees each connection
@@ -39,6 +56,13 @@
 #define RELAY_CONNS   64            /* connections at once; more wait to be taken */
 #define RELAY_BUF     16384         /* bytes of one direction of one connection */
 #define RELAY_BACKLOG 128
+#define RELAY_DATAGRAM 65536        /* room for the longest datagram */
+#define RELAY_BURST   64            /* datagrams read of one socket before the others are looked at */
+
+/* how long a flow lasts after its last datagram, one the box has not
+ * answered and one it has: nf_conntrack_udp_timeout and
+ * nf_conntrack_udp_timeout_stream, by their defaults */
+static const int64_t RELAY_FLOW_MS[2] = { 30000, 120000 };
 
 /* An address as lightc's sockets take it, from parse_ipv4's order */
 static lc_socket_address relay_address(uint32_t addr, uint16_t port) {
@@ -46,16 +70,19 @@ static lc_socket_address relay_address(uint32_t addr, uint16_t port) {
                                 .addr = lc_host_to_network_32(addr) };
 }
 
-lc_sysret relay_listen(uint32_t addr, uint16_t port) {
-    lc_result made = lc_socket_open(LC_AF_INET, LC_SOCK_STREAM | LC_SOCK_NONBLOCK, 0);
+lc_sysret relay_listen(uint32_t addr, uint16_t port, bool udp) {
+    lc_result made = lc_socket_open(LC_AF_INET, (udp ? LC_SOCK_DGRAM : LC_SOCK_STREAM) | LC_SOCK_NONBLOCK, 0);
     if (made.error)
         return -made.error;
     int32_t fd = (int32_t)made.value;
     lc_socket_address at = relay_address(addr, port);
-    lc_result done = lc_socket_set_reuse_address(fd);
+    int32_t on = 1;
+    /* UDP's without SO_REUSEADDR, and with the address each datagram came to */
+    lc_result done = udp ? lc_socket_set_option(fd, LB_IPPROTO_IP, LB_IP_PKTINFO, &on, sizeof(on))
+                         : lc_socket_set_reuse_address(fd);
     if (!done.error)
         done = lc_socket_bind(fd, &at);
-    if (!done.error)
+    if (!done.error && !udp)
         done = lc_socket_listen(fd, RELAY_BACKLOG);
     if (done.error) {
         lc_socket_close(fd);
@@ -89,9 +116,24 @@ struct relay_conn {
     struct relay_side side[2];
 };
 
+/* A UDP flow: one client's datagrams to a port, and the box's answers */
+struct relay_flow {
+    bool     used;
+    bool     answered;          /* the box has sent it something */
+    uint8_t  port;              /* the index of its listener */
+    int32_t  fd;                /* its socket in the box, connected to the box's port */
+    lc_socket_address peer;     /* the client */
+    uint32_t to;                /* the host's address the client sent to, in network order */
+    int64_t  ends;              /* when it ends unless another datagram comes, by the monotonic clock in ms */
+};
+
 static struct relay_conn conns[RELAY_CONNS];
-static lc_pollfd fds[MAX_PORTS + 2 * RELAY_CONNS];
-static int whose[MAX_PORTS + 2 * RELAY_CONNS];      /* -1 - listener, or 2 * connection + side */
+static struct relay_flow flows[RELAY_FLOWS];
+static int64_t flow_ms[2];
+static uint8_t *datagram;                           /* RELAY_DATAGRAM bytes */
+static lc_pollfd fds[MAX_PORTS + 2 * RELAY_CONNS + RELAY_FLOWS];
+/* -1 - listener, 2 * connection + side, or 2 * RELAY_CONNS + flow */
+static int whose[MAX_PORTS + 2 * RELAY_CONNS + RELAY_FLOWS];
 
 static void relay_close(struct relay_conn *c) {
     for (int k = 0; k < 2; k++)
@@ -193,6 +235,128 @@ static void relay_settle(struct relay_conn *c) {
         relay_close(c);
 }
 
+static void relay_flow_close(struct relay_flow *f) {
+    lc_kernel_close_file(f->fd);
+    f->used = false;
+}
+
+/* The control message of a datagram's IP_PKTINFO: the room for it */
+union relay_control {
+    struct lb_cmsghdr head;
+    uint8_t room[LB_CMSG_SPACE(sizeof(struct lb_in_pktinfo))];
+};
+
+/* The host's address a datagram came to, from what recvmsg gave of its
+ * IP_PKTINFO: false where it gave none. */
+static bool relay_came_to(const struct lb_msghdr *msg, uint32_t *to) {
+    const uint8_t *at = msg->msg_control, *end = at + msg->msg_controllen;
+    while ((size_t)(end - at) >= sizeof(struct lb_cmsghdr)) {
+        struct lb_cmsghdr head;
+        lc_bytes_copy(&head, at, sizeof(head));
+        if (head.cmsg_len < sizeof(head) || head.cmsg_len > (size_t)(end - at))
+            return false;
+        if (head.cmsg_level == LB_IPPROTO_IP && head.cmsg_type == LB_IP_PKTINFO &&
+            head.cmsg_len >= LB_CMSG_DATA_AT + sizeof(struct lb_in_pktinfo)) {
+            struct lb_in_pktinfo info;
+            lc_bytes_copy(&info, at + LB_CMSG_DATA_AT, sizeof(info));
+            *to = info.ipi_spec_dst;
+            return true;
+        }
+        if (LB_CMSG_ALIGN(head.cmsg_len) >= (size_t)(end - at))
+            return false;
+        at += LB_CMSG_ALIGN(head.cmsg_len);
+    }
+    return false;
+}
+
+/* The flow of a client of listener l, made for its first datagram: in a
+ * free place, or in that of the flow that would end soonest. NULL where its
+ * socket in the box could not be made. */
+static struct relay_flow *relay_flow_of(int l, const lc_socket_address *from, uint32_t to, uint16_t box_port) {
+    struct relay_flow *empty = NULL, *soonest = NULL;
+    for (int i = 0; i < RELAY_FLOWS; i++) {
+        struct relay_flow *f = &flows[i];
+        if (!f->used) {
+            if (!empty)
+                empty = f;
+            continue;
+        }
+        if (f->port == l && f->peer.addr == from->addr && f->peer.port == from->port && f->to == to)
+            return f;
+        if (!soonest || f->ends < soonest->ends)
+            soonest = f;
+    }
+    struct relay_flow *f = empty ? empty : soonest;
+    if (f->used)
+        relay_flow_close(f);
+    lc_result made = lc_socket_open(LC_AF_INET, (int32_t)LB_SECCOMP_RELAY_DATAGRAM_TYPE, 0);
+    if (made.error)
+        return NULL;
+    int32_t fd = (int32_t)made.value;
+    lc_socket_address box = relay_address(LC_INADDR_LOOPBACK, box_port);
+    if (lc_socket_connect(fd, &box).error) {
+        lc_kernel_close_file(fd);
+        return NULL;
+    }
+    *f = (struct relay_flow){ .used = true, .port = (uint8_t)l, .fd = fd, .peer = *from, .to = to };
+    return f;
+}
+
+/* What clients sent to the UDP port of listener l: each datagram to the box
+ * by its client's flow. One that cannot be sent is lost, as UDP's are. */
+static void relay_datagrams_in(int32_t listener, int l, uint16_t box_port, int64_t now) {
+    for (int k = 0; k < RELAY_BURST; k++) {
+        lc_socket_address from = { 0 };
+        struct lb_iovec iov = { .iov_base = datagram, .iov_len = RELAY_DATAGRAM };
+        union relay_control control;
+        struct lb_msghdr msg = { .msg_name = &from, .msg_namelen = sizeof(from), .msg_iov = &iov, .msg_iovlen = 1,
+                                 .msg_control = &control, .msg_controllen = sizeof(control) };
+        lc_sysret n = lb_sys_recvmsg(listener, &msg, 0);
+        if (n < 0)
+            return;
+        uint32_t to;
+        if (from.family != LC_AF_INET || msg.msg_namelen != (int32_t)sizeof(from) || !relay_came_to(&msg, &to))
+            continue;
+        struct relay_flow *f = relay_flow_of(l, &from, to, box_port);
+        if (!f)
+            continue;
+        f->ends = now + flow_ms[f->answered];
+        lc_sysret sent = lc_kernel_write_bytes(f->fd, datagram, (size_t)n);
+        /* a refusal is of an earlier datagram, which found nothing on the
+         * box's port: this one may */
+        if (sent == -LC_ERR_CONNREFUSED)
+            sent = lc_kernel_write_bytes(f->fd, datagram, (size_t)n);
+        if (sent < 0 && sent != -LC_ERR_AGAIN && sent != -LC_ERR_NOBUFS && sent != -LC_ERR_CONNREFUSED)
+            relay_flow_close(f);
+    }
+}
+
+/* What the box sent on a flow: each datagram to its client, from the host's
+ * address the client sent to. A refusal, as nothing is on the box's port,
+ * ends the flow; a datagram that cannot be sent is lost. */
+static void relay_datagrams_out(struct relay_flow *f, int32_t listener, int64_t now) {
+    for (int k = 0; k < RELAY_BURST; k++) {
+        lc_sysret n = lc_kernel_read_bytes(f->fd, datagram, RELAY_DATAGRAM);
+        if (n == -LC_ERR_AGAIN || n == -LC_ERR_INTR)
+            return;
+        if (n < 0) {
+            relay_flow_close(f);
+            return;
+        }
+        f->answered = true;
+        f->ends = now + flow_ms[1];
+        struct lb_iovec iov = { .iov_base = datagram, .iov_len = (size_t)n };
+        union relay_control control = { 0 };
+        control.head = (struct lb_cmsghdr){ .cmsg_len = LB_CMSG_DATA_AT + sizeof(struct lb_in_pktinfo),
+                                            .cmsg_level = LB_IPPROTO_IP, .cmsg_type = LB_IP_PKTINFO };
+        struct lb_in_pktinfo info = { .ipi_spec_dst = f->to };
+        lc_bytes_copy(control.room + LB_CMSG_DATA_AT, &info, sizeof(info));
+        struct lb_msghdr msg = { .msg_name = &f->peer, .msg_namelen = sizeof(f->peer), .msg_iov = &iov,
+                                 .msg_iovlen = 1, .msg_control = &control, .msg_controllen = sizeof(control) };
+        (void)lb_sys_sendmsg(listener, &msg, 0);
+    }
+}
+
 /* nobody, with no capability and none to be had; as an ordinary user, as
  * the unit cases run it, the ids it has */
 static bool relay_drop(void) {
@@ -213,21 +377,27 @@ static bool relay_drop(void) {
            lc_kernel_prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) == 0;
 }
 
-/* The filter of the relays' calls, and no new privileges: false when either
- * could not be had. */
-static bool relay_seal(void) {
+/* The filter of the relays' calls, with UDP's sockets where datagrams, and
+ * no new privileges: false when either could not be had. */
+static bool relay_seal(bool datagrams) {
     static struct lb_sock_filter filter[LB_SECCOMP_RELAY_PROG_LEN];
-    struct lb_sock_fprog prog = { .len = (uint16_t)lb_seccomp_build_relay(filter), .filter = filter };
+    struct lb_sock_fprog prog = { .len = (uint16_t)lb_seccomp_build_relay(filter, datagrams), .filter = filter };
     return prog.len == LB_SECCOMP_RELAY_PROG_LEN && lc_kernel_prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 &&
            lc_kernel_prctl(PR_SET_SECCOMP, LB_SECCOMP_MODE_FILTER, (uint64_t)&prog, 0, 0) == 0;
 }
 
-[[noreturn]] void relay_run(const int32_t *listeners, const uint16_t *box_ports, int n, int32_t netns, int32_t ready) {
+[[noreturn]] void relay_run(const int32_t *listeners, const port_spec *ports, int n, int32_t netns, int32_t ready,
+                            const int64_t flow_wait[2]) {
     /* a peer that went away is an error of the write, and not the relay's end */
     uint64_t pipe_only = (uint64_t)1 << (LC_SIGPIPE - 1);
     lc_kernel_set_signal_mask(LC_SIG_SETMASK, &pipe_only, NULL);
     if (n < 1 || n > MAX_PORTS)
         lc_kernel_exit(1);
+    bool datagrams = false;
+    for (int i = 0; i < n; i++)
+        datagrams = datagrams || ports[i].udp;
+    for (int k = 0; k < 2; k++)
+        flow_ms[k] = flow_wait ? flow_wait[k] : RELAY_FLOW_MS[k];
 
     /* the box's network, for every socket made from here on */
     if (netns >= 0) {
@@ -237,13 +407,14 @@ static bool relay_seal(void) {
     }
     if (!relay_drop() || lc_kernel_prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) < 0)
         lc_kernel_exit(1);
-    lc_result_ptr pages = lc_allocate_pages((size_t)RELAY_CONNS * 2 * RELAY_BUF / LC_PAGE_SIZE);
+    lc_result_ptr pages = lc_allocate_pages(((size_t)RELAY_CONNS * 2 * RELAY_BUF + RELAY_DATAGRAM) / LC_PAGE_SIZE);
     if (lc_ptr_is_err(pages))
         lc_kernel_exit(1);
     for (int i = 0; i < RELAY_CONNS; i++)
         for (int k = 0; k < 2; k++)
             conns[i].side[k].buf = (uint8_t *)pages.value + ((size_t)i * 2 + (size_t)k) * RELAY_BUF;
-    if (!relay_seal())
+    datagram = (uint8_t *)pages.value + (size_t)RELAY_CONNS * 2 * RELAY_BUF;
+    if (!relay_seal(datagrams))
         lc_kernel_exit(1);
     if (lc_kernel_write_bytes(ready, "R", 1) != 1)
         lc_kernel_exit(1);
@@ -255,8 +426,9 @@ static bool relay_seal(void) {
         for (int i = 0; i < RELAY_CONNS && !room; i++)
             room = !conns[i].used;
         for (int i = 0; i < n; i++) {
-            /* with no room, a connection waits in the listener's queue */
-            fds[count] = (lc_pollfd){ .fd = room ? listeners[i] : -1, .events = POLLIN };
+            /* with no room, a connection waits in the listener's queue; a
+             * datagram always has a flow */
+            fds[count] = (lc_pollfd){ .fd = room || ports[i].udp ? listeners[i] : -1, .events = POLLIN };
             whose[count++] = -1 - i;
         }
         for (int i = 0; i < RELAY_CONNS; i++) {
@@ -280,17 +452,44 @@ static bool relay_seal(void) {
                 whose[count++] = 2 * i + k;
             }
         }
-        lc_sysret ready_count = lc_kernel_ppoll(fds, count, NULL, NULL, 0);
+        /* the flows, and the time until the first of them ends */
+        int64_t soonest = -1;
+        for (int i = 0; i < RELAY_FLOWS; i++) {
+            if (!flows[i].used)
+                continue;
+            fds[count] = (lc_pollfd){ .fd = flows[i].fd, .events = POLLIN };
+            whose[count++] = 2 * RELAY_CONNS + i;
+            if (soonest < 0 || flows[i].ends < soonest)
+                soonest = flows[i].ends;
+        }
+        lc_timespec wait = { 0 };
+        if (soonest >= 0) {
+            int64_t left = soonest - lc_time_monotonic_ms();
+            left = left < 0 ? 0 : left;
+            wait = (lc_timespec){ .seconds = left / 1000, .nanoseconds = left % 1000 * 1000000 };
+        }
+        lc_sysret ready_count = lc_kernel_ppoll(fds, count, soonest >= 0 ? &wait : NULL, NULL, 0);
         if (ready_count == -LC_ERR_INTR)
             continue;
         if (ready_count < 0)
             lc_kernel_exit(1);
+        int64_t now = lc_time_monotonic_ms();
         for (size_t f = 0; f < count; f++) {
             if (fds[f].fd < 0 || !fds[f].revents)
                 continue;
             if (whose[f] < 0) {
                 int l = -1 - whose[f];
-                relay_take(listeners[l], box_ports[l]);
+                if (ports[l].udp)
+                    relay_datagrams_in(listeners[l], l, ports[l].box_port, now);
+                else
+                    relay_take(listeners[l], ports[l].box_port);
+                continue;
+            }
+            if (whose[f] >= 2 * RELAY_CONNS) {
+                struct relay_flow *flow = &flows[whose[f] - 2 * RELAY_CONNS];
+                /* ended, or given to another client, before its turn */
+                if (flow->used && flow->fd == fds[f].fd)
+                    relay_datagrams_out(flow, listeners[flow->port], now);
                 continue;
             }
             struct relay_conn *c = &conns[whose[f] / 2];
@@ -302,6 +501,10 @@ static bool relay_seal(void) {
         }
         for (int i = 0; i < RELAY_CONNS; i++)
             relay_settle(&conns[i]);
+        /* a flow that was quiet past its time */
+        for (int i = 0; i < RELAY_FLOWS; i++)
+            if (flows[i].used && flows[i].ends <= now)
+                relay_flow_close(&flows[i]);
     }
 }
 
@@ -944,7 +1147,7 @@ static int16_t pconn_wants(const struct proxy_conn *c, bool proxy) {
         pconns[i].up = (uint8_t *)pages.value + (size_t)i * (PROXY_UP_BUF + PROXY_DOWN_BUF);
         pconns[i].down = pconns[i].up + PROXY_UP_BUF;
     }
-    if (!relay_seal())
+    if (!relay_seal(false))
         lc_kernel_exit(1);
     if (lc_kernel_write_bytes(ready, "R", 1) != 1)
         lc_kernel_exit(1);
